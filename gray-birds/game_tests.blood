@@ -1,0 +1,118 @@
+namespace gray_birds.game
+
+fn settle(mut g: Game) {
+    for _ in 0..2400u64 {
+        if g.phase != .Flight { break }
+        g.tick()
+    }
+}
+
+/// A shot straight up and back, which never reaches the tower.
+fn waste_bird(mut g: Game) {
+    assert g.launch(0.3, 0.2)
+    settle(mut g)
+}
+
+/// Knocks every remaining piece over by hand.
+fn topple_all(mut g: Game) {
+    for i in 0..g.pieces.len() { g.world.bodies[i + 1].angle = 1.5 }
+}
+
+test "towers of every round stand by themselves" (seed: u64) {
+    for round in 1..=14u64 {
+        let g = Game.at_round(seed, round)
+        // Run the physics as if a bird had missed, and check that nothing falls.
+        for _ in 0..720u64 {
+            g.world.step()
+            g.mark_toppled()
+        }
+        assert g.standing == g.pieces.len()
+        assert g.world.at_rest()
+    }
+}
+
+test "the same seed builds the same tower and different seeds don't" {
+    let a = Game.new(5)
+    let b = Game.new(5)
+    let c = Game.new(6)
+    assert a.pieces[0].x == b.pieces[0].x && a.pieces[0].x != c.pieces[0].x
+}
+
+test "towers grow for ten rounds, then get heavier" {
+    let early = gray_birds.tower.plan(1)
+    let last = gray_birds.tower.plan(10)
+    let later = gray_birds.tower.plan(20)
+    assert early.bays * early.storeys < last.bays * last.storeys
+    assert later.storeys == last.storeys && later.density > last.density
+}
+
+test "a tiny pull is cancelled and a long one is shortened" {
+    let g = Game.new(1)
+    assert !g.launch(-0.1, 0.0)
+    assert g.birds == BIRDS && g.phase == .Aim
+    let (x, y) = clamp_pull(-30.0, -40.0)
+    assert (x + 0.9).abs() < 0.000001 && (y + 1.2).abs() < 0.000001
+}
+
+test "only one bird flies at a time" {
+    let g = Game.new(1)
+    assert g.launch(-1.0, -0.4)
+    assert !g.launch(-1.0, -0.4)
+    assert g.birds == BIRDS - 1
+}
+
+test "the preview is the path the bird really flies" {
+    let g = Game.new(1)
+    let dots = preview(-1.2, -0.7, 8, 6)
+    assert g.launch(-1.2, -0.7)
+    for dot in dots {
+        for _ in 0..6u64 { g.tick() }
+        let bird = g.world.bodies[g.pieces.len() + 1]
+        assert (bird.x - dot.0).abs() < 0.000001 && (bird.y - dot.1).abs() < 0.000001
+    }
+}
+
+test "five wasted birds end the game without points" {
+    let g = Game.new(3)
+    for i in 0..BIRDS {
+        assert g.phase == .Aim && g.birds == BIRDS - i
+        waste_bird(mut g)
+    }
+    assert g.phase == .Over && g.score == 0
+    assert !g.launch(-1.0, -0.5)
+}
+
+test "each unused bird multiplies the round's score" {
+    for used in 1..=BIRDS {
+        let g = Game.new(3)
+        for _ in 1..used { waste_bird(mut g) }
+        let _ = g.launch(0.3, 0.2)
+        topple_all(mut g)
+        settle(mut g)
+        assert g.phase == .Won
+        assert g.multiplier == BIRDS - used + 1
+        assert g.score == PIECE_POINTS * g.pieces.len() * (BIRDS - used + 1)
+    }
+}
+
+test "a win leads to the next round with five birds, and the score carries over" {
+    let g = Game.new(3)
+    g.next_round()
+    assert g.round == 1
+    let _ = g.launch(0.3, 0.2)
+    topple_all(mut g)
+    settle(mut g)
+    let score = g.score
+    g.next_round()
+    assert g.round == 2 && g.birds == BIRDS && g.score == score && g.phase == .Aim
+}
+
+test "a lost round keeps one point value for each toppled piece" {
+    let g = Game.new(3)
+    for i in 0..BIRDS {
+        if i == 0 { g.world.bodies[g.pieces.len()].angle = 1.5 }
+        waste_bird(mut g)
+    }
+    assert g.phase == .Over
+    assert g.score == PIECE_POINTS * (g.pieces.len() - g.standing) && g.score > 0
+}

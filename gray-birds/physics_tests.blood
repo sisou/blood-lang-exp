@@ -1,0 +1,118 @@
+namespace gray_birds.physics
+
+fn run(mut w: World, seconds: f64) {
+    let steps = (seconds / STEP).round().to_u64()
+    for _ in 0..steps { w.step() }
+}
+
+/// Kinetic plus potential energy of everything that can move.
+fn energy(w: World) -> f64 {
+    let total = 0.0
+    for b in w.bodies {
+        if b.inv_mass > 0.0 {
+            let moving = 0.5 * (b.vx * b.vx + b.vy * b.vy) / b.inv_mass
+            let turning = 0.5 * b.spin * b.spin / b.inv_inertia
+            total += moving + turning + GRAVITY * b.y / b.inv_mass
+        }
+    }
+    total
+}
+
+test "a thrown ball follows the textbook parabola" {
+    let w = World.new()
+    let ball = Body.ball(0.0, 10.0, 0.3, 1.0)
+    ball.vx = 8.0
+    ball.vy = 5.0
+    w.bodies.push(ball)
+    run(mut w, 1.0)
+    let b = w.bodies[1]
+    assert (b.x - 8.0).abs() < 0.001
+    assert (b.y - (10.0 + 5.0 - 0.5 * GRAVITY)).abs() < 0.02
+}
+
+test "a dropped ball bounces lower each time and then rests on the ground" {
+    let w = World.new()
+    w.bodies.push(Body.ball(0.0, 3.0, 0.3, 1.0))
+    run(mut w, 0.75)
+    let top = 0.0
+    for _ in 0..90u64 {
+        w.step()
+        top = std.f64.max(top, w.bodies[1].y)
+    }
+    assert top > 0.4 && top < 1.0
+    run(mut w, 4.0)
+    assert (w.bodies[1].y - 0.3).abs() < 0.01
+    assert w.at_rest()
+}
+
+test "a tall stack of boxes settles a little and then never moves" {
+    let w = World.new()
+    for i in 0..10u64 {
+        w.bodies.push(Body.block(0.0, 0.25 + 0.5 * i.to_f64(), 0.25, 0.25, 1.0))
+    }
+    run(mut w, 10.0)
+    assert w.at_rest()
+    let top = w.bodies[10]
+    assert top.x.abs() < 0.05 && top.angle.abs() < 0.01 && (top.y - 4.75).abs() < 0.1
+    run(mut w, 20.0)
+    assert (w.bodies[10].x - top.x).abs() < 0.0005 && (w.bodies[10].y - top.y).abs() < 0.0005
+}
+
+/// How far a block slides from 4 m/s, compared with v² / (2 μ g).
+test "friction stops a sliding block at the right distance" {
+    let w = World.new()
+    let block = Body.block(0.0, 0.1, 0.5, 0.1, 1.0)
+    block.vx = 4.0
+    w.bodies.push(block)
+    run(mut w, 3.0)
+    let mu = 0.48f64.sqrt()
+    let expected = 16.0 / (2.0 * mu * GRAVITY)
+    assert (w.bodies[1].x - expected).abs() < 0.08
+    assert w.at_rest()
+}
+
+test "a push above the centre topples a tall pillar, a gentle one doesn't" {
+    for hard in [true, false] {
+        let w = World.new()
+        let pillar = Body.block(0.0, 0.7, 0.15, 0.7, 1.0)
+        pillar.spin = if hard { -3.0 } else { -0.3 }
+        w.bodies.push(pillar)
+        run(mut w, 4.0)
+        assert (w.bodies[1].angle.abs() > 1.4) == hard
+    }
+}
+
+test "a fast ball never passes through a thin wall" {
+    for i in 0..20u64 {
+        let w = World.new()
+        w.bodies.push(Body.block(5.0, 2.0, 0.08, 2.0, 50.0))
+        let ball = Body.ball(i.to_f64() * 0.017, 1.0, 0.3, 0.2)
+        ball.vx = 40.0
+        w.bodies.push(ball)
+        for _ in 0..40u64 {
+            w.step()
+            assert w.bodies[2].x < w.bodies[1].x + 0.05
+        }
+    }
+}
+
+test "collisions never add energy" (seed: u64) {
+    let w = World.new()
+    let n = seed.to_f64()
+    for i in 0..6u64 {
+        let k = i.to_f64()
+        let block = Body.block(k * 0.31 - 0.8, 1.0 + k * 0.9, 0.2 + 0.03 * k, 0.4, 1.0)
+        block.angle = 0.4 * n + k
+        w.bodies.push(block)
+    }
+    let ball = Body.ball(-4.0, 2.0, 0.3, 1.2)
+    ball.vx = 14.0
+    w.bodies.push(ball)
+    let last = energy(w)
+    for _ in 0..60u64 {
+        for _ in 0..8u64 { w.step() }
+        let now = energy(w)
+        assert now < last + 0.35
+        last = now
+    }
+}

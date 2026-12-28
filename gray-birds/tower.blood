@@ -1,0 +1,85 @@
+/// Builds the tower for each round: storeys of pillars and beams, with crates in the gaps.
+namespace gray_birds.tower
+
+/// Where the middle of every tower stands.
+pub const CENTER: f64 = 12.0
+const BEAM_HALF: f64 = 0.14
+
+/// A small seeded random generator (SplitMix64), so a seed always gives the same towers.
+pub struct Rng { state: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: seed } }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state += 0x9e3779b97f4a7c15
+    let z = r.state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111eb
+    z ^ (z >> 31u64)
+}
+
+/// A number from `lo` up to `hi`.
+pub fn Rng.between(mut r: Rng, lo: f64, hi: f64) -> f64 {
+    lo + (hi - lo) * (r.next() >> 11u64).to_f64() / 9007199254740992.0
+}
+
+/// How big a round's tower is.
+@derive(Copy, Eq, Show)
+pub struct Plan { bays: u64, storeys: u64, crates: f64, density: f64 }
+
+const SIZES: [(u64, u64); 10] = [
+    (1, 2), (1, 3), (2, 2), (2, 3), (1, 4), (2, 4), (3, 3), (3, 4), (2, 5), (3, 5),
+]
+
+/// Towers grow for ten rounds. After that they stay as big as the screen allows and get heavier.
+pub fn plan(round: u64) -> Plan {
+    let index = std.num.min(round, SIZES.len()) - 1
+    let extra = if round > SIZES.len() { (round - SIZES.len()).to_f64() } else { 0.0 }
+    let (bays, storeys) = SIZES[index]
+    Plan {
+        bays, storeys,
+        crates: std.f64.min(0.12 * (round - 1).to_f64(), 0.5),
+        density: 1.0 + 0.04 * extra,
+    }
+}
+
+/// The pieces of one tower, from the ground up.
+pub fn build(plan: Plan, mut rng: Rng) -> Vec<gray_birds.physics.Body> {
+    let pieces: Vec<gray_birds.physics.Body> = []
+    let floor = 0.0
+    let bays = plan.bays
+    for storey in 0..plan.storeys {
+        // Wide towers may get narrower as they go up.
+        if storey > 0 && bays > 1 && rng.between(0.0, 1.0) < 0.4 { bays -= 1 }
+        let bay = rng.between(1.25, 1.5)
+        let half_width = rng.between(0.14, 0.18)
+        let half_height = rng.between(0.55, 0.75)
+        let left = CENTER - bay * bays.to_f64() * 0.5
+        for i in 0..=bays {
+            let x = left + bay * i.to_f64()
+            pieces.push(block(x, floor + half_height, half_width, half_height, plan))
+        }
+        if storey > 0 {
+            for i in 0..bays {
+                if rng.between(0.0, 1.0) < plan.crates {
+                    let size = rng.between(0.2, 0.3)
+                    pieces.push(block(left + bay * (i.to_f64() + 0.5), floor + size, size, size, plan))
+                }
+            }
+        }
+        floor += half_height * 2.0
+        let span = bay * bays.to_f64() * 0.5 + half_width + 0.08
+        pieces.push(block(CENTER, floor + BEAM_HALF, span, BEAM_HALF, plan))
+        floor += BEAM_HALF * 2.0
+    }
+    if rng.between(0.0, 1.0) < plan.crates * 2.0 {
+        let size = rng.between(0.22, 0.32)
+        pieces.push(block(CENTER, floor + size, size, size, plan))
+    }
+    pieces
+}
+
+fn block(x: f64, y: f64, hw: f64, hh: f64, plan: Plan) -> gray_birds.physics.Body {
+    gray_birds.physics.Body.block(x, y, hw, hh, plan.density)
+}
