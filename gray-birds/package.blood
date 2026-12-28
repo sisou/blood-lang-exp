@@ -1,0 +1,7 @@
+/// Gray Birds: a slingshot game. The rules and the physics are Blood, compiled to WebAssembly.
+Package {
+    name: "gray-birds"
+    version: "0.1.0"
+    entry: "gray_birds.balance.main"
+    ffi: Ffi { symbols: ["gb_*"] }
+}

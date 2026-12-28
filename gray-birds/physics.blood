@@ -1,0 +1,466 @@
+/// A small 2D rigid-body engine: boxes and circles, with gravity, friction and restitution.
+///
+/// Contacts are found once per step and solved over several short substeps with soft constraints
+/// and warm starting, so stacks stay up and heavy hits stay stable. Units are metres, kilograms
+/// and seconds, and `y` points up.
+namespace gray_birds.physics
+
+pub const GRAVITY: f64 = 9.81
+/// Length of one `World.step`.
+pub const STEP: f64 = 0.008333333333333333
+const SUBSTEPS: u64 = 4
+const SUBSTEP: f64 = 0.0020833333333333333
+/// Allowed overlap that keeps resting contacts from flickering.
+const SLOP: f64 = 0.005
+/// Contacts are created this far ahead of touching, plus the distance the bodies can travel.
+const MARGIN: f64 = 0.02
+/// Fastest speed at which overlap is pushed apart.
+const MAX_PUSH: f64 = 3.0
+/// Impacts slower than this don't bounce.
+const BOUNCE_SPEED: f64 = 0.8
+
+@derive(Copy)
+pub enum Shape { Box, Circle }
+
+/// A rigid body. A circle stores its radius in both `hw` and `hh`.
+@derive(Copy)
+pub struct Body {
+    shape: Shape
+    hw: f64
+    hh: f64
+    x: f64
+    y: f64
+    angle: f64 = 0.0
+    vx: f64 = 0.0
+    vy: f64 = 0.0
+    spin: f64 = 0.0
+    inv_mass: f64 = 0.0
+    inv_inertia: f64 = 0.0
+    friction: f64 = 0.6
+    bounce: f64 = 0.0
+    /// How fast spin fades, per second. It stands in for rolling resistance.
+    spin_drag: f64 = 0.0
+    cos: f64 = 1.0
+    sin: f64 = 0.0
+    /// Movement since the start of the current step.
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    da: f64 = 0.0
+}
+
+/// One contact point. The normal points from `a` to `b`.
+@derive(Copy)
+struct Contact {
+    a: u64
+    b: u64
+    key: u64
+    nx: f64
+    ny: f64
+    ax: f64
+    ay: f64
+    bx: f64
+    by: f64
+    gap: f64
+    friction: f64
+    bounce: f64
+    normal_mass: f64 = 0.0
+    tangent_mass: f64 = 0.0
+    approach: f64 = 0.0
+    normal_impulse: f64 = 0.0
+    tangent_impulse: f64 = 0.0
+    peak_impulse: f64 = 0.0
+}
+
+@derive(Copy)
+struct Softness { bias_rate: f64, mass_scale: f64, impulse_scale: f64 }
+
+/// Body 0 is always the ground, whose surface is `y = 0`.
+pub struct World {
+    bodies: Vec<Body>
+    contacts: Vec<Contact>
+}
+
+pub fn World.new() -> World {
+    World {
+        bodies: [Body { shape: .Box, hw: 500.0, hh: 50.0, x: 0.0, y: -50.0, friction: 0.8 }]
+        contacts: []
+    }
+}
+
+pub fn Body.block(x: f64, y: f64, hw: f64, hh: f64, density: f64) -> Body {
+    let mass = 4.0 * hw * hh * density
+    let inertia = mass * (hw * hw + hh * hh) / 3.0
+    Body {
+        shape: .Box, hw, hh, x, y,
+        inv_mass: 1.0 / mass, inv_inertia: 1.0 / inertia, bounce: 0.05,
+    }
+}
+
+pub fn Body.ball(x: f64, y: f64, radius: f64, mass: f64) -> Body {
+    Body {
+        shape: .Circle, hw: radius, hh: radius, x, y,
+        inv_mass: 1.0 / mass, inv_inertia: 2.0 / (mass * radius * radius),
+        bounce: 0.3, spin_drag: 1.5,
+    }
+}
+
+pub fn Body.speed(b: Body) -> f64 { (b.vx * b.vx + b.vy * b.vy).sqrt() }
+
+/// Whether every body has all but stopped.
+pub fn World.at_rest(w: World) -> bool {
+    for b in w.bodies {
+        if b.speed() > 0.04 || b.spin.abs() > 0.04 { return false }
+    }
+    true
+}
+
+/// Advances the world by `STEP` seconds.
+pub fn World.step(mut w: World) {
+    find_contacts(mut w)
+    prepare(mut w)
+    let soft = softness(30.0)
+    let hard = softness(60.0)
+    for _ in 0..SUBSTEPS {
+        push_velocities(mut w)
+        warm_start(mut w)
+        solve(mut w, true, soft, hard)
+        push_positions(mut w)
+        solve(mut w, false, soft, hard)
+    }
+    bounce(mut w)
+}
+
+fn softness(hertz: f64) -> Softness {
+    let omega = 2.0 * std.f64.PI * hertz
+    let a1 = 20.0 + SUBSTEP * omega
+    let a2 = SUBSTEP * omega * a1
+    let a3 = 1.0 / (1.0 + a2)
+    Softness { bias_rate: omega / a1, mass_scale: a2 * a3, impulse_scale: a3 }
+}
+
+fn push_velocities(mut w: World) {
+    for b in mut w.bodies {
+        if b.inv_mass > 0.0 {
+            b.vy -= GRAVITY * SUBSTEP
+            b.spin /= 1.0 + b.spin_drag * SUBSTEP
+        }
+    }
+}
+
+fn push_positions(mut w: World) {
+    for b in mut w.bodies {
+        if b.inv_mass > 0.0 {
+            b.x += b.vx * SUBSTEP
+            b.y += b.vy * SUBSTEP
+            b.angle += b.spin * SUBSTEP
+            b.dx += b.vx * SUBSTEP
+            b.dy += b.vy * SUBSTEP
+            b.da += b.spin * SUBSTEP
+        }
+    }
+}
+
+// ── Finding contacts ────────────────────────────────────────────────────────────────────────────
+
+fn find_contacts(mut w: World) {
+    for b in mut w.bodies {
+        b.cos = b.angle.cos()
+        b.sin = b.angle.sin()
+        b.dx = 0.0
+        b.dy = 0.0
+        b.da = 0.0
+    }
+    let old = std.mem.take(mut w.contacts)
+    let found: Vec<Contact> = []
+    let count = w.bodies.len()
+    for i in 0..count {
+        for j in (i + 1)..count {
+            collide(w.bodies[i], w.bodies[j], i, j, mut found)
+        }
+    }
+    // Start from last step's impulses, so stacks don't have to be solved from zero.
+    for c in mut found {
+        for o in old {
+            if o.a == c.a && o.b == c.b && o.key == c.key {
+                c.normal_impulse = o.normal_impulse
+                c.tangent_impulse = o.tangent_impulse
+                break
+            }
+        }
+    }
+    w.contacts = found
+}
+
+fn collide(a: Body, b: Body, ia: u64, ib: u64, mut out: Vec<Contact>) {
+    let margin = MARGIN + (a.speed() + b.speed()) * STEP
+    // Boxes around the rotated shapes: a cheap way to skip pairs that are far apart.
+    let (aw, ah) = extent(a)
+    let (bw, bh) = extent(b)
+    if (a.x - b.x).abs() > aw + bw + margin { return }
+    if (a.y - b.y).abs() > ah + bh + margin { return }
+    match (a.shape, b.shape) {
+        (.Box, .Box) => boxes(a, b, ia, ib, margin, mut out)
+        (.Box, .Circle) => box_circle(a, b, ia, ib, margin, mut out)
+        (.Circle, .Box) => box_circle(b, a, ib, ia, margin, mut out)
+        (.Circle, .Circle) => circles(a, b, ia, ib, margin, mut out)
+    }
+}
+
+fn extent(b: Body) -> (f64, f64) {
+    match b.shape {
+        .Circle => (b.hw, b.hw)
+        .Box => {
+            let c = b.cos.abs()
+            let s = b.sin.abs()
+            (b.hw * c + b.hh * s, b.hw * s + b.hh * c)
+        }
+    }
+}
+
+/// Adds a contact at `(px, py)`, halfway between the two surfaces.
+fn touch(a: Body, b: Body, ia: u64, ib: u64, key: u64, nx: f64, ny: f64, px: f64, py: f64, gap: f64) -> Contact {
+    Contact {
+        a: ia, b: ib, key, nx, ny,
+        ax: px - a.x, ay: py - a.y, bx: px - b.x, by: py - b.y, gap,
+        friction: (a.friction * b.friction).sqrt(), bounce: std.f64.max(a.bounce, b.bounce),
+    }
+}
+
+fn circles(a: Body, b: Body, ia: u64, ib: u64, margin: f64, mut out: Vec<Contact>) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let dist = (dx * dx + dy * dy).sqrt()
+    let gap = dist - a.hw - b.hw
+    if gap > margin { return }
+    let nx = if dist > 0.000001 { dx / dist } else { 0.0 }
+    let ny = if dist > 0.000001 { dy / dist } else { 1.0 }
+    let reach = a.hw + gap * 0.5
+    out.push(touch(a, b, ia, ib, 0, nx, ny, a.x + nx * reach, a.y + ny * reach, gap))
+}
+
+fn box_circle(a: Body, b: Body, ia: u64, ib: u64, margin: f64, mut out: Vec<Contact>) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    // The circle's centre as the box sees it.
+    let lx = a.cos * dx + a.sin * dy
+    let ly = a.cos * dy - a.sin * dx
+    let qx = std.f64.clamp(lx, -a.hw, a.hw)
+    let qy = std.f64.clamp(ly, -a.hh, a.hh)
+    let ox = lx - qx
+    let oy = ly - qy
+    let dist = (ox * ox + oy * oy).sqrt()
+    let mx = 0.0
+    let my = 0.0
+    let depth = dist
+    if dist > 0.000001 {
+        mx = ox / dist
+        my = oy / dist
+    } else {
+        // The centre is inside the box: leave through the nearest side.
+        let side = a.hw - lx.abs()
+        let top = a.hh - ly.abs()
+        if side < top {
+            mx = if lx < 0.0 { -1.0 } else { 1.0 }
+            depth = -side
+        } else {
+            my = if ly < 0.0 { -1.0 } else { 1.0 }
+            depth = -top
+        }
+    }
+    let gap = depth - b.hw
+    if gap > margin { return }
+    let nx = a.cos * mx - a.sin * my
+    let ny = a.sin * mx + a.cos * my
+    let reach = b.hw + gap * 0.5
+    out.push(touch(a, b, ia, ib, 0, nx, ny, b.x - nx * reach, b.y - ny * reach, gap))
+}
+
+/// Finds the face with the least overlap, then clips the other box's facing edge against it.
+fn boxes(a: Body, b: Body, ia: u64, ib: u64, margin: f64, mut out: Vec<Contact>) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let ax = a.cos * dx + a.sin * dy
+    let ay = a.cos * dy - a.sin * dx
+    let bx = b.cos * dx + b.sin * dy
+    let by = b.cos * dy - b.sin * dx
+    let c = (a.cos * b.cos + a.sin * b.sin).abs()
+    let s = (a.cos * b.sin - a.sin * b.cos).abs()
+    let gaps: [f64; 4] = [
+        ax.abs() - a.hw - c * b.hw - s * b.hh,
+        ay.abs() - a.hh - s * b.hw - c * b.hh,
+        bx.abs() - b.hw - c * a.hw - s * a.hh,
+        by.abs() - b.hh - s * a.hw - c * a.hh,
+    ]
+    let axis: u64 = 0
+    for i in 1..4u64 {
+        // The bias keeps the choice steady when two faces are almost equal.
+        if gaps[i] > gaps[axis] + 0.002 { axis = i }
+    }
+    if gaps[axis] > margin { return }
+
+    let from_a = axis < 2
+    let r = if from_a { a } else { b }
+    let o = if from_a { b } else { a }
+    let sideways = axis % 2 == 0
+    // The reference face's normal, pointing at the other box.
+    let ux = if sideways { r.cos } else { -r.sin }
+    let uy = if sideways { r.sin } else { r.cos }
+    let toward = ux * (o.x - r.x) + uy * (o.y - r.y)
+    let flip = if toward < 0.0 { -1.0 } else { 1.0 }
+    let nx = ux * flip
+    let ny = uy * flip
+    let reach = if sideways { r.hw } else { r.hh }
+    let half = if sideways { r.hh } else { r.hw }
+    let tx = -ny
+    let ty = nx
+
+    // The edge of the other box that faces the reference face.
+    let mx = -(o.cos * nx + o.sin * ny)
+    let my = -(o.cos * ny - o.sin * nx)
+    let edge: u64 = 0
+    let v1x = o.hw
+    let v1y = o.hh
+    let v2x = o.hw
+    let v2y = o.hh
+    if mx.abs() > my.abs() {
+        edge = if mx > 0.0 { 0 } else { 1 }
+        let e = if mx > 0.0 { 1.0 } else { -1.0 }
+        v1x = e * o.hw
+        v2x = v1x
+        v1y = -e * o.hh
+        v2y = e * o.hh
+    } else {
+        edge = if my > 0.0 { 2 } else { 3 }
+        let e = if my > 0.0 { 1.0 } else { -1.0 }
+        v1y = e * o.hh
+        v2y = v1y
+        v1x = e * o.hw
+        v2x = -e * o.hw
+    }
+    // Each end as (distance along the face, height above it).
+    let p1x = o.x + o.cos * v1x - o.sin * v1y - r.x
+    let p1y = o.y + o.sin * v1x + o.cos * v1y - r.y
+    let p2x = o.x + o.cos * v2x - o.sin * v2y - r.x
+    let p2y = o.y + o.sin * v2x + o.cos * v2y - r.y
+    let s1 = p1x * tx + p1y * ty
+    let s2 = p2x * tx + p2y * ty
+    let d1 = p1x * nx + p1y * ny - reach
+    let d2 = p2x * nx + p2y * ny - reach
+    if std.f64.min(s1, s2) > half || std.f64.max(s1, s2) < -half { return }
+    let run = s2 - s1
+    let slope = if run.abs() > 0.000001 { (d2 - d1) / run } else { 0.0 }
+    let ends: [(f64, f64); 2] = [(s1, d1), (s2, d2)]
+    for i in 0..2u64 {
+        let along = std.f64.clamp(ends[i].0, -half, half)
+        let gap = ends[i].1 + slope * (along - ends[i].0)
+        if gap <= margin {
+            let up = reach + gap * 0.5
+            let px = r.x + tx * along + nx * up
+            let py = r.y + ty * along + ny * up
+            let key = axis * 16 + edge * 2 + i
+            let sign = if from_a { 1.0 } else { -1.0 }
+            out.push(touch(a, b, ia, ib, key, nx * sign, ny * sign, px, py, gap))
+        }
+    }
+}
+
+// ── Solving contacts ────────────────────────────────────────────────────────────────────────────
+
+fn cross(ax: f64, ay: f64, bx: f64, by: f64) -> f64 { ax * by - ay * bx }
+
+fn prepare(mut w: World) {
+    for c in mut w.contacts {
+        let a = w.bodies[c.a]
+        let b = w.bodies[c.b]
+        let ran = cross(c.ax, c.ay, c.nx, c.ny)
+        let rbn = cross(c.bx, c.by, c.nx, c.ny)
+        let rat = cross(c.ax, c.ay, -c.ny, c.nx)
+        let rbt = cross(c.bx, c.by, -c.ny, c.nx)
+        let mass = a.inv_mass + b.inv_mass
+        c.normal_mass = 1.0 / (mass + a.inv_inertia * ran * ran + b.inv_inertia * rbn * rbn)
+        c.tangent_mass = 1.0 / (mass + a.inv_inertia * rat * rat + b.inv_inertia * rbt * rbt)
+        c.approach = closing(a, b, c, c.nx, c.ny)
+    }
+}
+
+/// Speed of `b` relative to `a` at the contact, along `(ux, uy)`.
+@inline
+fn closing(a: Body, b: Body, c: Contact, ux: f64, uy: f64) -> f64 {
+    let vx = b.vx - b.spin * c.by - a.vx + a.spin * c.ay
+    let vy = b.vy + b.spin * c.bx - a.vy - a.spin * c.ax
+    vx * ux + vy * uy
+}
+
+@inline
+fn push(mut w: World, c: Contact, px: f64, py: f64) {
+    let ma = w.bodies[c.a].inv_mass
+    let mb = w.bodies[c.b].inv_mass
+    w.bodies[c.a].vx -= px * ma
+    w.bodies[c.a].vy -= py * ma
+    w.bodies[c.a].spin -= w.bodies[c.a].inv_inertia * cross(c.ax, c.ay, px, py)
+    w.bodies[c.b].vx += px * mb
+    w.bodies[c.b].vy += py * mb
+    w.bodies[c.b].spin += w.bodies[c.b].inv_inertia * cross(c.bx, c.by, px, py)
+}
+
+fn warm_start(mut w: World) {
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        let px = c.nx * c.normal_impulse - c.ny * c.tangent_impulse
+        let py = c.ny * c.normal_impulse + c.nx * c.tangent_impulse
+        push(mut w, c, px, py)
+    }
+}
+
+/// One pass over the contacts. `biased` passes also push overlapping bodies apart; the unbiased
+/// pass after it removes the speed that push added.
+fn solve(mut w: World, biased: bool, soft: Softness, hard: Softness) {
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        let a = w.bodies[c.a]
+        let b = w.bodies[c.b]
+        let moved = (b.dx - a.dx) * c.nx + (b.dy - a.dy) * c.ny +
+            b.da * cross(c.bx, c.by, c.nx, c.ny) - a.da * cross(c.ax, c.ay, c.nx, c.ny)
+        let gap = c.gap + moved
+        let bias = 0.0
+        let mass_scale = 1.0
+        let impulse_scale = 0.0
+        if gap > 0.0 {
+            bias = gap / SUBSTEP
+        } else if biased {
+            let rate = if a.inv_mass == 0.0 || b.inv_mass == 0.0 { hard } else { soft }
+            bias = std.f64.max(rate.bias_rate * std.f64.min(gap + SLOP, 0.0), -MAX_PUSH)
+            mass_scale = rate.mass_scale
+            impulse_scale = rate.impulse_scale
+        }
+        let vn = closing(a, b, c, c.nx, c.ny)
+        let want = c.normal_impulse - c.normal_mass * mass_scale * (vn + bias) -
+            impulse_scale * c.normal_impulse
+        let normal = std.f64.max(want, 0.0)
+        let dn = normal - c.normal_impulse
+        push(mut w, c, c.nx * dn, c.ny * dn)
+
+        let vt = closing(w.bodies[c.a], w.bodies[c.b], c, -c.ny, c.nx)
+        let limit = c.friction * normal
+        let tangent = std.f64.clamp(c.tangent_impulse - c.tangent_mass * vt, -limit, limit)
+        let dt = tangent - c.tangent_impulse
+        push(mut w, c, -c.ny * dt, c.nx * dt)
+
+        w.contacts[i].normal_impulse = normal
+        w.contacts[i].tangent_impulse = tangent
+        w.contacts[i].peak_impulse = std.f64.max(c.peak_impulse, normal)
+    }
+}
+
+fn bounce(mut w: World) {
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        if c.approach > -BOUNCE_SPEED || c.peak_impulse == 0.0 || c.bounce == 0.0 { continue }
+        let vn = closing(w.bodies[c.a], w.bodies[c.b], c, c.nx, c.ny)
+        let want = c.normal_impulse - c.normal_mass * (vn + c.bounce * c.approach)
+        let normal = std.f64.max(want, 0.0)
+        let dn = normal - c.normal_impulse
+        push(mut w, c, c.nx * dn, c.ny * dn)
+        w.contacts[i].normal_impulse = normal
+    }
+}

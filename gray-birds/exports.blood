@@ -1,0 +1,83 @@
+/// The functions the web page calls. Each game lives behind an opaque handle.
+namespace gray_birds.exports
+
+/// Numbers at the start of a snapshot, and for each body after it.
+const HEADER: u64 = 12
+const PER_BODY: u64 = 7
+
+@export("gb_new")
+pub fn gb_new(seed: u32) -> u64 {
+    std.hot.box_new<gray_birds.game.Game>(gray_birds.game.Game.new(seed.to_u64()))
+}
+
+@export("gb_free")
+pub fn gb_free(game: u64) {
+    let _ = std.hot.try_box_drop<gray_birds.game.Game>(game)
+}
+
+@export("gb_advance")
+pub fn gb_advance(game: u64, seconds: f64) {
+    std.hot.with_box_mut<gray_birds.game.Game, ()>(game) { g => g.advance(seconds) }
+}
+
+@export("gb_launch")
+pub fn gb_launch(game: u64, pull_x: f64, pull_y: f64) -> bool {
+    std.hot.with_box_mut<gray_birds.game.Game, bool>(game) { g => g.launch(pull_x, pull_y) }
+}
+
+@export("gb_next_round")
+pub fn gb_next_round(game: u64) {
+    std.hot.with_box_mut<gray_birds.game.Game, ()>(game) { g => g.next_round() }
+}
+
+/// Writes the pulled bird's position, then `(x, y)` for each dot of its path.
+@export("gb_preview")
+pub fn gb_preview(pull_x: f64, pull_y: f64, mut out: [f64]) {
+    let (px, py) = gray_birds.game.clamp_pull(pull_x, pull_y)
+    out[0] = gray_birds.game.SLING_X + px
+    out[1] = gray_birds.game.SLING_Y + py
+    let path = gray_birds.game.preview(px, py, out.len() / 2 - 1, 6)
+    for i in 0..path.len() {
+        out[i * 2 + 2] = path[i].0
+        out[i * 2 + 3] = path[i].1
+    }
+}
+
+/// Writes everything the page draws and returns the number of bodies. The layout is in `game.js`.
+@export("gb_snapshot")
+pub fn gb_snapshot(game: u64, mut out: [f64]) -> u32 {
+    let g = std.hot.box_take<gray_birds.game.Game>(game)
+    defer std.hot.box_put<gray_birds.game.Game>(game, move g)
+    write_snapshot(g, mut out)
+}
+
+fn write_snapshot(g: gray_birds.game.Game, mut out: [f64]) -> u32 {
+    out[0] = match g.phase { .Aim => 0.0, .Flight => 1.0, .Won => 2.0, .Over => 3.0 }
+    out[1] = g.round.to_f64()
+    out[2] = g.score.to_f64()
+    out[3] = g.birds.to_f64()
+    out[4] = g.standing.to_f64()
+    out[5] = g.pieces.len().to_f64()
+    out[6] = g.multiplier.to_f64()
+    out[7] = if g.flying { 1.0 } else { 0.0 }
+    out[8] = gray_birds.game.SLING_X
+    out[9] = gray_birds.game.SLING_Y
+    out[10] = gray_birds.game.MAX_PULL
+    out[11] = gray_birds.game.MIN_PULL
+    // The ground is body 0. The page draws it itself.
+    let count = std.num.min(g.world.bodies.len() - 1, (out.len() - HEADER) / PER_BODY)
+    for i in 0..count {
+        let b = g.world.bodies[i + 1]
+        let at = HEADER + i * PER_BODY
+        let is_piece = i < g.pieces.len()
+        out[at] = if is_piece { 0.0 } else { 1.0 }
+        // Drawing a little ahead hides that frames and physics steps don't line up.
+        out[at + 1] = b.x + b.vx * g.carry
+        out[at + 2] = b.y + b.vy * g.carry
+        out[at + 3] = b.angle + b.spin * g.carry
+        out[at + 4] = b.hw
+        out[at + 5] = b.hh
+        out[at + 6] = if is_piece && g.pieces[i].toppled { 1.0 } else { 0.0 }
+    }
+    count.to_u32()
+}

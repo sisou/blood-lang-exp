@@ -1,0 +1,58 @@
+/// A bot that plays rounds, to check that towers can be cleared and get harder.
+/// Run it with `blood run --release`.
+namespace gray_birds.balance
+
+/// What one bird can do, tried out on a copy of the game.
+fn try_shot(g: gray_birds.game.Game, x: f64, y: f64) -> gray_birds.game.Game {
+    let copy = g.clone()
+    let _ = copy.launch(x, y)
+    for _ in 0..1600u64 {
+        if copy.phase != .Flight { break }
+        copy.tick()
+    }
+    copy
+}
+
+/// Plays one round, picking the best of `tries` random pulls for each bird. Fewer tries make a
+/// weaker player. Returns the birds left over, or `.None` for a loss.
+pub fn play(mut g: gray_birds.game.Game, mut rng: gray_birds.tower.Rng, tries: u64) -> Option<u64> {
+    while g.phase == .Aim {
+        let best = g.clone()
+        let found = false
+        for _ in 0..tries {
+            let angle = rng.between(-0.1, 1.0)
+            let pull = rng.between(0.9, 1.5)
+            let after = try_shot(g, -pull * angle.cos(), -pull * angle.sin())
+            if !found || after.standing < best.standing {
+                best = after
+                found = true
+            }
+        }
+        g = best
+    }
+    if g.phase == .Won { .Some(g.birds) } else { .None }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("round pieces | wins and birds left, by shots tried per bird: 1, 3, 10\n")?
+    for round in [1u64, 2, 3, 4, 5, 6, 8, 10, 15] {
+        let pieces: u64 = 0
+        let cells = ""
+        for tries in [1u64, 3, 10] {
+            let games: u64 = 10
+            let wins: u64 = 0
+            let left: u64 = 0
+            for seed in 0..games {
+                let g = gray_birds.game.Game.at_round(seed * 7 + 1, round)
+                pieces += g.pieces.len()
+                let rng = gray_birds.tower.Rng.new(seed + 99)
+                if play(mut g, mut rng, tries) is .Some(n) {
+                    wins += 1
+                    left += n
+                }
+            }
+            cells.push(" | $wins/$games ($left)")
+        }
+        std.sys.Stdio.write_out("$round  ${pieces / 30}$cells\n")?
+    }
+}

@@ -1,0 +1,187 @@
+/// The rules: five birds a round, topple every piece, and unused birds multiply the round's score.
+namespace gray_birds.game
+
+pub const BIRDS: u64 = 5
+pub const PIECE_POINTS: u64 = 100
+/// The resting place of a loaded bird.
+pub const SLING_X: f64 = 0.0
+pub const SLING_Y: f64 = 1.9
+pub const MAX_PULL: f64 = 1.5
+/// Letting go of a shorter pull puts the bird back.
+pub const MIN_PULL: f64 = 0.25
+pub const BIRD_RADIUS: f64 = 0.32
+const BIRD_MASS: f64 = 0.7
+/// Launch speed for each metre of pull.
+const PULL_SPEED: f64 = 9.5
+
+/// A piece this far from upright (50°), this far down, or this far sideways counts as toppled.
+const TOPPLE_ANGLE: f64 = 0.8726646259971648
+const TOPPLE_DROP: f64 = 0.35
+const TOPPLE_SHOVE: f64 = 0.9
+
+/// A bird leaves the field after this many seconds, or sooner once it stops.
+const BIRD_LIFE: f64 = 6.0
+/// How long falling pieces may take after the last bird is gone.
+const LAST_WAIT: f64 = 6.0
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Aim, Flight, Won, Over }
+
+/// Where a piece was built, and whether it has been toppled. Once toppled, it stays toppled.
+@derive(Copy)
+pub struct Piece { x: f64, y: f64, toppled: bool }
+
+/// Bodies are the ground, then the pieces in order, then the bird while it's flying.
+pub struct Game {
+    world: gray_birds.physics.World
+    rng: gray_birds.tower.Rng
+    pieces: Vec<Piece>
+    phase: Phase
+    round: u64
+    score: u64
+    birds: u64
+    standing: u64
+    /// The multiplier a win was scored with.
+    multiplier: u64
+    flying: bool
+    age: f64
+    /// Seconds the bird has been slow, or the tower at rest.
+    still: f64
+    /// Time not yet simulated.
+    carry: f64
+}
+
+pub fn Game.new(seed: u64) -> Game { Game.at_round(seed, 1) }
+
+/// A new game that starts at a later round, for tests and the balance bot.
+pub fn Game.at_round(seed: u64, round: u64) -> Game {
+    let g = Game {
+        world: gray_birds.physics.World.new(), rng: gray_birds.tower.Rng.new(seed), pieces: [],
+        phase: .Aim, round: 0, score: 0, birds: 0, standing: 0, multiplier: 1,
+        flying: false, age: 0.0, still: 0.0, carry: 0.0,
+    }
+    g.start_round(round)
+    g
+}
+
+fn Game.start_round(mut g: Game, round: u64) {
+    g.world = gray_birds.physics.World.new()
+    g.pieces = []
+    for body in gray_birds.tower.build(gray_birds.tower.plan(round), mut g.rng) {
+        g.pieces.push(Piece { x: body.x, y: body.y, toppled: false })
+        g.world.bodies.push(body)
+    }
+    g.phase = .Aim
+    g.round = round
+    g.birds = BIRDS
+    g.standing = g.pieces.len()
+    g.multiplier = 1
+    g.flying = false
+    g.still = 0.0
+    g.carry = 0.0
+}
+
+/// Goes to the next round after a win. Does nothing in any other phase.
+pub fn Game.next_round(mut g: Game) {
+    if g.phase == .Won { g.start_round(g.round + 1) }
+}
+
+/// Shortens a pull to what the sling allows.
+pub fn clamp_pull(x: f64, y: f64) -> (f64, f64) {
+    let length = (x * x + y * y).sqrt()
+    if length <= MAX_PULL { return (x, y) }
+    (x * MAX_PULL / length, y * MAX_PULL / length)
+}
+
+fn loaded_bird(pull_x: f64, pull_y: f64) -> gray_birds.physics.Body {
+    let (px, py) = clamp_pull(pull_x, pull_y)
+    let bird = gray_birds.physics.Body.ball(SLING_X + px, SLING_Y + py, BIRD_RADIUS, BIRD_MASS)
+    bird.vx = -px * PULL_SPEED
+    bird.vy = -py * PULL_SPEED
+    bird
+}
+
+/// Fires a bird from a pull measured from the sling. Returns whether one was fired.
+pub fn Game.launch(mut g: Game, pull_x: f64, pull_y: f64) -> bool {
+    let (px, py) = clamp_pull(pull_x, pull_y)
+    if g.phase != .Aim || g.birds == 0 || px * px + py * py < MIN_PULL * MIN_PULL { return false }
+    g.world.bodies.push(loaded_bird(px, py))
+    g.birds -= 1
+    g.phase = .Flight
+    g.flying = true
+    g.age = 0.0
+    g.still = 0.0
+    true
+}
+
+/// The start of the path a pull would give, flown by the same physics as the real bird.
+pub fn preview(pull_x: f64, pull_y: f64, dots: u64, steps_between: u64) -> Vec<(f64, f64)> {
+    let world = gray_birds.physics.World.new()
+    world.bodies.push(loaded_bird(pull_x, pull_y))
+    let path: Vec<(f64, f64)> = []
+    for _ in 0..dots {
+        for _ in 0..steps_between { world.step() }
+        path.push((world.bodies[1].x, world.bodies[1].y))
+    }
+    path
+}
+
+/// Moves the game on by `seconds` of real time, in fixed physics steps.
+pub fn Game.advance(mut g: Game, seconds: f64) {
+    g.carry += std.f64.clamp(seconds, 0.0, 0.1)
+    while g.carry >= gray_birds.physics.STEP {
+        g.carry -= gray_birds.physics.STEP
+        g.tick()
+    }
+}
+
+/// One physics step, then the rules.
+pub fn Game.tick(mut g: Game) {
+    // Nothing moves while a settled tower waits for the next bird.
+    if !g.flying && g.still > 0.5 && g.phase != .Flight { return }
+    // An untouched tower doesn't need simulating before the first bird.
+    if g.phase == .Aim && g.birds == BIRDS { return }
+    g.world.step()
+    g.age += gray_birds.physics.STEP
+    g.mark_toppled()
+    if g.standing == 0 && (g.phase == .Aim || g.phase == .Flight) {
+        g.multiplier = g.birds + 1
+        g.score += PIECE_POINTS * g.pieces.len() * g.birds
+        g.phase = .Won
+    }
+    if g.flying { g.watch_bird() } else { g.watch_tower() }
+}
+
+fn Game.mark_toppled(mut g: Game) {
+    // Only a round in play scores.
+    if g.phase == .Won || g.phase == .Over { return }
+    for i in 0..g.pieces.len() {
+        let p = g.pieces[i]
+        if p.toppled { continue }
+        let b = g.world.bodies[i + 1]
+        if b.angle.abs() > TOPPLE_ANGLE || b.y < p.y - TOPPLE_DROP || (b.x - p.x).abs() > TOPPLE_SHOVE {
+            g.pieces[i].toppled = true
+            g.standing -= 1
+            g.score += PIECE_POINTS
+        }
+    }
+}
+
+fn Game.watch_bird(mut g: Game) {
+    let bird = g.world.bodies[g.pieces.len() + 1]
+    g.still = if bird.speed() < 0.4 { g.still + gray_birds.physics.STEP } else { 0.0 }
+    let gone = bird.x < -8.0 || bird.x > 26.0
+    if !gone && g.still < 0.4 && g.age < BIRD_LIFE { return }
+    g.world.bodies.truncate(g.pieces.len() + 1)
+    // Contact numbers may now point past the end.
+    g.world.contacts.retain { c => c.a < g.world.bodies.len() && c.b < g.world.bodies.len() }
+    g.flying = false
+    g.age = 0.0
+    g.still = 0.0
+    if g.phase == .Flight && g.birds > 0 { g.phase = .Aim }
+}
+
+fn Game.watch_tower(mut g: Game) {
+    g.still = if g.world.at_rest() { g.still + gray_birds.physics.STEP } else { 0.0 }
+    if g.phase == .Flight && (g.still > 0.5 || g.age > LAST_WAIT) { g.phase = .Over }
+}
