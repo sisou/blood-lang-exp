@@ -16,3 +16,9 @@ Whenever you add a new experiment folder, update `README.md` with:
 
 - a short description of the experiment
 - a link to its public web page, if it has one
+
+## GitHub Pages
+
+To give an experiment a public web page, put its static files in `<experiment>/site/`, with an `index.html`. Use relative links between them. Pushes to `main` publish it at `https://sisou.github.io/blood-lang-exp/<experiment>/`.
+
+The published site is public even though this repo is private, so only put files in `site/` that anyone may see.
