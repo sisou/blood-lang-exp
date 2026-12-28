@@ -1,5 +1,3 @@
-# AGENTS.md
-
 ## Repository structure
 
 This repo is a collection of individual, self-contained projects (experiments). Each experiment lives in its own top-level folder.
