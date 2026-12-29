@@ -1,0 +1,14 @@
+/// Reads the fixtures that upstream's Rust code wrote. Only tests use this.
+namespace albatross_light.testkit
+
+/// The bytes of a file in `fixtures/`. Tests run with the package as working directory.
+pub fn load(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("fixtures/$name")?
+}
+
+/// Decodes hex into a buffer of any length.
+pub fn unhex(s: str) -> Vec<u8> fails { std.Malformed } {
+    let out = Vec.new<u8>()
+    let _ = out.push_hex_decoded(s)?
+    out
+}

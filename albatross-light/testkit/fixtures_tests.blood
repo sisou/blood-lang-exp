@@ -1,0 +1,15 @@
+namespace albatross_light.testkit
+
+test "fixtures can be read" {
+    provide { std.sys.SystemFs } {
+        let raw = load("bls.json")?
+        let doc = std.json.Cursor.new(raw[..])
+        let cases = doc.field("verify")?
+        let n = 0u64
+        while cases.next_elem()? is .Some(c) {
+            assert unhex(c.field("sig")?.as_str()?)?.len() == 95
+            n = n + 1
+        }
+        assert n == 36
+    }
+}
