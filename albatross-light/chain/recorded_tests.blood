@@ -66,3 +66,42 @@ test "recorded votes of many validators replay" {
         assert done == Replayed { pushes: 8, undecodable: 0, events: 9, resets: 0, queries: 387 }
     }
 }
+
+// The recording of the test network has one long chain, which takes two minutes at -O0. These parts of it
+// can run at the same time. Each trusts the last block that the part before it has checked.
+
+@tag("slow")
+@timeout(ms: 180_000)
+test "recorded test network replays: elections with version 1" {
+    provide { std.sys.SystemFs } {
+        let done = replay_testnet(0, 115)?
+        assert done == Replayed { pushes: 115, undecodable: 0, events: 230, resets: 0, queries: 0 }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 180_000)
+test "recorded test network replays: the change to version 2" {
+    provide { std.sys.SystemFs } {
+        let done = replay_testnet(115, 230)?
+        assert done == Replayed { pushes: 115, undecodable: 0, events: 231, resets: 0, queries: 0 }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 180_000)
+test "recorded test network replays: elections with version 2" {
+    provide { std.sys.SystemFs } {
+        let done = replay_testnet(230, 345)?
+        assert done == Replayed { pushes: 115, undecodable: 0, events: 230, resets: 0, queries: 0 }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 180_000)
+test "recorded test network replays: the last elections, a checkpoint, and every block after it" {
+    provide { std.sys.SystemFs } {
+        let done = replay_testnet(345, 618)?
+        assert done == Replayed { pushes: 273, undecodable: 0, events: 340, resets: 0, queries: 0 }
+    }
+}

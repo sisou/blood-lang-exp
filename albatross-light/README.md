@@ -4,7 +4,7 @@ An experimental port of the light client of [Nimiq](https://www.nimiq.com)'s Alb
 
 A light client follows the chain without executing it. It downloads block headers and checks that the right validator made each block and that enough validators voted for each macro block.
 
-**This is an experiment.** Nobody has audited it or the cryptography in it, and it has never been connected to the Nimiq network. Don't trust it with anything of value.
+**This is an experiment.** Nobody has audited it or the cryptography in it. It has checked recorded blocks of Nimiq's test network, but it has never been connected to a network itself. Don't trust it with anything of value.
 
 ## What it does
 
@@ -31,7 +31,7 @@ Install [Blood](https://blood-lang.org) 0.0.26, then:
 ./albatross-light genesis main                  # the first block of the main network and its validators
 ./albatross-light block fixtures/genesis_test.dat
 ./albatross-light replay fixtures/chain_*.json  # push recorded blocks and compare with upstream
-blood test                                      # about 30 seconds; faster with --release
+blood test                                      # about 45 seconds; faster with --release
 ```
 
 As a library:
@@ -45,13 +45,15 @@ for event in pushed.events { .. } // Extended, Rebranched, Finalized, Fork, ..
 
 ## How it is checked
 
-Upstream's Rust code is the reference. The code in [`oracle/`](oracle/) runs it at a fixed commit and records what it does in [`fixtures/`](fixtures/): results of the cryptography, valid and damaged blocks, and eight chains with 1,185 steps and 14,950 queries. The tests repeat all of it and compare every result, event and answer. `oracle/generate.sh` writes the fixtures again; it needs Rust and a few minutes.
+Upstream's Rust code is the reference. The code in [`oracle/`](oracle/) runs it at a fixed commit and records what it does in [`fixtures/`](fixtures/): results of the cryptography, valid and damaged blocks, and eight made-up chains with 1,185 steps and 14,950 queries. The tests repeat all of it and compare every result, event and answer. `oracle/generate.sh` writes these fixtures again; it needs Rust and a few minutes.
 
 During development the port was also compared with upstream on random chains (more than 400,000 pushed blocks) and on random input for each layer. The only differences were the intended ones below. That comparison is not part of this folder.
 
 ### Blocks of the real network
 
-The fixtures come from small networks that exist only in the oracle. To compare the two clients on blocks of Nimiq's test network, record some:
+[`fixtures/chain_testnet.json`](fixtures/chain_testnet.json) is a recording of Nimiq's public test network from 30 December 2026. It has all 408 election blocks since genesis on 10 June, among them the change to version 2 of the protocol, the last checkpoint block, and each of the 209 blocks after it. The port does the same as upstream with all 618, and needs 5 seconds for it. There are no forks or skip blocks in it; only the made-up chains cover those.
+
+To make another recording and compare the two clients on it:
 
 ```sh
 oracle/record.sh testnet.json
@@ -63,8 +65,6 @@ The recorder uses upstream's network code. It downloads every election block sin
 It needs Git, Perl, Rust 1.97.1 or newer, [the packages that upstream is built with](https://github.com/nimiq/core-rs-albatross#installation), and a network that allows WebSocket connections. The build takes minutes and 5 GB in a temporary folder. To record more than once, set `CARGO_TARGET_DIR` to a folder that keeps most of it.
 
 The file holds blocks, results and the time of the recording, and nothing about your computer or the nodes it talked to. The nodes see your address, as they do with any client.
-
-No such recording is part of this folder yet. The recorder was tested with four of upstream's validators on one machine.
 
 ## Where it differs on purpose
 

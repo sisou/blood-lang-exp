@@ -15,8 +15,39 @@ priv fn replay(name: str) -> Replayed
     assert recording.name == name && recording.clock.ns == RECORDED_AT * 1_000_000
     assert recording.network == .UnitAlbatross && recording.policy == albatross_light.block.Policy.unit()
     let chain = recording.start()?
+    replay_steps(mut chain, recording.steps, recording.clock)?
+}
+
+/// Replays steps of `fixtures/chain_testnet.json`, which has blocks of Nimiq's public test network: all 408
+/// elections from June to December 2026, the last checkpoint block, and the 209 blocks after it. If these
+/// aren't the first steps, the chain takes the election block before them on trust.
+priv fn replay_testnet(from: u64, to: u64) -> Replayed
+    needs { std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, albatross_light.replay.BadRecording }
+{
+    let recording = recording_of("testnet")?
+    assert recording.network == .TestAlbatross && recording.policy == albatross_light.block.Policy.test()
+    assert albatross_light.block.genesis_block(.TestAlbatross) is .Some(b) && b.hash() == recording.genesis.hash()
+    assert recording.steps.len() == 618
+    let chain = recording.start()?
+    if from > 0 && recording.steps[from - 1] is .Change(before) {
+        let trusted = before.clone()
+        trusted.op = .PushPicoElection
+        let outcome = trusted.run(mut chain, recording.clock)
+        assert outcome.result == "Extended" && outcome.election_head == before.expected.election_head
+    }
+    replay_steps(mut chain, recording.steps[from..to], recording.clock)?
+}
+
+/// Does the steps on a chain and compares what comes of them.
+priv fn replay_steps(
+    mut chain: Blockchain, steps: [albatross_light.replay.Step], clock: std.time.Timestamp,
+) -> Replayed
+    needs { std.test.Asserts }
+    fails { std.json.Bad, std.Malformed }
+{
     let done = Replayed { pushes: 0, undecodable: 0, events: 0, resets: 0, queries: 0 }
-    for step in recording.steps {
+    for step in steps {
         match step {
             .Queries(queries) => {
                 for query in queries {
@@ -25,7 +56,7 @@ priv fn replay(name: str) -> Replayed
                 }
             }
             .Change(change) => {
-                let outcome = change.run(mut chain, recording.clock)
+                let outcome = change.run(mut chain, clock)
                 std.test.assert_eq("push ${done.pushes}, ${change.note}", outcome.result, change.expected.result)
                 assert outcome.events == change.expected.events
                 assert outcome.head == change.expected.head

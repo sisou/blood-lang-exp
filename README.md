@@ -11,4 +11,4 @@ A grayscale slingshot game in the style of Angry Birds, for phones and desktop. 
 
 ### [Albatross light client](albatross-light/)
 
-A port of the light client of the Nimiq blockchain from Rust to Blood. It checks blocks, votes and signatures and follows forks and validator elections, with the pairing cryptography written in Blood too. Recordings of the original's behaviour serve as its tests. It has no networking: you can inspect blocks and replay recorded chains on the command line.
+A port of the light client of the Nimiq blockchain from Rust to Blood. It checks blocks, votes and signatures and follows forks and validator elections, with the pairing cryptography written in Blood too. Recordings of the original's behaviour serve as its tests, among them every validator election of Nimiq's test network from June to December 2026. It has no networking: you can inspect blocks and replay recorded chains on the command line.
