@@ -1,13 +1,9 @@
 //! Writes the fixtures that `albatross-light` is tested against, by running upstream's own code.
 //! Everything is seeded, so two runs produce the same files. See `generate.sh`.
 
-mod blocks;
-mod crypto;
-mod scenarios;
-mod world;
-
 use std::{env, fs, path::Path};
 
+use albatross_light_oracle::{blocks, crypto, scenarios, write};
 use nimiq_genesis::NetworkInfo;
 use nimiq_primitives::{
     networks::NetworkId,
@@ -15,35 +11,6 @@ use nimiq_primitives::{
 };
 use nimiq_serde::Serialize;
 use serde_json::{json, Value};
-
-/// One JSON value per line inside the top-level arrays, so that diffs stay readable.
-pub fn write(dir: &Path, name: &str, v: &Value) {
-    let mut s = String::new();
-    match v {
-        Value::Object(map) => {
-            s.push_str("{\n");
-            for (i, (k, v)) in map.iter().enumerate() {
-                s.push_str(&format!("{}: ", json!(k)));
-                match v {
-                    Value::Array(items) if !items.is_empty() => {
-                        s.push_str("[\n");
-                        for (j, item) in items.iter().enumerate() {
-                            s.push_str(&item.to_string());
-                            s.push_str(if j + 1 < items.len() { ",\n" } else { "\n" });
-                        }
-                        s.push(']');
-                    }
-                    v => s.push_str(&v.to_string()),
-                }
-                s.push_str(if i + 1 < map.len() { ",\n" } else { "\n" });
-            }
-            s.push_str("}\n");
-        }
-        v => s = format!("{v}\n"),
-    }
-    fs::write(dir.join(name), s).unwrap();
-    println!("wrote {name}");
-}
 
 fn policy_table(name: &str) -> Value {
     let g = Policy::genesis_block_number();
@@ -94,7 +61,7 @@ fn genesis(dir: &Path, name: &str, id: NetworkId) {
     v["checkpoint"] = info
         .checkpoint()
         .map_or(Value::Null, |c| json!([c.block_number, c.hash.to_hex()]));
-    write(dir, &format!("genesis_{name}.json"), &v);
+    write(&dir.join(format!("genesis_{name}.json")), &v).unwrap();
 }
 
 fn main() {
@@ -104,27 +71,27 @@ fn main() {
     match args[1].as_str() {
         "main" => {
             let _ = Policy::get_or_init(MAINNET_POLICY);
-            write(dir, "policy_main.json", &policy_table("main"));
+            write(&dir.join("policy_main.json"), &policy_table("main")).unwrap();
             genesis(dir, "main", NetworkId::MainAlbatross);
         }
         "test" => {
             let _ = Policy::get_or_init(TESTNET_POLICY);
-            write(dir, "policy_test.json", &policy_table("test"));
+            write(&dir.join("policy_test.json"), &policy_table("test")).unwrap();
             genesis(dir, "test", NetworkId::TestAlbatross);
         }
         "crypto" => {
             let _ = Policy::get_or_init(TEST_POLICY);
-            write(dir, "mnt6.json", &crypto::mnt6());
-            write(dir, "bls.json", &crypto::bls());
-            write(dir, "ed25519.json", &crypto::ed25519());
-            write(dir, "vrf.json", &crypto::vrf());
-            write(dir, "hash.json", &crypto::hashes());
+            write(&dir.join("mnt6.json"), &crypto::mnt6()).unwrap();
+            write(&dir.join("bls.json"), &crypto::bls()).unwrap();
+            write(&dir.join("ed25519.json"), &crypto::ed25519()).unwrap();
+            write(&dir.join("vrf.json"), &crypto::vrf()).unwrap();
+            write(&dir.join("hash.json"), &crypto::hashes()).unwrap();
         }
         "unit" => {
             let _ = Policy::get_or_init(TEST_POLICY);
-            write(dir, "policy_unit.json", &policy_table("unit"));
+            write(&dir.join("policy_unit.json"), &policy_table("unit")).unwrap();
             genesis(dir, "unit", NetworkId::UnitAlbatross);
-            write(dir, "blocks.json", &blocks::fixtures());
+            write(&dir.join("blocks.json"), &blocks::fixtures()).unwrap();
             scenarios::all(dir);
         }
         other => panic!("unknown part {other}"),

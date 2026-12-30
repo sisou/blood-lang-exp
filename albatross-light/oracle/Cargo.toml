@@ -5,30 +5,69 @@ publish = false
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "albatross-light-oracle"
+path = "src/main.rs"
+
+[[bin]]
+name = "albatross-light-record"
+path = "src/bin/record.rs"
+required-features = ["network"]
+
+[[test]]
+name = "record"
+required-features = ["network"]
+
+[features]
+# Everything that talks to other nodes. It makes the build much longer.
+network = [
+    "clap",
+    "futures",
+    "nimiq-consensus",
+    "nimiq-network-interface",
+    "nimiq-network-libp2p",
+    "tokio/macros",
+    "tokio/rt-multi-thread",
+    "tokio/signal",
+    "tokio/time",
+    "tracing-subscriber",
+]
+
 [dependencies]
 ark-ec = "0.6"
 ark-ff = "0.6"
 ark-mnt6-753 = "0.6"
 ark-serialize = "0.6"
 ark-std = "0.6"
+clap = { version = "4.6", features = ["derive"], optional = true }
+futures = { workspace = true, optional = true }
 hex = "0.4"
 parking_lot = "0.13"
 rand = "0.10"
 serde_json = "1"
 tokio = { version = "1.52", features = ["sync"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
 nimiq-block = { workspace = true }
 nimiq-blockchain-interface = { workspace = true }
 nimiq-bls = { workspace = true, features = ["serde-derive"] }
 nimiq-collections = { workspace = true }
+nimiq-consensus = { workspace = true, optional = true }
 nimiq-genesis = { workspace = true }
 nimiq-hash = { workspace = true }
 nimiq-keys = { workspace = true, features = ["serde-derive"] }
 nimiq-light-blockchain = { workspace = true }
+nimiq-network-interface = { workspace = true, optional = true }
+nimiq-network-libp2p = { workspace = true, features = ["kad", "tokio-websocket"], optional = true }
 nimiq-primitives = { workspace = true, features = ["coin", "networks", "policy", "slots", "tendermint"] }
 nimiq-serde = { workspace = true }
 nimiq-transaction = { workspace = true }
 nimiq-vrf = { workspace = true, features = ["fuzzing", "serde-derive"] }
+
+[dev-dependencies]
+nimiq-database = { workspace = true }
+nimiq-test-utils = { workspace = true }
+nimiq-utils = { workspace = true, features = ["spawn"] }
 
 [lints]
 workspace = true

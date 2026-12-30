@@ -85,8 +85,12 @@ priv fn read_network(byte: u64) -> albatross_light.block.NetworkId fails { BadRe
 }
 
 priv fn read_policy(name: str) -> albatross_light.block.Policy fails { BadRecording } {
-    if name != "unit" { fail BadRecording { reason: "there is no policy \"$name\"" } }
-    albatross_light.block.Policy.unit()
+    match name {
+        "main" => albatross_light.block.Policy.main(),
+        "test" => albatross_light.block.Policy.test(),
+        "unit" => albatross_light.block.Policy.unit(),
+        _ => fail BadRecording { reason: "there is no policy \"$name\"" },
+    }
 }
 
 priv fn read_clock(milliseconds: i64) -> std.time.Timestamp fails { BadRecording } {

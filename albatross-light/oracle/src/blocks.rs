@@ -8,7 +8,10 @@ use nimiq_transaction::reward::RewardTransaction;
 use rand::RngExt;
 use serde_json::{json, Value};
 
-use crate::world::{hex_of, Opts, Recorder, World, NETWORK, NOW};
+use crate::{
+    recorder::{hex_of, Recorder},
+    world::{Opts, World, NETWORK, NOW},
+};
 
 /// The fields a decoder must recover, and every hash derived from them.
 pub fn describe(b: &Block) -> Value {
@@ -63,7 +66,7 @@ pub fn fixtures() -> Value {
     let mut samples = vec![];
     for version in [1u16, 2] {
         let genesis = w.genesis(set.clone(), version);
-        let rec = Recorder::new(&genesis);
+        let rec = Recorder::new(NETWORK, &genesis, NOW);
         let lb = rec.light.read();
         samples.push(genesis.clone());
         samples.push(w.micro(&lb, &genesis, Opts::default()));

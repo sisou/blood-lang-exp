@@ -72,3 +72,25 @@ test "a micro block can't be pushed as a macro block" {
         }
     }
 }
+
+test "recordings of the public networks start from their genesis blocks" {
+    provide { std.sys.SystemFs } {
+        let unit = albatross_light.testkit.load_steps("forks", 1)?
+        let start = unit.find("\"genesis\": \"")? + 12
+        let genesis = unit[start..start + unit[start..].find("\"")?]
+        for (name, byte, policy) in [
+            ("main", 24u64, albatross_light.block.Policy.main()), ("test", 5, albatross_light.block.Policy.test()),
+        ] {
+            let block = albatross_light.testkit.load("genesis_$name.dat")?
+            let json = unit.replace(genesis, std.text.to_hex(block))
+                .replace("\"policy\": \"unit\"", "\"policy\": \"$name\"")
+                .replace("\"network\": 7", "\"network\": $byte")
+            let recording = Recording.read(json)?
+            assert recording.policy == policy
+            let chain = recording.start()?
+            // The block that was recorded on the unit test network is far below these genesis blocks.
+            let .Change(change) = recording.steps[0] else { fail std.NotFound {} }
+            assert change.run(mut chain, recording.clock).result == "Ignored"
+        }
+    }
+}

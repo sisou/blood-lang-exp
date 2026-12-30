@@ -45,9 +45,26 @@ for event in pushed.events { .. } // Extended, Rebranched, Finalized, Fork, ..
 
 ## How it is checked
 
-Upstream's Rust code is the reference. The program in [`oracle/`](oracle/) runs it at a fixed commit and records what it does in [`fixtures/`](fixtures/): results of the cryptography, valid and damaged blocks, and eight chains with 1,185 steps and 14,950 queries. The tests repeat all of it and compare every result, event and answer. `oracle/generate.sh` writes the fixtures again; it needs Rust and a few minutes.
+Upstream's Rust code is the reference. The code in [`oracle/`](oracle/) runs it at a fixed commit and records what it does in [`fixtures/`](fixtures/): results of the cryptography, valid and damaged blocks, and eight chains with 1,185 steps and 14,950 queries. The tests repeat all of it and compare every result, event and answer. `oracle/generate.sh` writes the fixtures again; it needs Rust and a few minutes.
 
 During development the port was also compared with upstream on random chains (more than 400,000 pushed blocks) and on random input for each layer. The only differences were the intended ones below. That comparison is not part of this folder.
+
+### Blocks of the real network
+
+The fixtures come from small networks that exist only in the oracle. To compare the two clients on blocks of Nimiq's test network, record some:
+
+```sh
+oracle/record.sh testnet.json
+./albatross-light replay testnet.json
+```
+
+The recorder uses upstream's network code. It downloads every election block since genesis and the last checkpoint block, follows the chain for three minutes, then gives all of it to upstream's light client and writes down each block and what came of it. `oracle/record.sh --help` lists the options, such as `--network main`.
+
+It needs Git, Perl, Rust 1.97.1 or newer, [the packages that upstream is built with](https://github.com/nimiq/core-rs-albatross#installation), and a network that allows WebSocket connections. The build takes minutes and 5 GB in a temporary folder. To record more than once, set `CARGO_TARGET_DIR` to a folder that keeps most of it.
+
+The file holds blocks, results and the time of the recording, and nothing about your computer or the nodes it talked to. The nodes see your address, as they do with any client.
+
+No such recording is part of this folder yet. The recorder was tested with four of upstream's validators on one machine.
 
 ## Where it differs on purpose
 
@@ -78,7 +95,7 @@ Medians of `blood bench` on a shared 4-core cloud machine, so only a rough guide
 | [`curve25519/`](curve25519/) | Ed25519 signatures and the random seeds |
 | [`replay/`](replay/), [`cli/`](cli/) | reading recorded chains, and the command line program |
 | [`testkit/`](testkit/) | loading fixtures in tests |
-| [`oracle/`](oracle/), [`fixtures/`](fixtures/) | upstream's behaviour and the Rust program that records it |
+| [`oracle/`](oracle/), [`fixtures/`](fixtures/) | upstream's behaviour and the Rust programs that record it |
 
 Comments name the upstream file that a piece of code follows.
 

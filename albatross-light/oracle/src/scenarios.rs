@@ -12,7 +12,8 @@ use nimiq_primitives::{networks::NetworkId, policy::Policy, slots_allocation::Va
 use nimiq_vrf::VrfSeed;
 
 use crate::{
-    world::{slot_range, Opts, Recorder, World, NOW},
+    recorder::Recorder,
+    world::{slot_range, Opts, World, NETWORK, NOW},
     write,
 };
 
@@ -29,7 +30,7 @@ fn world(seed: u64) -> (World, Validators, Validators) {
 /// Three epochs of every kind of valid block, changing validators and upgrading to version 2.
 fn long_chain() -> Recorder {
     let (mut w, a, b) = world(20);
-    let mut r = Recorder::new(&w.genesis(a.clone(), 1));
+    let mut r = Recorder::new(NETWORK, &w.genesis(a.clone(), 1), NOW);
     r.query();
     for epoch in 0..3 {
         for batch in 0..4 {
@@ -66,7 +67,7 @@ type Macro<'a> = &'a dyn Fn(&mut MacroHeader);
 fn rejections(version: u16) -> Recorder {
     let (mut w, a, b) = world(30 + version as u64);
     let genesis = w.genesis(a.clone(), version);
-    let mut r = Recorder::new(&genesis);
+    let mut r = Recorder::new(NETWORK, &genesis, NOW);
     r.extend(&mut w, 3, 0);
     let light = r.light.clone();
 
@@ -302,7 +303,7 @@ fn election_rejections(w: &mut World, r: &mut Recorder, elect: &Validators) {
 fn forks() -> Recorder {
     let (mut w, a, _) = world(40);
     let genesis = w.genesis(a, 1);
-    let mut r = Recorder::new(&genesis);
+    let mut r = Recorder::new(NETWORK, &genesis, NOW);
     let light = r.light.clone();
     r.extend(&mut w, 2, 0);
 
@@ -409,7 +410,7 @@ fn forks() -> Recorder {
 fn rebranch_to_macro() -> Recorder {
     let (mut w, a, b) = world(50);
     let genesis = w.genesis(a, 1);
-    let mut r = Recorder::new(&genesis);
+    let mut r = Recorder::new(NETWORK, &genesis, NOW);
     let light = r.light.clone();
     for election in [false, true] {
         let number = r.head().block_number() + BATCH;
@@ -446,7 +447,7 @@ fn rebranch_to_macro() -> Recorder {
 fn macro_sync() -> Recorder {
     let (mut w, a, b) = world(60);
     let genesis = w.genesis(a.clone(), 1);
-    let mut r = Recorder::new(&genesis);
+    let mut r = Recorder::new(NETWORK, &genesis, NOW);
     let light = r.light.clone();
     let at = |n: u32| genesis.block_number() + n;
 
@@ -511,7 +512,7 @@ fn macro_sync() -> Recorder {
 fn pico_sync() -> Recorder {
     let (mut w, a, b) = world(70);
     let genesis = w.genesis(a.clone(), 1);
-    let mut r = Recorder::new(&genesis);
+    let mut r = Recorder::new(NETWORK, &genesis, NOW);
     let light = r.light.clone();
     let at = |n: u32| genesis.block_number() + n;
     let head = r.head();
@@ -565,7 +566,7 @@ fn many_validators() -> Recorder {
     let mut w = World::new(80, 64);
     let mut spec: Vec<(usize, u16)> = (0..64).map(|i| (i, 8)).collect();
     let all = w.set(&spec);
-    let mut r = Recorder::new(&w.genesis(all, 1));
+    let mut r = Recorder::new(NETWORK, &w.genesis(all, 1), NOW);
     let light = r.light.clone();
     let genesis = r.head();
     let at = |n: u32| genesis.block_number() + n;
@@ -602,6 +603,6 @@ pub fn all(dir: &Path) {
         ("pico_sync", pico_sync()),
         ("many_validators", many_validators()),
     ] {
-        write(dir, &format!("chain_{name}.json"), &r.finish(name));
+        write(&dir.join(format!("chain_{name}.json")), &r.finish(name)).unwrap();
     }
 }
