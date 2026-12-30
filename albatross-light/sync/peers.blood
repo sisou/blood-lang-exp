@@ -22,8 +22,8 @@ pub enum Fault {
     Refused(albatross_light.block.BlockError)
 }
 
-/// What may be wrong with this client if several peers sent blocks that fail the same check, and none sent
-/// one that passes.
+/// What may be wrong with this client. All but `Start` mean that several peers sent blocks that fail the same check,
+/// and none sent one that passes.
 @derive(Copy, Eq, Show)
 pub enum Doubt {
     /// The clock of this computer may be slow.
@@ -32,6 +32,8 @@ pub enum Doubt {
     Version
     /// The first block or the rules of this client may be wrong. This is the check.
     Rules(albatross_light.block.BlockError)
+    /// Peers don't have the block that the chain has to start with.
+    Start
 }
 
 priv fn doubt_of(why: albatross_light.block.BlockError) -> Doubt {

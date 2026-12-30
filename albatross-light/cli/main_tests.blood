@@ -37,7 +37,7 @@ test "help goes to standard output" {
 }
 
 test "a full disk is an error" {
-    provide { std.sys.Stdio.Full, std.sys.MemFs, Offline } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Full, std.sys.MemFs, Offline } {
         assert perform(cli.parse<Args>(["genesis"])?) == 1
     }
 }

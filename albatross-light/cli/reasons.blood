@@ -76,5 +76,6 @@ priv fn doubt_text(doubt: albatross_light.sync.Doubt) -> str {
         .Clock => "the blocks of several nodes seem to be from the future: is the clock of this computer right?",
         .Version => "the blocks of several nodes have a version that this program doesn't know: it may be too old",
         .Rules(error) => "the blocks of several nodes are invalid (${error.name()}): is this the right network?",
+        .Start => "the nodes don't have the block that this client starts from: is this the right network?",
     }
 }

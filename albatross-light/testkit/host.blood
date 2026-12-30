@@ -62,6 +62,8 @@ priv struct Line {
     uses: Vec<(u32, Protocol)> = []
     has_joined: bool = false
     ping_at: u64 = std.u64.MAX
+    /// When to tell the client of other nodes again.
+    update_at: u64 = std.u64.MAX
 }
 
 /// An honest node that listens on port 9000 and this number of 127.0.0.1.
@@ -124,7 +126,7 @@ priv fn announce(mut h: Host, block: albatross_light.block.Block) {
 priv fn next_act(h: Host, now: u64) -> u64 {
     let at = if h.until > now { h.until } else { std.u64.MAX }
     if h.manner == .Mute { return at }
-    for line in h.lines { at = std.num.min(at, line.ping_at) }
+    for line in h.lines { at = std.num.min(at, std.num.min(line.ping_at, line.update_at)) }
     at
 }
 
@@ -236,7 +238,7 @@ priv fn talk(mut h: Host, i: u64, blocks: Vec<albatross_light.block.Block>, heig
         let place = h.lines[i].uses.find_index({ u => u.0 == stream })
         assert place.is_some()
         match h.lines[i].uses[place ?? 0].1 {
-            .Discovery => introduce(mut h, i, bytes)
+            .Discovery => introduce(mut h, i, bytes, now)
             .Gossip => {}
             .Request => {
                 let answered: Option<Vec<u8>> = try answer(h.manner, blocks, height, bytes)
@@ -252,6 +254,12 @@ priv fn talk(mut h: Host, i: u64, blocks: Vec<albatross_light.block.Block>, heig
         let question = h.lines[i].node.open(albatross_light.messages.REQRES)
         h.lines[i].node.send(question, framed([0xa5, 3]))
     }
+    if h.lines[i].update_at <= now {
+        h.lines[i].update_at = now + UPDATE_INTERVAL
+        let body: Vec<u8> = [2]
+        push_contacts(mut body, h.contacts)
+        h.lines[i].node.send(NODE_DISCOVERY, discovery_message(body))
+    }
 }
 
 /// Reads what the client says about its head.
@@ -266,8 +274,11 @@ priv fn hear_answer(mut h: Host, i: u64, stream: u32) {
     h.client_head = number
 }
 
+/// How often clients want to be told of other nodes.
+priv const UPDATE_INTERVAL: u64 = 600 * SECOND
+
 /// Does the node's part of the discovery handshake after a message of the client.
-priv fn introduce(mut h: Host, i: u64, message: [u8]) {
+priv fn introduce(mut h: Host, i: u64, message: [u8], now: u64) {
     assert message.len() == 12 + std.bytes.load_u32_be(message, 4).to_u64()
     if message[12] == 1 {
         h.lines[i].has_joined = true
@@ -275,6 +286,9 @@ priv fn introduce(mut h: Host, i: u64, message: [u8]) {
         let guest = albatross_light.noise.PeerId { key: [0; 32] }
         assert message[13] == 0 && std.slice.copy_bytes(mut guest.key, message[14..46]) == 32
         h.guests.insert(guest)
+        // At the end is how often it wants to be told of nodes, and that it knows none.
+        assert message.ends_with([1, 0xd8, 4, 0])
+        h.lines[i].update_at = now + UPDATE_INTERVAL
         return
     }
     // The nonce of the client follows the address that it dialed.
@@ -284,9 +298,13 @@ priv fn introduce(mut h: Host, i: u64, message: [u8]) {
     body.push_bytes(signature(h.identity, 1, message[nonce..nonce + 32]))
     // It doesn't want to be told of nodes later.
     body.push(0)
-    albatross_light.block.push_varint(mut body, h.contacts.len())
-    for known in h.contacts { body.push_bytes(known) }
+    push_contacts(mut body, h.contacts)
     h.lines[i].node.send(NODE_DISCOVERY, discovery_message(body))
+}
+
+priv fn push_contacts(mut body: Vec<u8>, contacts: Vec<Vec<u8>>) {
+    albatross_light.block.push_varint(mut body, contacts.len())
+    for known in contacts { body.push_bytes(known) }
 }
 
 /// The first message of a node in the discovery handshake.

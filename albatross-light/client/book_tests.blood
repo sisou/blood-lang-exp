@@ -9,12 +9,15 @@ priv fn learned(number: u64) -> albatross_light.transport.Address {
     albatross_light.transport.Address { host: "node$number.example", port: 443, secure: true }
 }
 
-/// A book with so many addresses of each kind.
+/// A book with so many addresses of each kind. No node has told more of them than its share.
 priv fn book_of(seeds: u64, others: u64) -> Book {
     let book = Book.new([seed(n) for n in 0..seeds], 7)
-    for n in 0..others { book.learn(learned(n)) }
+    for n in 0..others { book.learn(learned(n), n / SHARE, 0) }
     book
 }
+
+/// Whether an address that a node told is in the book.
+priv fn has(book: Book, number: u64) -> bool { find_address(book, learned(number)) is .Some(_) }
 
 /// The hosts that are picked at this time until there are none any more.
 priv fn picked(mut book: Book, now: u64, wanted: u64) -> Vec<str> {
@@ -140,7 +143,17 @@ test "a client without any connection doesn't wait long" {
     }
 }
 
-test "no address is forgotten because the client is offline" {
+test "it isn't told at all that an address which a node told is of no use" {
+    let book = book_of(0, 1)
+    let place = book.entries[0].place
+    for how in [Ending.Unreached, .Refused, .Duplicate, .Banned, .Unfit] { assert !book.ended(place, how, 0) }
+    // Once there was a connection, it's like any other.
+    for (how, is_news) in [(Ending.Failed, true), (.Unreached, true), (.Unreached, false), (.Refused, true)] {
+        assert book.ended(place, how, 0) == is_news
+    }
+}
+
+test "no address is of no use because the client is offline" {
     let book = book_of(0, 1)
     let .Some((place, _)) = book.pick(0, WANTED) else { fail std.NotFound {} }
     let now: u64 = 0
@@ -151,9 +164,9 @@ test "no address is forgotten because the client is offline" {
     }
     // These failures don't count later either.
     for _ in 0..2 { book.ended(place, .Unreached, now) }
-    assert book.len() == 1
+    assert !is_useless(book.entries[0], now)
     book.ended(place, .Unreached, now)
-    assert book.len() == 0
+    assert is_useless(book.entries[0], now)
 }
 
 test "a client that is offline doesn't try a hundred addresses all the time" {
@@ -187,65 +200,105 @@ test "offline, addresses that were good are tried more often than the others" {
 
 test "only secure addresses are learned, and each only once" {
     let book = book_of(1, 0)
-    book.learn(albatross_light.transport.Address { host: "192.168.0.1", port: 80, secure: false })
-    assert book.len() == 1
-    for _ in 0..2 { book.learn(learned(1)) }
-    assert book.len() == 2
+    book.learn(albatross_light.transport.Address { host: "192.168.0.1", port: 80, secure: false }, 0, 0)
+    assert book.entries.len() == 1
+    for _ in 0..2 { book.learn(learned(1), 0, 0) }
+    assert book.entries.len() == 2
     // A node can't make one of ours into one that can be forgotten.
-    book.learn(seed(0))
-    assert book.len() == 2 && book.entries.count({ entry => entry.seed }) == 1
+    book.learn(seed(0), 0, 0)
+    assert book.entries.len() == 2 && book.entries.count({ entry => entry.seed }) == 1
 }
 
 test "a hundred learned addresses are enough" {
     let book = book_of(3, 150)
-    assert book.len() == 103
+    assert book.entries.len() == 103 && [n for n in 0u64..150 if has(book, n)] == [n for n in 0u64..100]
     let .Some(i) = book.entries.find_index({ entry => !entry.seed }) else { fail std.NotFound {} }
     let place = book.entries[i].place
     for _ in 0..3 { book.ended(place, .Unreached, 0) }
-    assert book.len() == 102
-    book.learn(learned(500))
-    book.learn(learned(501))
-    assert book.len() == 103
+    // It stays until there is something better.
+    assert book.entries.len() == 103
+    book.learn(learned(500), 20, 0)
+    book.learn(learned(501), 20, 0)
+    assert book.entries.len() == 103 && has(book, 500) && !has(book, 501)
 }
 
-test "a learned address is forgotten when it's of no use" {
+/// The numbers of the learned addresses below `end` that are in the book.
+priv fn known(book: Book, end: u64) -> Vec<u64> { [n for n in 0..end if has(book, n)] }
+
+test "a node can fill the book, but others get their share from it" {
+    let book = book_of(1, 0)
+    for n in 0u64..150 { book.learn(learned(n), 1, 0) }
+    assert known(book, 150) == [n for n in 0u64..100]
+    for teller in 2u64..=8 {
+        for n in 0u64..50 { book.learn(learned(teller * 1000 + n), teller, 0) }
+        assert count_told(book, teller) == SHARE && count_told(book, 1) == 100 - (teller - 1) * SHARE
+    }
+    // When everybody has the same, nobody gives anything any more.
+    for n in 0u64..50 { book.learn(learned(9000 + n), 9, 0) }
+    assert count_told(book, 9) == 100 - 8 * SHARE && count_told(book, 1) == SHARE
+    assert book.entries.len() == 101
+}
+
+test "a node that has its share only replaces what it told itself" {
+    let book = book_of(1, 100)
+    // One node has told the addresses from 0 on, another those from 12 on.
+    for entry in book.entries[1..15].to_vec() {
+        for _ in 0..3 { book.ended(entry.place, .Unreached, 0) }
+    }
+    for n in 100u64..105 { book.learn(learned(n), 1, 0) }
+    assert known(book, 105) == [n for n in 0u64..102 if n != 12 && n != 13]
+}
+
+test "what is given up first" {
+    let book = book_of(1, 100)
+    let places = [entry.place for entry in book.entries]
+    // Some have never been of use, some have, and one is in use.
+    for (at, was_useful, failures) in [(10u64, true, 5u64), (20, false, 3), (30, false, 4), (40, true, 3), (50, false, 9)] {
+        if was_useful { book.ended(places[at], .Useful, 0) }
+        for _ in 0..failures { book.ended(places[at], .Unreached, 0) }
+    }
+    book.entries[50].busy = true
+    let gone: Vec<u64> = []
+    for n in 100u64..106 {
+        let before = known(book, 106)
+        book.learn(learned(n), 20, 0)
+        let after = known(book, 106)
+        for m in before { if !after.contains(m) { gone.push(m) } }
+    }
+    // The address with the number n has the place n + 1.
+    assert gone == [29, 19, 9, 39]
+}
+
+test "a client is never stuck with addresses that were good once" {
+    for is_short in [false, true] {
+        let book = book_of(1, 0)
+        for n in 0u64..100 { book.learn(learned(n), 1, 0) }
+        for entry in book.entries[1..].to_vec() {
+            book.ended(entry.place, .Useful, 0)
+            for _ in 0..3 { book.ended(entry.place, .Unreached, 0) }
+        }
+        book.is_short = is_short
+        for n in 100u64..130 { book.learn(learned(n), 1, 0) }
+        assert known(book, 130).len() == 100 && [n for n in 100u64..130 if !has(book, n)].is_empty()
+    }
+}
+
+test "what makes an address one of no use" {
     let book = book_of(1, 1)
-    let (seed_place, place) = (book.entries[0].place, book.entries[1].place)
-    // Failures only count in a row, and as long as there are connections, none is the last straw.
-    for how in [Ending.Unreached, .Unreached, .Useful, .Unreached, .Unfit, .Failed, .Failed] {
+    let place = book.entries[1].place
+    // Failures only count in a row.
+    for how in [Ending.Unreached, .Unreached, .Useful, .Unreached, .Unfit] {
         book.ended(place, how, 0)
-        assert book.entries.len() == 2
+        assert !is_useless(book.entries[1], 0)
     }
-    book.ended(place, .Unreached, 0)
-    assert book.entries.len() == 1
-    for how in [Ending.Unreached, .Failed, .Unfit, .Duplicate, .Banned, .Unreached] { book.ended(seed_place, how, 0) }
-    assert book.entries.len() == 1
-
-    // Its place isn't used again.
-    book.learn(learned(1))
-    let again = book.entries[1].place
-    assert again > place
-    book.ended(place, .Unreached, 0)
-    for how in [Ending.Duplicate, .Duplicate, .Banned] {
-        assert book.entries.len() == 2
-        book.ended(again, how, 0)
-    }
-    assert book.entries.len() == 1
-}
-
-test "an address that was good is kept while there are too few connections" {
-    let book = book_of(1, 2)
-    let (place, other) = (book.entries[1].place, book.entries[2].place)
-    book.is_short = true
     book.ended(place, .Failed, 0)
-    for _ in 0..5 {
-        book.ended(place, .Unreached, 0)
-        book.ended(other, .Unreached, 0)
+    assert is_useless(book.entries[1], 0)
+    for how in [Ending.Duplicate, .Banned] {
+        book.ended(place, .Useful, 0)
+        assert !is_useless(book.entries[1], 0)
+        book.ended(place, how, 0)
+        assert is_useless(book.entries[1], 0)
     }
-    assert [entry.place for entry in book.entries[1..]] == [place]
-    book.is_short = false
-    book.ended(place, .Unreached, 0)
-    assert book.entries.len() == 1
 }
 
 test "addresses of no use make room for others" {
@@ -254,10 +307,49 @@ test "addresses of no use make room for others" {
         for place in [entry.place for entry in book.entries if !entry.seed][..3] {
             for _ in 0..times { book.ended(place, how, 0) }
         }
-        for n in 100u64..105 { book.learn(learned(n)) }
+        for n in 100u64..105 { book.learn(learned(n), 20, 0) }
         assert book.entries.len() == 101
-        assert [n for n in 100u64..105 if book.entries.any({ e => e.address == learned(n) })] == [100, 101, 102]
+        assert [n for n in 100u64..105 if has(book, n)] == [100, 101, 102]
     }
+}
+
+test "an address that nobody tells any more makes room for others" {
+    let book = book_of(1, 100)
+    let places = [entry.place for entry in book.entries if !entry.seed]
+    // One is in use, one was of use before, and one was told again, by whomever.
+    book.entries[1].busy = true
+    book.ended(places[1], .Useful, 0)
+    book.learn(learned(2), 30, 1800 * SECOND)
+    book.learn(learned(100), 20, 3600 * SECOND - 1)
+    assert !has(book, 100)
+    for n in 100u64..250 { book.learn(learned(n), n / 10, 3600 * SECOND) }
+    assert book.entries.len() == 101
+    assert [n for n in 0u64..250 if has(book, n)] == [n for n in 0u64..197 if n < 3 || n >= 100]
+}
+
+test "the client expects to be connected to as many nodes as it knows to exist" {
+    let book = book_of(2, 3)
+    // Whether those exist that others told of has to turn out first.
+    assert book.len() == 2
+    let places = [entry.place for entry in book.entries]
+    book.ended(places[0], .Unreached, 0)
+    book.ended(places[2], .Unreached, 0)
+    assert book.len() == 2
+    // It counts as soon as it is connected, whatever was before.
+    book.joined(places[2])
+    assert book.len() == 3
+    book.ended(places[2], .Failed, 0)
+    assert book.len() == 3
+    // It doesn't any more when it has failed too often, until it's back.
+    book.ended(places[2], .Unreached, 0)
+    assert book.len() == 2
+    book.joined(places[2])
+    assert book.len() == 3
+    // Two addresses of the same node are one.
+    book.ended(places[1], .Duplicate, 0)
+    assert book.len() == 2
+    book.joined(places[1])
+    assert book.len() == 3
 }
 
 test "a banned node isn't talked to for ten minutes" {
@@ -332,6 +424,6 @@ test "once nothing can be picked, the time of the next attempt is right" (seed: 
             let how = [Ending.Useful, .Failed, .Unreached, .Offline, .Duplicate, .Banned][rng.below(6)]
             book.ended(place, how, now)
         }
-        if rng.below(4) == 0 { book.learn(learned(rng.below(50))) }
+        if rng.below(4) == 0 { book.learn(learned(rng.below(50)), rng.below(4), now) }
     }
 }

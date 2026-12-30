@@ -1,0 +1,86 @@
+/// The last election block that the client has reached, kept in a file, so that the next run can go on from there.
+namespace albatross_light.cli
+
+/// How often the file is written at most while the client catches up.
+priv const SAVE_INTERVAL: u64 = 10_000_000_000
+
+/// What is kept for the next run, and where.
+priv struct Saved {
+    path: str
+    policy: albatross_light.block.Policy
+    /// The number of the last block that the file is known to have, or a later one.
+    number: u32
+    /// Whether the user wants no block that is in the file already. It is replaced once the client has caught up.
+    is_doubtful: bool = false
+    /// When to write next at the earliest while the client catches up.
+    next: u64 = 0
+}
+
+/// The file for a client that trusts the block with this hash and number to start from, and only that one: after a
+/// new release that trusts another block, what the client found before doesn't count any more.
+///
+/// `None` if this system has no place for such files. They go where the XDG Base Directory Specification wants the
+/// state of programs to be.
+priv fn place_for(
+    network: albatross_light.block.NetworkId, policy: albatross_light.block.Policy,
+    trusted: albatross_light.block.Checkpoint,
+) -> Option<Saved> needs { std.sys.Env } {
+    let dir = match std.sys.Env.var_non_empty("XDG_STATE_HOME") {
+        // The specification says to ignore others.
+        .Some(dir) if dir.starts_with("/") => dir,
+        _ => "${std.sys.Env.var_non_empty("HOME") ?? return .None}/.local/state",
+    }
+    let path = "$dir/albatross-light/${network.name()}-${trusted.hash.to_hex()[..16]}.json"
+    .Some(Saved { path, policy, number: trusted.block_number })
+}
+
+/// The block in the file, or `None` if there is no file yet.
+priv fn read_saved(saved: Saved) -> Option<albatross_light.block.Checkpoint> needs { std.sys.Fs } fails { Unusable } {
+    let text = std.sys.Fs.read_regular_bounded(saved.path, 1000) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind, .. } => fail Unusable { reason: "${saved.path}: ${kind.message()}" }
+    }
+    let read: Option<albatross_light.block.Checkpoint> = try {
+        let fields = std.json.Cursor.new(text)
+        let hash = albatross_light.block.BlockHash { bytes: [0; 32] }
+        let digits = fields.field("hash")?.as_str()?
+        if digits.len() != 64 || std.enc.hex_decode(digits, mut hash.bytes)? != 32 { fail std.NotFound {} }
+        albatross_light.block.Checkpoint { block_number: fields.field("election_block")?.decode<u32>()?, hash }
+    }
+    match read {
+        .Some(block) if saved.policy.is_election_block_at(block.block_number) => .Some(block),
+        _ => fail Unusable { reason: "${saved.path}: not a file that this program wrote" },
+    }
+}
+
+/// Removes the file, whose block is no good. `number` is that of the block to go on from. It doesn't matter much if
+/// this fails: the next run will find out the same.
+priv fn forget(mut saved: Saved, number: u32) needs { std.sys.Fs } {
+    std.sys.Fs.remove(saved.path) ?? ()
+    saved.number = number
+}
+
+/// Writes the last election block of the chain to the file if it is news. `has_caught_up` is whether the client knows
+/// that nodes agree with it.
+priv fn keep(mut saved: Saved, chain: albatross_light.chain.Blockchain, has_caught_up: bool, now: u64)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let block: view albatross_light.block.MacroBlock = chain.election_head()
+    let number = block.header().block_number
+    let replaces = saved.is_doubtful && has_caught_up
+    if number <= saved.number && !replaces || now < saved.next && !has_caught_up { return }
+    saved.next = now.saturating_add(SAVE_INTERVAL)
+    saved.number = number
+    if replaces {
+        saved.is_doubtful = false
+    } else if (try read_saved(saved)) is .Ok(.Some(other)) && other.block_number >= number {
+        // Another client has come further.
+        return
+    }
+    let text = "{\"election_block\": $number, \"hash\": \"${block.hash().to_hex()}\"}\n"
+    // It has a parent, see `place_for`.
+    std.sys.Fs.make_dir_all(std.path.parent(saved.path) ?? "/")?
+    // Ordered is enough: at worst the file is the older one after a power failure.
+    std.sys.Fs.write_durable(saved.path, text, .Ordered)?
+}

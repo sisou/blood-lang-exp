@@ -16,6 +16,12 @@ priv const MAX_MESSAGE: u64 = 1_000_000
 /// How many contacts we want at most. Nodes don't give more, whatever they are asked for.
 priv const MAX_CONTACTS: u64 = 64
 
+/// How often the node is asked to send contacts after the handshake, in seconds.
+priv const UPDATE_INTERVAL: u64 = 600
+/// Contacts that come sooner after the last ones than this, in nanoseconds, aren't looked at: each has a signature to
+/// be checked.
+priv const MIN_INTERVAL: u64 = UPDATE_INTERVAL / 2 * 1_000_000_000
+
 /// Why the handshake failed. The node is of no use then.
 @derive(Copy, Eq, Show)
 pub enum DiscoveryError {
@@ -37,8 +43,8 @@ priv enum Stage {
     Handshake
     /// The node wants us to sign `challenge`.
     Acknowledgement { challenge: [u8; 32] }
-    /// Nothing.
-    Joined
+    /// Contacts of other nodes, now and then. They are taken from this time on.
+    Joined { from: u64 }
 }
 
 /// The handshake with one node.
@@ -86,27 +92,29 @@ pub fn Discovery.greeting(d: Discovery) -> Vec<u8> {
     out
 }
 
-/// Takes bytes from the node's stream. Appends to `reply` what has to follow the greeting on our stream, which
-/// must stay open. Returns the contacts of other nodes that the node sent, at most 64, each with a valid
-/// signature. After a failure the handshake must not be used any more.
+/// Takes bytes from the node's stream at the time `now`, in nanoseconds. Appends to `reply` what has to follow
+/// the greeting on our stream, which must stay open. Returns the contacts of other nodes that the node sent, each
+/// with a valid signature: at most 64, and as many again every few minutes. After a failure neither stream is of
+/// use any more.
 ///
-/// Reads nothing after the handshake: we don't ask for updates. Holds at most one message of 1 MB, and
-/// reserves no memory for bytes that are only announced.
-pub fn Discovery.receive(mut d: Discovery, bytes: [u8], mut reply: Vec<u8>) -> Vec<Contact> fails { DiscoveryError } {
+/// Holds at most one message of 1 MB, and reserves no memory for bytes that are only announced.
+pub fn Discovery.receive(mut d: Discovery, bytes: [u8], now: u64, mut reply: Vec<u8>) -> Vec<Contact>
+    fails { DiscoveryError }
+{
     let contacts: Vec<Contact> = []
     let at: u64 = 0
-    while at < bytes.len() && !d.joined() {
+    while at < bytes.len() {
         at = fill(mut d.held, bytes, at, message_end(d.held)?)
         if d.held.len() < message_end(d.held)? { continue }
         let message = std.mem.take(mut d.held)
-        d.read_message(message[HEADER_SIZE..], mut reply, mut contacts)?
+        d.read_message(message[HEADER_SIZE..], now, mut reply, mut contacts)?
     }
     contacts
 }
 
 /// Whether the handshake is complete: the node did its part, and ours is in the reply. Nodes don't confirm it,
 /// they only disconnect if they don't like it.
-pub fn Discovery.joined(d: Discovery) -> bool { d.stage is .Joined }
+pub fn Discovery.joined(d: Discovery) -> bool { d.stage is .Joined { .. } }
 
 /// How many bytes to hold next: the header, then the message with its header.
 priv fn message_end(held: [u8]) -> u64 fails { DiscoveryError } {
@@ -125,9 +133,9 @@ priv fn push_message(mut out: Vec<u8>, message: [u8]) {
 }
 
 /// Acts on a message. Ignores bytes after it, like upstream.
-priv fn Discovery.read_message(mut d: Discovery, message: [u8], mut reply: Vec<u8>, mut contacts: Vec<Contact>)
-    fails { DiscoveryError }
-{
+priv fn Discovery.read_message(
+    mut d: Discovery, message: [u8], now: u64, mut reply: Vec<u8>, mut contacts: Vec<Contact>,
+) fails { DiscoveryError } {
     let r = std.bytes.Reader.new(message)
     let kind = albatross_light.block.read_variant(mut r, 3) catch { _ => fail .Garbled }
     match d.stage {
@@ -144,11 +152,18 @@ priv fn Discovery.read_message(mut d: Discovery, message: [u8], mut reply: Vec<u
             if node.id != d.remote { fail .BadContact }
             let signature = read_byte_vec(mut r) catch { _ => fail .Garbled }
             if !is_signed(d.remote, NONCE_TAG, d.nonce, signature) { fail .BadSignature }
+            // How often the node wants contacts of us.
+            let _ = read_interval(mut r) catch { _ => fail .Garbled }
             read_others(mut r, mut contacts) catch { _ => fail .Garbled }
             d.push_acknowledgement(mut reply, challenge, node.timestamp)
-            d.stage = .Joined
+            d.stage = .Joined { from: now + MIN_INTERVAL }
         }
-        .Joined => {}
+        .Joined { from } => {
+            if kind != 2 { fail .WrongMessage }
+            if now < from { return }
+            read_others(mut r, mut contacts) catch { _ => fail .Garbled }
+            d.stage = .Joined { from: now + MIN_INTERVAL }
+        }
     }
 }
 
@@ -166,12 +181,16 @@ priv fn read_handshake(mut r: std.bytes.Reader) -> ([u8; 32], albatross_light.bl
     (challenge, genesis)
 }
 
+/// Reads a number of seconds, if there is one.
+priv fn read_interval(mut r: std.bytes.Reader) -> Option<u64> fails { albatross_light.block.DecodeError } {
+    if !albatross_light.block.read_option(mut r)? { return .None }
+    .Some(albatross_light.block.read_u64(mut r)?)
+}
+
 /// Reads the contacts of other nodes, of which only sound ones are kept.
 priv fn read_others(mut r: std.bytes.Reader, mut contacts: Vec<Contact>)
     fails { DiscoveryError, albatross_light.block.DecodeError }
 {
-    // How often the node wants contacts of us.
-    if albatross_light.block.read_option(mut r)? { let _ = albatross_light.block.read_u64(mut r)? }
     let count = albatross_light.block.read_u64(mut r)?
     if count > MAX_CONTACTS { fail DiscoveryError.Garbled }
     for _ in 0..count {
@@ -185,7 +204,9 @@ priv fn Discovery.push_acknowledgement(d: Discovery, mut reply: Vec<u8>, challen
     let message: Vec<u8> = [1]
     push_own_contact(mut message, d.identity, timestamp)
     push_signature(mut message, d.identity, NONCE_TAG, challenge)
-    // We want no updates and have no contacts to give.
-    message.push_bytes([0, 0])
+    // We want to hear of other nodes later too, and have no contacts to give.
+    message.push(1)
+    albatross_light.block.push_varint(mut message, UPDATE_INTERVAL)
+    message.push(0)
     push_message(mut reply, message)
 }

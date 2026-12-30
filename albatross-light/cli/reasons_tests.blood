@@ -47,6 +47,7 @@ test "a doubt says what the user can do" {
         (.Clock, "the blocks of several nodes seem to be from the future: is the clock of this computer right?")
         (.Version, "the blocks of several nodes have a version that this program doesn't know: it may be too old")
         (.Rules(.InvalidSeed), "the blocks of several nodes are invalid (InvalidSeed): is this the right network?")
+        (.Start, "the nodes don't have the block that this client starts from: is this the right network?")
     ]
     for (doubt, text) in cases { assert doubt_text(doubt) == text }
 }

@@ -237,8 +237,32 @@ test "without the block to start with, the client gets no further" {
         assert net.sync.status(0, 1) == .Syncing
         pass(mut net, 28 * SECOND)
         let told = news(mut net).filter { line => !line.starts_with("ask") }
-        assert told == ["drop 1: EmptyPromise", "drop 2: EmptyPromise"]
+        assert told == ["doubt: Start", "drop 1: EmptyPromise", "drop 2: EmptyPromise"]
         assert net.sync.status(0, 1) == .Connecting && net.sync.heads().number == 456
+    }
+}
+
+test "if no peer has the block to start with, the client can start with another one" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let base = network(328, 460)?
+        let known = albatross_light.block.Checkpoint { block_number: 456, hash: block_at(base, 456).hash() }
+        for other in [Option<albatross_light.block.Checkpoint>.None, .Some(known)] {
+            let net = base.clone()
+            let unknown = albatross_light.block.Checkpoint { block_number: 584, hash: made_up_hash(1) }
+            net.sync = Sync.new(base.sync.chain.clone(), .Some(unknown), 0)
+            start_ticks(mut net)
+            for _ in 0..2 { let _ = join(mut net, .Honest) }
+            pass(mut net, SECOND)
+            assert !news(mut net).contains("doubt: Start")
+            // It isn't told again.
+            pass(mut net, 4 * SECOND)
+            assert news(mut net).count({ line => line == "doubt: Start" }) == 1
+            net.sync.restart(other)
+            pass(mut net, 5 * SECOND)
+            let heads = news(mut net).filter { line => line.starts_with("head") }
+            assert heads[0] == "head 456" && net.sync.heads().number == 460
+            assert net.sync.status(0, 2) == .Synced && net.sync.peers.len() == 2
+        }
     }
 }
 

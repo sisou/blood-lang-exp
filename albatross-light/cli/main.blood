@@ -8,7 +8,9 @@ In the output of replay, a macro step jumps ahead to a macro block and a pico st
 election block. A step is the same as upstream if the result, the events and the heads are.
 
 sync runs until it is ended with Ctrl-C. Its times are in UTC. Blocks up to the last final one can't be
-replaced any more, later ones can.
+replaced any more, later ones can. The last election block that it gets to is written to a file in
+~/.local/state/albatross-light, or $$XDG_STATE_HOME/albatross-light if that is set. The next run trusts this
+block and goes on from there, unless the nodes don't have it.
 
 Exit status: 0 if all went well, 1 if a file is no good, a replay differs, a chain can't be followed or
 sync --once is ended too early, 2 for wrong arguments.
@@ -51,7 +53,9 @@ pub fn main() -> u8 {
 }
 
 /// What the commands need from the system.
-priv bundle System = { std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Process, albatross_light.transport.Services }
+priv bundle System = {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Process, albatross_light.transport.Services
+}
 
 /// Does what the arguments say. Returns the exit status.
 priv fn perform(args: Args) -> u8 needs { System } {

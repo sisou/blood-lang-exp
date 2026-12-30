@@ -201,16 +201,16 @@ priv fn serve(
     }
 }
 
-/// Goes on with the discovery handshake.
+/// Goes on with the discovery handshake, or takes the contacts that come later.
 priv fn read_discovery(mut p: Peer, bytes: [u8], mut events: Vec<Event>) fails { Why } {
     let was_joined = is_joined(p)
     let reply: Vec<u8> = []
-    let contacts = p.discovery[0].receive(bytes, mut reply) catch { error => fail .Discovery(error) }
+    let contacts = p.discovery[0].receive(bytes, p.heard_at, mut reply) catch { error => fail .Discovery(error) }
     p.session.send(p.discovery_stream, reply)
-    if was_joined || !is_joined(p) { return }
-    if p.id() is .Some(id) { events.push(.Joined(id)) }
+    let has_joined = !was_joined && is_joined(p)
+    if has_joined && p.id() is .Some(id) { events.push(.Joined(id)) }
     if !contacts.is_empty() { events.push(.Contacts(contacts)) }
-    subscribe(mut p)
+    if has_joined { subscribe(mut p) }
 }
 
 /// Takes the messages out of the node's gossip. Bad ones are left out: they need not be the node's own fault.

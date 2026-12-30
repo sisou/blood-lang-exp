@@ -40,9 +40,11 @@ Install [Blood](https://blood-lang.org) 0.0.26, then:
 blood test                                      # one to a few minutes; faster with --release
 ```
 
-`sync` calls the seed nodes that upstream has in its configuration. `--node` calls others, `--once` stops as soon as the client is up to date, and `sync --help` shows the rest. The client only calls itself up to date if it is connected to three nodes, or all if it knows fewer, if two thirds of them agree with it, and if the latest block is less than a minute old. So the clock of the computer has to be right. For the main network it starts from the election block that upstream's release trusts too, for the test network from the first block.
+`sync` calls the seed nodes that upstream has in its configuration. `--node` calls others, `--once` stops as soon as the client is up to date, and `sync --help` shows the rest. The client only calls itself up to date if it is connected to three nodes, if two thirds of them agree with it, and if the latest block is less than a minute old. If it knows fewer nodes, it has to be connected to all; one that others told it only counts once a connection has worked. The clock of the computer has to be right. For the main network it starts from the election block that upstream's release trusts too, for the test network from the first block.
 
-The nodes see your address, as they do with any client. Each connection uses a new key, and nothing is stored.
+So that the next run doesn't start from there again, the client keeps the number and hash of the last election block that it got to, in a small file in `~/.local/state/albatross-light` (or `$XDG_STATE_HOME/albatross-light`). Nothing else is stored. The next run trusts that block, so whoever can change the file can lead the client to another chain. If the nodes don't have the block, the client starts from the first known one again, and `--fresh` makes it do so in any case.
+
+The nodes see your address, as they do with any client. From the block that you start with they can also tell about when you were there before. Each connection uses a new key.
 
 As a library, the whole client:
 
@@ -102,6 +104,7 @@ The file holds blocks, results and the time of the recording, and nothing about 
 - Nothing follows a block with the highest possible number, time or version. Upstream's release builds start again at zero.
 - `push` returns the events, and fork proofs among them, instead of sending them to subscribers.
 - The rules of a network are a value (`Policy`), not a global setting.
+- At each height, only about 16 blocks beside the main chain are kept. The oldest makes room, and is fetched again if the chain goes on from it.
 - `DevAlbatross` has no built-in genesis block.
 
 ## Speed

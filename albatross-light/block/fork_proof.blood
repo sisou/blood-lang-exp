@@ -34,6 +34,9 @@ pub fn ForkProof.new(
 /// The address of the validator who signed two blocks.
 pub fn ForkProof.validator_address(p: ForkProof) -> [u8; 20] { p.validator_address }
 
+/// The height of both blocks.
+pub fn ForkProof.block_number(p: ForkProof) -> u32 { p.header1.block_number }
+
 /// The lower one of the two blocks' hashes.
 pub fn ForkProof.header1_hash(p: ForkProof) -> BlockHash { p.hash1 }
 

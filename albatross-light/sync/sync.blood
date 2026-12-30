@@ -77,6 +77,8 @@ priv const STUCK: u64 = 10 * SECOND
 pub struct Sync {
     priv chain: albatross_light.chain.Blockchain
     priv start: Start
+    /// How often a peer didn't have the block that the chain has to start with.
+    priv missing: u64
     priv peers: Vec<Peer>
     priv ready: Vec<Ready>
     priv work: std.VecDeque<Batch>
@@ -98,15 +100,25 @@ pub struct Sync {
 pub fn Sync.new(
     move chain: albatross_light.chain.Blockchain, anchor: Option<albatross_light.block.Checkpoint>, now: u64,
 ) -> Sync {
-    let start: Start = if anchor is .Some(block) && block.block_number > chain.macro_head().header().block_number {
-        .At(block.hash)
-    } else {
-        .Done
-    }
+    let start = start_of(chain, anchor)
     Sync {
-        chain, start, peers: [], ready: [], work: std.VecDeque.new(), now, progress: now, heard: now
+        chain, start, missing: 0, peers: [], ready: [], work: std.VecDeque.new(), now, progress: now, heard: now
         last_request: 0, uses: 0, doubts: []
     }
+}
+
+priv fn start_of(chain: albatross_light.chain.Blockchain, anchor: Option<albatross_light.block.Checkpoint>) -> Start {
+    match anchor {
+        .Some(block) if block.block_number > chain.macro_head().header().block_number => .At(block.hash),
+        _ => .Done,
+    }
+}
+
+/// Goes on from another election block than the one that `Sync.new` was told, for instance after `Doubt.Start`. The
+/// next call of `tick` does what this takes.
+pub fn Sync.restart(mut s: Sync, anchor: Option<albatross_light.block.Checkpoint>) {
+    s.start = start_of(s.chain, anchor)
+    s.missing = 0
 }
 
 /// A peer is connected, and all handshakes are done.

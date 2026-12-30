@@ -36,16 +36,16 @@ pub const ACKNOWLEDGEMENT: str = """
     00
     """
 
-/// Our answer to these two messages.
+/// Our answer to these two messages. We want contacts every 600 seconds.
 pub const OUR_ACKNOWLEDGEMENT: str = """
-    42042042 000000ad 00000000
+    42042042 000000af 00000000
     01
     00 d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737 00 00 80c3bbc206
     40 ccf8fb16113f4b09838c735a41da3c47b2467a374c8e42eb81bb63edb0ab2ef0
        5f993eaf72ebb2f4e2a09a5bb2fc7d683cac25329c7dddc2cc2e5a7143c6730a
     40 adb6f35603cccaa34e294bdaeb799ddaf2ae66cc9eaaef142b55e5d9d1d2606a
        47fb5f929ff2abd47109027d9fcf4303b343b33e64ea5c0241140818ee327004
-    00
+    01 d804
     00
     """
 

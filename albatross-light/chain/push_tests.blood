@@ -93,3 +93,21 @@ test "a macro block has to fit its parent before the macro head" {
         assert outcome(try chain.push_macro(block)) == "InvalidBlock(InvalidParentElectionHash)"
     }
 }
+
+test "a branch that had to make room can come back" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (chain, blocks) = opening("forks", 12)?
+        for block in blocks[..6] { let _ = outcome(try chain.push(block.clone())) }
+        // The first two blocks of a branch that wins later.
+        let (b1, b2) = (blocks[5].clone(), blocks[7].clone())
+        assert chain.contains(b1.hash(), true) && !chain.contains(b1.hash(), false)
+        for mark in 0u8..MAX_ASIDE.to_u8() { let _ = add(mut chain.store, 203, b1.parent_hash(), mark, false) }
+        assert !chain.contains(b1.hash(), true)
+        let head = chain.head().hash()
+        assert outcome(try chain.push(b2.clone())) == "Orphan" && chain.head().hash() == head
+        assert outcome(try chain.push(b1.clone())) == "Forked"
+        assert outcome(try chain.push(b2.clone())) != "Orphan"
+        assert chain.contains(b2.hash(), true)
+    }
+}

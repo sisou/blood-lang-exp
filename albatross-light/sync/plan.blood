@@ -145,7 +145,7 @@ priv fn forget_useless(mut s: Sync, i: u64, mut actions: Vec<Action>) {
 priv fn is_useless(s: Sync, job: Job) -> bool {
     match job {
         .Head | .Epochs { .. } => false,
-        .Start(_) => !(s.start is .At(_)),
+        .Start(hash) => !(s.start is .At(wanted) && wanted == hash),
         .Election { hash, epoch } => epoch <= last_epoch(s) || is_ready(s, hash),
         .Fill(claim) => claim.number <= macro_number(s) || s.chain.contains(claim.hash, true),
     }

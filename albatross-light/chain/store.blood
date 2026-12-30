@@ -15,8 +15,11 @@ pub struct ChainInfo {
     priv entropy: Option<[u8; 32]>
 }
 
-/// Only blocks that passed all checks get in, and `clear_old_blocks` limits how long they stay.
-/// What is left is a proposer who signs many blocks for their slot, as upstream.
+/// How many blocks that aren't on the main chain are kept at each height. After a change of branch, it can be one more.
+priv const MAX_ASIDE: u64 = 16
+
+/// Only blocks that passed all checks get in, `put` limits how many there are at each height, and
+/// `clear_old_blocks` how long they stay.
 priv struct ChainStore {
     infos: Map<albatross_light.block.BlockHash, ChainInfo>
     /// The blocks at each height, in the order in which they came.
@@ -40,10 +43,36 @@ priv fn info_at(store: ChainStore, number: u32) -> Option<view ChainInfo> {
 }
 
 /// Adds a block that is not in the store yet. = `ChainStore::put_chain_info`
+///
+/// If a proposer has signed very many blocks for their slot, the one that came first makes room. Should the
+/// others go on from that one, it has to be fetched again, like any block that didn't arrive.
 priv fn put(mut store: ChainStore, move info: ChainInfo) {
-    let hash = info.block.hash()
-    store.heights.push_entry(info.block.block_number(), hash)
+    let (hash, number) = (info.block.hash(), info.block.block_number())
+    let aside = [other for other in store.heights.get_view(number) ?? [] if !is_on_main_chain(store, other)]
+    if aside.len() >= MAX_ASIDE { forget_branch(mut store, number, aside[0]) }
+    store.heights.push_entry(number, hash)
     store.infos.insert(hash, info)
+}
+
+priv fn is_on_main_chain(store: ChainStore, hash: albatross_light.block.BlockHash) -> bool {
+    store.infos.get_view(hash) is .Some(info) && info.on_main_chain
+}
+
+/// Forgets a block that isn't on the main chain, and all that follow it.
+priv fn forget_branch(mut store: ChainStore, number: u32, hash: albatross_light.block.BlockHash) {
+    let gone: Vec<albatross_light.block.BlockHash> = [hash]
+    let height = number
+    loop {
+        let left = [other for other in store.heights.get_view(height) ?? [] if !gone.contains(other)]
+        if left.is_empty() { let _ = store.heights.remove(height) } else { store.heights.insert(height, left) }
+        for old in gone { let _ = store.infos.remove(old) }
+        if height == std.u32.MAX { return }
+        height += 1
+        let above = store.heights.get_view(height) ?? return
+        gone = [other for other in above if store.infos.get_view(other) is .Some(info)
+            && gone.contains(info.block.parent_hash())]
+        if gone.is_empty() { return }
+    }
 }
 
 /// Forgets blocks from more than a batch before `current`, but keeps election blocks for an epoch.

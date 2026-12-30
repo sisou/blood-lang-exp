@@ -232,6 +232,17 @@ test "contacts are read and checked like upstream does" {
     }
 }
 
+/// The sound ones of the contacts that a message has.
+priv fn known(message: std.json.Cursor, contacts: Vec<(Vec<u8>, Option<Contact>)>) -> Vec<Contact>
+    fails { std.json.Bad }
+{
+    let sound: Vec<Contact> = []
+    for i in message.field("peer_contacts")?.decode<Vec<u64>>()? {
+        if contacts[i].1 is .Some(contact) { sound.push(contact.clone()) }
+    }
+    sound
+}
+
 test "handshakes with upstream's messages" {
     provide { std.sys.SystemFs } {
         let raw = albatross_light.testkit.load("messages.json")?
@@ -243,7 +254,7 @@ test "handshakes with upstream's messages" {
         let first: Vec<Vec<u8>> = []
         let cases = doc.field("discovery")?
         let genesis = hash_in(cases.index(0)?, "genesis_hash")?
-        let joined: u64 = 0
+        let (joined, updates) = (0u64, 0u64)
         while cases.next_elem()? is .Some(c) {
             let frame = bytes_of(c, "frame")?
             match text_of(c, "type")? {
@@ -265,12 +276,8 @@ test "handshakes with upstream's messages" {
                     }
                     let d = Discovery.new(we, node.id, genesis, hash_in(c, "answered_nonce")?.bytes, dialed)
                     let reply: Vec<u8> = []
-                    assert d.receive(first[joined], mut reply)?.is_empty()
-                    let expected: Vec<Contact> = []
-                    for i in c.field("peer_contacts")?.decode<Vec<u64>>()? {
-                        if contacts[i].1 is .Some(contact) { expected.push(contact.clone()) }
-                    }
-                    assert d.receive(frame, mut reply)? == expected
+                    assert d.receive(first[joined], 0, mut reply)?.is_empty()
+                    assert d.receive(frame, 0, mut reply)? == known(c, contacts)?
                     assert d.joined()
                     // The node reads ours in the same way.
                     let r = std.bytes.Reader.new(reply[13..])
@@ -286,10 +293,14 @@ test "handshakes with upstream's messages" {
                 _ => {
                     let d = Discovery.new(we, we.id(), genesis, [0; 32], dialed)
                     let reply: Vec<u8> = []
-                    assert (try d.receive(frame, mut reply)) is .Err(.WrongMessage)
+                    assert (try d.receive(frame, 0, mut reply)) is .Err(.WrongMessage)
+                    // It has its place after the handshake.
+                    d.stage = .Joined { from: 0 }
+                    assert d.receive(frame, 0, mut reply)? == known(c, contacts)? && reply.is_empty()
+                    updates += 1
                 }
             }
         }
-        assert joined == 3
+        assert joined == 3 && updates == 2
     }
 }

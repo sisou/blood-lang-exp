@@ -117,10 +117,10 @@ test "a node that refuses the discovery handshake or gives it up is left" {
     }
 }
 
-test "the streams for discovery don't matter after the handshake" {
+test "the streams for discovery can end after the handshake" {
     let l = joined(std.u64.MAX)?
-    // Nor does what the node says on those of ours that it only has to listen to.
-    for stream in [NODE_DISCOVERY, OUR_DISCOVERY, OUR_GOSSIP] { l.node.send(stream, "of no interest") }
+    // What the node says on those of ours that it only has to listen to doesn't matter either.
+    for stream in [OUR_DISCOVERY, OUR_GOSSIP] { l.node.send(stream, "of no interest") }
     l.run()?
     assert !l.node.heard.any({ h => h.finished || h.reset })
     l.node.finish(NODE_DISCOVERY)
@@ -128,6 +128,31 @@ test "the streams for discovery don't matter after the handshake" {
     l.run()?
     assert l.events.is_empty()
     l.wait(START + 59 * SECOND)?
+}
+
+test "the node tells of others after the handshake too" {
+    let l = joined(std.u64.MAX)?
+    let update: Vec<u8> = [2, 1]
+    update.push_bytes(unhex(albatross_light.testkit.CONTACT))
+    let message: Vec<u8> = [0x42, 0x04, 0x20, 0x42]
+    message.push_u32_be(update.len().to_u32())
+    message.push_u32_be(0)
+    message.push_bytes(update)
+    // The next ones may come after five minutes. Until then the node has to give some sign of life.
+    l.node.send(NODE_DISCOVERY, message)
+    l.run()?
+    assert l.events.is_empty()
+    for i in 1u64..=5 {
+        l.wait(START + i * 59 * SECOND)?
+        l.node.send(PINGS, [7; 32])
+        l.run()?
+    }
+    l.wait(START + 301 * SECOND)?
+    l.node.send(NODE_DISCOVERY, message)
+    l.run()?
+    assert l.events == ["1 contacts"]
+    l.node.send(NODE_DISCOVERY, "more or less nonsense")
+    assert (try l.run()) == .Err(.Discovery(.Garbled))
 }
 
 test "the handshakes have ten seconds" {

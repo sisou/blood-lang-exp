@@ -38,6 +38,11 @@ priv fn found_network(nodes: u8, head: u32, last: u32, end: u64)
     fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
 {
     provide { std.sys.SystemFs } { albatross_light.testkit.found_network(456, head, last, nodes)? }
+    save_genesis(end)?
+}
+
+/// Puts the first block of the network's chain into the file `genesis.dat`. Ctrl-C comes at `end`.
+priv fn save_genesis(end: u64) needs { std.sys.Fs, albatross_light.testkit.Town } fails { std.sys.IoError } {
     let genesis: Vec<u8> = []
     albatross_light.testkit.Town.change { mut w =>
         genesis = w.blocks[0].encode()

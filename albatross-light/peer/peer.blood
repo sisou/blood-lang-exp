@@ -75,7 +75,7 @@ priv const MAX_ANNOUNCEMENT: u64 = 177_253
 /// The connection to one node.
 ///
 /// What it holds is limited, whatever the node sends: for each of 32 streams a request of 20 KB, one RPC of
-/// gossip of 1 MiB, one discovery message of 1 MB before `Joined`, and for each request of the caller an answer
+/// gossip of 1 MiB, one discovery message of 1 MB, and for each request of the caller an answer
 /// of `Request.max_answer`.
 pub struct Peer {
     priv channel: albatross_light.noise.Channel

@@ -141,9 +141,17 @@ priv fn take_start(
     move response: albatross_light.messages.Response, mut actions: Vec<Action>,
 ) {
     let peer = s.peers[i].id
-    let .Block(block) = response else { return strike(mut s, peer, .EmptyPromise, mut actions) }
+    let is_wanted = s.start is .At(wanted) && wanted == hash
+    let .Block(block) = response else {
+        if is_wanted {
+            // It doesn't matter if they are all from one peer: there may be no other.
+            s.missing += 1
+            if s.missing == DOUBTFUL { actions.push(.Warn(.Start)) }
+        }
+        return strike(mut s, peer, .EmptyPromise, mut actions)
+    }
     if block.hash() != hash { return expel(mut s, peer, true, .WrongAnswer, mut actions) }
-    if !(s.start is .At(_)) { return }
+    if !is_wanted { return }
     match move block {
         .Macro(election) => s.start = .With(election),
         .Micro(_) => {

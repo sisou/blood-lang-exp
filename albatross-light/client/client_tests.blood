@@ -224,14 +224,34 @@ test "nodes tell of others, and only the secure ones are called" {
     provide { std.sys.SystemFs, albatross_light.testkit.Network } {
         albatross_light.testkit.found_network(456, 456, 456, 2)?
         let secure = albatross_light.transport.Address { host: "new.example", port: 443, secure: true }
-        let known = albatross_light.testkit.contact(albatross_light.testkit.identity(2), [local(2), secure])
+        let known = albatross_light.testkit.contact(albatross_light.testkit.identity(2), [local(2), secure.clone()])
         change_node(1) { mut n => n.contacts = [known.clone()] }
         let c = client_of(1)?
         defer c.close()
         let told = run(mut c, 100 * SECOND)?
-        // Nobody knows this name. After three attempts it is forgotten.
-        assert told.len() == 2 && told[1] == "no 443: Broken: NoAddress"
+        // Nobody knows this name. The user isn't told: it isn't one of theirs.
+        assert told.len() == 1 && c.book.entries.len() == 2
+        assert c.book.entries[1].address == secure && c.book.entries[1].failures >= 3
         assert look_at(2).calls == 0
+    }
+}
+
+test "nodes tell of others as long as they are connected" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 1)?
+        let c = client_of(1)?
+        defer c.close()
+        let _ = run(mut c, 590 * SECOND)?
+        let address = albatross_light.transport.Address { host: "new.example", port: 443, secure: true }
+        let known = albatross_light.testkit.contact(albatross_light.testkit.identity(2), [address.clone()])
+        change_node(1) { mut n => n.contacts = [known.clone()] }
+        let _ = run(mut c, 5 * SECOND)?
+        assert c.book.entries.len() == 1
+        assert run(mut c, 10 * SECOND)?.is_empty()
+        assert c.book.entries[1].address == address && c.book.entries[1].failures == 1
+        assert look_at(1).calls == 1 && c.connected() == 1
+        // It's no reason to doubt that this is the only node.
+        assert c.book.len() == 1
     }
 }
 
@@ -248,7 +268,8 @@ test "a client remembers what nodes told while there is no network" {
         let _ = run(mut c, SECOND)?
         change_node(1) { mut h => h.until = 0 }
         let _ = run(mut c, 300 * SECOND)?
-        assert c.connected() == 0 && c.book.len() == 7
+        assert c.connected() == 0 && c.book.entries.len() == 7
+        assert !c.book.entries.any({ entry => entry.failures >= 3 })
     }
 }
 

@@ -12,10 +12,12 @@ priv struct Follow {
         help: "Call this node first instead of the built-in ones; can be repeated. A peer id at its end isn't checked"
     )
     node: Vec<str>
-    @cli.Command(value_name: "FILE", help: "Start from this election block, for a network of your own")
+    @cli.Command(value_name: "FILE", help: "The first block of the chain, an election block, for a network of your own")
     genesis: Option<std.path.OsPath>
     @cli.Command(value_name: "FILE", help: "Trust the certificates in this PEM file instead of the system's")
     roots: Option<std.path.OsPath>
+    @cli.Command(help: "Start from the first known block again, not from where the client got the last time")
+    fresh: bool
     @cli.Command(help: "Stop as soon as the client is up to date")
     once: bool
     @cli.Command(help: "Show only blocks that are final")
@@ -25,14 +27,19 @@ priv struct Follow {
 /// What the client starts with.
 priv struct Start {
     chain: albatross_light.chain.Blockchain
-    /// A later election block to start from.
-    anchor: Option<albatross_light.block.Checkpoint>
+    /// The election block to start from. It is trusted, whether the chain has it already or not.
+    trusted: albatross_light.block.Checkpoint
+    /// A later one that this program has found in an earlier run, to start from instead.
+    found: Option<albatross_light.block.Checkpoint>
     nodes: Vec<albatross_light.transport.Address>
     roots: tls.TrustStore
+    /// Where to keep the last election block for the next run: one place or none. An element of a `Vec` can be changed
+    /// in place, unlike the value in an `Option`.
+    saved: Vec<Saved>
 }
 
 priv fn prepare(plan: Follow) -> Start
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, std.sys.Env }
     fails { Unusable }
 {
     let network = network_id(plan.network)
@@ -52,6 +59,27 @@ priv fn prepare(plan: Follow) -> Start
     }
     let .Some(chain) = move chain else {
         fail Unusable { reason: "no chain of ${network.name()} can start from this block" }
+    }
+    let trusted = anchor ?? albatross_light.block.Checkpoint {
+        block_number: chain.head().block_number(), hash: chain.head().hash()
+    }
+    let saved: Vec<Saved> = match move place_for(network, chain.policy(), trusted) {
+        .Some(place) => [place],
+        .None => [],
+    }
+    let found: Option<albatross_light.block.Checkpoint> = .None
+    for place in mut saved {
+        place.is_doubtful = plan.fresh
+        if plan.fresh { continue }
+        found = read_saved(place) catch {
+            Unusable { reason } => {
+                // It is only there to save time.
+                complain("starting from the first known block: $reason")
+                Option<albatross_light.block.Checkpoint>.None
+            }
+        }
+        if found is .Some(block) && block.block_number <= trusted.block_number { found = .None }
+        if found is .Some(block) { place.number = block.block_number }
     }
     let nodes = albatross_light.client.seeds(network)
     if !plan.node.is_empty() { nodes = [] }
@@ -81,12 +109,12 @@ priv fn prepare(plan: Follow) -> Start
             }
         },
     }
-    Start { chain, anchor, nodes, roots }
+    Start { chain, trusted, found, nodes, roots, saved }
 }
 
 /// Follows the chain of a network until the user ends it. Returns the exit status.
 priv fn follow(plan: Follow) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Process, albatross_light.transport.Services }
+    needs { System }
     fails { std.sys.IoError }
 {
     let start = prepare(plan) catch {
@@ -95,12 +123,12 @@ priv fn follow(plan: Follow) -> u8
             return 1
         }
     }
-    let Start { chain, anchor, nodes, roots } = move start
-    let from = match anchor { .Some(c) => c.block_number, .None => chain.head().block_number() }
-    say("${network_id(plan.network).name()} from block $from, ${counted(nodes.len(), "known node")}")?
-    let client = albatross_light.client.Client.open(move chain, anchor, nodes, move roots)?
+    let Start { chain, trusted, found, nodes, roots, saved } = move start
+    let first = found ?? trusted
+    say("${network_id(plan.network).name()} from block ${first.block_number}, ${counted(nodes.len(), "known node")}")?
+    let client = albatross_light.client.Client.open(move chain, .Some(first), nodes, move roots)?
     defer client.close()
-    let status = watch(mut client, plan) catch {
+    let status = watch(mut client, plan, first, trusted, mut saved) catch {
         std.sys.IoError { kind, .. } => {
             complain("cannot go on: ${kind.message()}")
             1
@@ -111,18 +139,25 @@ priv fn follow(plan: Follow) -> u8
     status
 }
 
-/// Tells what the client does until it's time to stop. Returns the exit status.
-priv fn watch(mut client: albatross_light.client.Client, plan: Follow) -> u8
-    needs { std.sys.Stdio, albatross_light.transport.Services }
+/// Tells what the client does until it's time to stop. It starts from the block `start`, or if that turns out to be
+/// no good, from the block `trusted`. Returns the exit status.
+priv fn watch(
+    mut client: albatross_light.client.Client, plan: Follow, move start: albatross_light.block.Checkpoint,
+    trusted: albatross_light.block.Checkpoint, mut saved: Vec<Saved>,
+) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, albatross_light.transport.Services }
     fails { std.sys.IoError }
 {
-    let log = Log { quiet: plan.quiet }
+    let log = Log { quiet: plan.quiet, from: start.block_number }
+    // Whether the nodes don't have this block.
+    let is_lost = false
     let news: Vec<albatross_light.client.News> = []
     loop {
         client.poll(mut news, .None)?
         for item in news {
             match item {
                 .Interrupted => {
+                    write_down(mut saved, client.chain(), false, std.u64.MAX)
                     say("stopped at ${head_text(client.chain())}")?
                     return if plan.once { 1 } else { 0 }
                 }
@@ -130,11 +165,36 @@ priv fn watch(mut client: albatross_light.client.Client, plan: Follow) -> u8
                     complain("the chain has an election block that isn't the one this program knows: ${hash.to_hex()}")
                     return 1
                 }
-                _ => for line in news_lines(log, item, client.chain()) { say(line)? }
+                .Doubt(.Start) if start != trusted => is_lost = true
+                _ => for line in news_lines(mut log, item, client.chain()) { say(line)? }
             }
         }
-        for line in status_lines(mut log, client.status(), client.chain(), std.sys.Clock.now()) { say(line)? }
+        if is_lost && start != trusted {
+            is_lost = false
+            say("the nodes don't have block ${start.block_number}, which the last run got to")?
+            say("starting again from block ${trusted.block_number}")?
+            start = trusted
+            log.from = start.block_number
+            for place in mut saved { forget(mut place, start.block_number) }
+            client.restart(.Some(start))
+        }
+        let now = std.sys.Clock.now()
+        for line in status_lines(mut log, client.status(), client.chain(), now) { say(line)? }
+        write_down(mut saved, client.chain(), !(log.last is .Connecting | .Syncing), now)
         if plan.once && log.last == .Synced { return 0 }
+    }
+}
+
+/// Keeps what the next run needs. If that fails, it isn't tried again.
+priv fn write_down(mut saved: Vec<Saved>, chain: albatross_light.chain.Blockchain, has_caught_up: bool, now: u64)
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    if saved.is_empty() { return }
+    keep(mut saved[0], chain, has_caught_up, now) catch {
+        std.sys.IoError { kind, .. } => {
+            complain("the next run will start from an earlier block: ${saved[0].path}: ${kind.message()}")
+            saved.clear()
+        }
     }
 }
 
@@ -145,10 +205,11 @@ priv fn say(line: str) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.Io
 }
 
 /// Decides what is worth a line.
-@derive(Copy)
 priv struct Log {
     /// Whether to leave out micro blocks.
     quiet: bool
+    /// The number of the block that the client starts from. It has to fetch it first.
+    from: u32 = 0
     last: albatross_light.sync.Status = .Connecting
     /// Whether the client had caught up before.
     has_followed: bool = false
@@ -156,13 +217,20 @@ priv struct Log {
     progress_at: u64 = 0
     /// The head that it named.
     progress: u32 = 0
+    /// The last slots, up to `MAX_FORKS`, for which the user was told that there are two blocks: the height and the
+    /// validator's address.
+    forks: Vec<(u32, [u8; 20])> = []
 }
+
+priv const MAX_FORKS: u64 = 100
 
 /// The time between two lines about the progress.
 priv const PROGRESS: u64 = 1_000_000_000
 
 /// Something that happened, in a few words.
-priv fn news_lines(log: Log, item: albatross_light.client.News, chain: albatross_light.chain.Blockchain) -> Vec<str> {
+priv fn news_lines(
+    mut log: Log, item: albatross_light.client.News, chain: albatross_light.chain.Blockchain,
+) -> Vec<str> {
     match item {
         .Connected { address, nodes, .. } => ["connected to ${address.name()}, ${counted(nodes, "node")}"],
         .Lost { address, why, nodes } => ["lost ${address.name()}, ${counted(nodes, "node")} left: ${end_text(why)}"],
@@ -170,8 +238,17 @@ priv fn news_lines(log: Log, item: albatross_light.client.News, chain: albatross
         .Doubt(doubt) => ["warning: ${doubt_text(doubt)}"],
         .Interrupted => [],
         .Chain(event) => match event {
-            .Fork(proof) => ["the validator ${address_text(proof.validator_address())} made two blocks for one slot"],
-            .ProtocolUpgrade { version, .. } => ["the chain uses version $version of the protocol from now on"],
+            .Fork(proof) => {
+                // There can be any number of blocks, but one line says it all.
+                let slot = (proof.block_number(), proof.validator_address())
+                if log.forks.contains(slot) { return [] }
+                if log.forks.len() == MAX_FORKS { let _ = log.forks.remove(0) ?? return [] }
+                log.forks.push(slot)
+                ["the validator ${address_text(proof.validator_address())} made two blocks for one slot"]
+            }
+            // While the client catches up for the first time, that happened long ago.
+            .ProtocolUpgrade { version, .. } if log.has_followed =>
+                ["the chain uses version $version of the protocol from now on"],
             .Extended(hash) => block_line(log, chain, hash, ""),
             .Rebranched { reverted, adopted } => {
                 let .Some(hash) = adopted.get_cloned(adopted.len() - 1) else { return [] }
@@ -212,7 +289,8 @@ priv fn status_lines(
         if !changed && (number == log.progress || time - log.progress_at < PROGRESS) { return [] }
         log.progress = number
         log.progress_at = time
-        return [if now is .Syncing { "catching up: ${head_text(chain)}" } else { "waiting for nodes" }]
+        if now is .Connecting { return ["waiting for nodes"] }
+        return [if number < log.from { "catching up" } else { "catching up: ${head_text(chain)}" }]
     }
     if !changed { return [] }
     match now {

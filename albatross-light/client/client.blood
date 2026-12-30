@@ -92,6 +92,10 @@ pub fn Client.open(
     }
 }
 
+/// Starts from another election block than `open` was told, or from the chain's first block. Of use if no node has the
+/// one from before: see `Doubt.Start`.
+pub fn Client.restart(mut c: Client, anchor: Option<albatross_light.block.Checkpoint>) { c.sync.restart(anchor) }
+
 /// Bytes nobody can predict.
 priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { std.sys.IoError } {
     let bytes = std.sys.Random.bytes(32) catch { error => fail std.sys.io_of(error.code, "random") }
@@ -257,6 +261,7 @@ priv fn Client.on_peer(mut c: Client, id: u64, move events: Vec<albatross_light.
                     }
                 }
                 c.links[i].joined_at = .Some(now)
+                c.book.joined(c.links[i].place)
                 news.push(.Connected { address: c.links[i].address.clone(), id: peer, nodes: c.connected() })
                 c.sync.joined(id, now, mut actions)
             }
@@ -264,8 +269,10 @@ priv fn Client.on_peer(mut c: Client, id: u64, move events: Vec<albatross_light.
             .Answered { request, response } => c.sync.answered(id, request, move response, now, mut actions)
             .Failed { request, failure } => c.sync.failed(id, request, failure, now, mut actions)
             .Contacts(contacts) => {
+                let .Some(i) = c.find(id) else { return }
+                let teller = c.links[i].place
                 for contact in contacts {
-                    for address in contact.addresses { c.book.learn(address) }
+                    for address in contact.addresses { c.book.learn(address, teller, now) }
                 }
             }
         }

@@ -98,6 +98,156 @@ test "sync can stop as soon as it is up to date" {
     }
 }
 
+/// Where a client that starts with the recorded block 200 keeps the last election block.
+priv const SAVED: str = "/home/me/.local/state/albatross-light/UnitAlbatross-8ab1393aca8746af.json"
+
+/// A network with one node, whose chain begins with block 200 and ends with block 460. It has an election block at 328
+/// and at 456.
+priv fn found_long_network() needs { std.sys.Fs, albatross_light.testkit.Town, std.sim.ClockCtrl }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
+{
+    provide { std.sys.SystemFs } { albatross_light.testkit.found_network(200, 460, 460, 1)? }
+    save_genesis(120 * SECOND)?
+}
+
+/// Lets the client run until it is up to date. Returns its first line without the time, and its complaints.
+priv fn first_line(args: str) -> (str, str)
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl, System }
+    fails { std.Malformed }
+{
+    let ran = run("sync unit --genesis genesis.dat $NODE_1 --once$args".split(" "))?
+    assert ran.status == 0
+    (ran.out.split("\n")[0][9..].clone(), ran.err)
+}
+
+test "sync goes on from the last election block of the run before" {
+    provide { Sandbox } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        found_long_network()?
+        assert first_line("")? == ("UnitAlbatross from block 200, 1 known node", "")
+        let text = std.sys.Fs.read_text(SAVED)?
+        assert text.starts_with("{\"election_block\": 456, \"hash\": \"")
+        assert first_line("")? == ("UnitAlbatross from block 456, 1 known node", "")
+        assert first_line(" --fresh")? == ("UnitAlbatross from block 200, 1 known node", "")
+        assert std.sys.Fs.read_text(SAVED)? == text
+
+        // A file that is no good only costs time.
+        for bad in ["", "{}", text.replace("456", "457"), text.replace("456", "\"456\""), text[..70].clone()] {
+            std.sys.write_text(SAVED, bad)?
+            let reason = "$SAVED: not a file that this program wrote"
+            assert first_line("")? == (
+                "UnitAlbatross from block 200, 1 known node",
+                "albatross-light: starting from the first known block: $reason\n"
+            )
+            assert std.sys.Fs.read_text(SAVED)? == text
+        }
+    }
+}
+
+test "if no node has the block that the last run got to, sync starts from the beginning" {
+    provide { Sandbox } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        found_long_network()?
+        let _ = first_line("")?
+        let text = std.sys.Fs.read_text(SAVED)?
+        std.sys.write_text(SAVED, "{\"election_block\": 584, \"hash\": \"${"ab".repeat(32)}\"}")?
+        let ran = run("$PLAYED $NODE_1 --once".split(" "))?
+        assert ran.status == 0 && ran.err == ""
+        let lines = [line[9..].clone() for line in ran.out.split("\n") if line != ""]
+        assert lines[..3] == [
+            "UnitAlbatross from block 584, 1 known node", "connected to 127.0.0.1:9001, 1 node", "catching up"
+        ]
+        let at = lines.find_index({ line => line == "the nodes don't have block 584, which the last run got to" }) ?? 0
+        assert lines[at + 1] == "starting again from block 200"
+        assert lines[lines.len() - 1] == "synced: block 460 in epoch 3"
+        // The next run knows better.
+        assert std.sys.Fs.read_text(SAVED)? == text
+    }
+}
+
+test "the file is only replaced by one with a later block" {
+    let blocks = provide { std.sys.SystemFs } { albatross_light.testkit.load_blocks("long_chain", 456)? }
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        let chain = chain_of(blocks[..1])?
+        let trusted = albatross_light.block.Checkpoint { block_number: 200, hash: chain.head().hash() }
+        let .Some(place) = place_for(.UnitAlbatross, albatross_light.block.Policy.unit(), trusted) else {
+            fail std.NotFound {}
+        }
+        let path = place.path.clone()
+        keep(mut place, chain, true, 0)?
+        let text = std.sys.Fs.read_text(path)?
+        let (early, late) = (text.replace("456", "328"), text.replace("456", "584"))
+        for (before, is_doubtful, has_caught_up, now, after) in [
+            (early.clone(), false, false, 10 * SECOND, text.clone())
+            (early.clone(), false, true, 0u64, text.clone())
+            // While the client catches up, it doesn't write all the time.
+            (early.clone(), false, false, 9 * SECOND, early.clone())
+            // Another client was faster.
+            (late.clone(), false, true, 10 * SECOND, late.clone())
+            // The user doesn't want the block that is there, but only a client that has caught up knows better.
+            (late.clone(), true, false, 10 * SECOND, late.clone())
+            (late.clone(), true, true, 10 * SECOND, text.clone())
+        ] {
+            std.sys.write_text(path, before)?
+            let place = Saved { number: 200, is_doubtful, next: 10 * SECOND, ..place.clone() }
+            keep(mut place, chain, has_caught_up, now)?
+            assert std.sys.Fs.read_text(path)? == after
+        }
+    }
+}
+
+test "each block that is trusted has a file of its own" {
+    provide { std.sys.Env.Test } {
+        let policy = albatross_light.block.Policy.main()
+        let trusted = albatross_light.block.Checkpoint {
+            block_number: 1, hash: albatross_light.block.BlockHash { bytes: [0xab; 32] }
+        }
+        assert place_for(.MainAlbatross, policy, trusted) is .None
+        for (home, state, path) in [
+            ("/me", "", "/me/.local/state/albatross-light/MainAlbatross-abababababababab.json")
+            ("/me", "relative", "/me/.local/state/albatross-light/MainAlbatross-abababababababab.json")
+            ("", "/state", "/state/albatross-light/MainAlbatross-abababababababab.json")
+        ] {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("XDG_STATE_HOME", state)
+            assert place_for(.MainAlbatross, policy, trusted) is .Some(place) && place.path == path
+        }
+    }
+}
+
+test "the chain's place is saved when the user ends a run that hasn't caught up" {
+    provide { Sandbox } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        found_long_network()?
+        // One node can't say that the client is up to date if there may be another.
+        let ran = run("$PLAYED $NODE_1 $NODE_2".split(" "))?
+        assert ran.status == 0 && !ran.out.contains("synced")
+        assert std.sys.Fs.read_text(SAVED)?.contains(" 456,")
+    }
+}
+
+test "without a place for files, sync starts from the first block each time" {
+    provide { Sandbox } {
+        found_long_network()?
+        for _ in 0..2 { assert first_line("")? == ("UnitAlbatross from block 200, 1 known node", "") }
+
+        // The same if there is something in the way, but then the user is told.
+        std.sys.write_text("/file", "")?
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/file")
+        for _ in 0..2 {
+            let (line, complaints) = first_line("")?
+            assert line == "UnitAlbatross from block 200, 1 known node"
+            let path = "/file/albatross-light/UnitAlbatross-8ab1393aca8746af.json"
+            assert complaints == """
+                albatross-light: starting from the first known block: $path: Not a directory
+                albatross-light: the next run will start from an earlier block: $path: File exists
+
+                """
+        }
+    }
+}
+
 test "sync calls the built-in nodes if there are no others" {
     provide { Sandbox } {
         for (args, line) in [
@@ -118,9 +268,14 @@ test "sync calls the built-in nodes if there are no others" {
 }
 
 test "sync can't go on if nobody can read what it says" {
-    provide { std.sys.Stdio.Full, std.sys.MemFs, Offline } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Full, std.sys.MemFs, Offline } {
         assert perform(cli.parse<Args>(["sync", "test"])?) == 1
     }
+}
+
+/// The lines for one piece of news.
+priv fn told(move log: Log, item: albatross_light.client.News, chain: albatross_light.chain.Blockchain) -> Vec<str> {
+    news_lines(mut log, item, chain)
 }
 
 test "news are told in a line each" {
@@ -157,20 +312,58 @@ test "news are told in a line each" {
             (.Chain(.Stored(micro)), "")
         ]
         for (item, line) in cases {
-            assert std.text.join(news_lines(Log { quiet: false, last: .Synced }, item, chain), "\n") == line
-            // While the client catches up, blocks are no news.
+            assert std.text.join(told(Log { quiet: false, last: .Synced, has_followed: true }, item, chain), "\n") == line
+            // While the client catches up, blocks are no news, and neither is what they changed.
             let is_block = line.starts_with("block ")
-            assert news_lines(Log { quiet: false, last: .Syncing }, item, chain).is_empty() == (is_block || line == "")
+            let is_old = is_block || item is .Chain(.ProtocolUpgrade { .. }) || line == ""
+            assert told(Log { quiet: false, last: .Syncing }, item, chain).is_empty() == is_old
             let is_left_out = line == "" || is_block && !line.contains("final")
             // It doesn't matter whether the client is sure that it is up to date.
             for last in [albatross_light.sync.Status.Waiting, .Stalled] {
-                assert news_lines(Log { quiet: false, last }, item, chain).is_empty() == (line == "")
+                assert told(Log { quiet: false, last, has_followed: true }, item, chain).is_empty() == (line == "")
             }
             // Once it has caught up, no final block is missed.
             let again = Log { quiet: false, last: .Syncing, has_followed: true }
-            assert news_lines(again, item, chain).is_empty() == is_left_out
-            assert news_lines(Log { quiet: true, last: .Synced }, item, chain).is_empty() == is_left_out
+            assert told(again, item, chain).is_empty() == is_left_out
+            assert told(Log { quiet: true, last: .Synced, has_followed: true }, item, chain).is_empty() == is_left_out
         }
+    }
+}
+
+test "of the many blocks that a validator makes for a slot, only the first two are told of" {
+    let blocks = provide { std.sys.SystemFs } { albatross_light.testkit.load_blocks("long_chain", 456)? }
+    provide { std.sys.Clock.Test } {
+        let chain = chain_of(blocks[..1])?
+        let log = Log { quiet: false }
+        let told: Vec<u64> = []
+        for (block, validator, mark) in [
+            (2u64, 1u8, 1u8), (2, 1, 2), (3, 1, 1), (3, 1, 3), (2, 1, 4), (3, 2, 5), (1, 3, 6), (1, 3, 7),
+        ] {
+            let .Micro(one) = blocks[block] else { fail std.NotFound {} }
+            let other = one.header().to_owned()
+            other.extra_data = [mark]
+            let fork = albatross_light.block.ForkProof.new([validator; 20], one.header().to_owned(), [1; 64], other, [2; 64])
+            told.push(news_lines(mut log, .Chain(.Fork(fork)), chain).len())
+        }
+        assert told == [1, 0, 1, 0, 0, 1, 1, 0]
+    }
+}
+
+test "the oldest slots with two blocks are forgotten" {
+    let blocks = provide { std.sys.SystemFs } { albatross_light.testkit.load_blocks("long_chain", 456)? }
+    provide { std.sys.Clock.Test } {
+        let chain = chain_of(blocks[..1])?
+        let log = Log { quiet: false }
+        let .Micro(one) = blocks[1] else { fail std.NotFound {} }
+        let told: u64 = 0
+        for n in 0..=MAX_FORKS {
+            let other = one.header().to_owned()
+            other.extra_data = [1]
+            let fork = albatross_light.block.ForkProof.new(
+                [n.to_u8(); 20], one.header().to_owned(), [1; 64], other, [2; 64])
+            told += news_lines(mut log, .Chain(.Fork(fork)), chain).len()
+        }
+        assert told == MAX_FORKS + 1 && log.forks.len() == MAX_FORKS
     }
 }
 
@@ -199,5 +392,9 @@ test "a new status is told at once, and the progress once in a second" {
             "101: the latest block is more than a minute old by the clock of this computer: block 457 in epoch 3"
             "121: waiting for nodes"
         ]
+        // Until the client has the block that it starts from, it only has the first one of the network.
+        let log = Log { quiet: false, from: 457 }
+        assert status_lines(mut log, .Syncing, before, 0) == ["catching up"]
+        assert status_lines(mut log, .Syncing, after, SECOND) == ["catching up: block 457 in epoch 3"]
     }
 }

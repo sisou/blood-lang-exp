@@ -61,7 +61,7 @@ priv fn halfway() -> Discovery {
 /// How the handshake ends with these bytes from the node.
 priv fn outcome(move d: Discovery, bytes: [u8]) -> Result<Vec<Contact>, DiscoveryError> {
     let reply: Vec<u8> = []
-    let result = try d.receive(bytes, mut reply)
+    let result = try d.receive(bytes, 0, mut reply)
     assert reply.is_empty() != d.joined()
     result
 }
@@ -81,7 +81,7 @@ test "the handshake goes like between upstream's nodes" {
         while at < sent.len() {
             assert !d.joined() && reply.is_empty()
             let end = std.num.min(at + piece, sent.len())
-            assert d.receive(sent[at..end], mut reply)?.is_empty()
+            assert d.receive(sent[at..end], 0, mut reply)?.is_empty()
             assert (d.stage is .Handshake) == (end < first)
             at = end
         }
@@ -211,7 +211,7 @@ test "cut messages are waited for" {
     for len in 0..sent.len() {
         let d = dial()
         let reply: Vec<u8> = []
-        assert d.receive(sent[..len], mut reply)?.is_empty()
+        assert d.receive(sent[..len], 0, mut reply)?.is_empty()
         assert !d.joined() && reply.is_empty()
         assert (d.stage is .Handshake) == (len < first)
     }
@@ -225,7 +225,7 @@ test "messages that end too early are garbage, longer ones aren't" {
         message.push_bytes(b"new")
         let d = start.clone()
         let reply: Vec<u8> = []
-        let _ = d.receive(framed(message), mut reply)?
+        let _ = d.receive(framed(message), 0, mut reply)?
         assert d.held.is_empty() && !(d.stage is .Handshake)
     }
 }
@@ -239,7 +239,7 @@ test "any byte from the node can be wrong" {
             bad[at] = wrong
             let d = dial()
             let reply: Vec<u8> = []
-            let _ = try d.receive(bad, mut reply)
+            let _ = try d.receive(bad, 0, mut reply)
             assert reply.is_empty() != d.joined()
         }
     }
@@ -250,24 +250,57 @@ test "the length of a message is limited and not believed" {
         let bytes = unhex(header)?
         let d = dial()
         let reply: Vec<u8> = []
-        assert d.receive(bytes[..11], mut reply)?.is_empty()
-        assert (try d.receive(bytes[11..], mut reply)) is .Err(.Garbled)
+        assert d.receive(bytes[..11], 0, mut reply)?.is_empty()
+        assert (try d.receive(bytes[11..], 0, mut reply)) is .Err(.Garbled)
     }
     let d = dial()
     let reply: Vec<u8> = []
-    assert d.receive(unhex("42042042 000f4240 12345678")?, mut reply)?.is_empty()
+    assert d.receive(unhex("42042042 000f4240 12345678")?, 0, mut reply)?.is_empty()
     assert d.held.cap() < 100
 }
 
-test "nothing is read after the handshake" {
+/// A message with contacts, as it comes after the handshake.
+priv fn update(contacts: Vec<Vec<u8>>) -> Vec<u8> {
+    let message: Vec<u8> = [2]
+    albatross_light.block.push_varint(mut message, contacts.len())
+    for contact in contacts { message.push_bytes(contact) }
+    framed(message)
+}
+
+test "contacts keep coming after the handshake, but not all the time" {
+    let known = unhex(albatross_light.testkit.CONTACT)?
+    let minute: u64 = 60_000_000_000
     let d = halfway()
     let reply: Vec<u8> = []
-    let sent = acknowledgement([])
-    sent.push_bytes(acknowledgement([unhex(albatross_light.testkit.CONTACT)?]))
-    sent.push_bytes([0xff; 1000])
-    assert d.receive(sent, mut reply)?.is_empty()
-    assert d.joined()
+    assert d.receive(acknowledgement([]), minute, mut reply)?.is_empty() && d.joined()
     let len = reply.len()
-    assert d.receive([0xff; 1000], mut reply)?.is_empty()
-    assert reply.len() == len && d.held.is_empty()
+    let sent = update([known.clone(), known.clone()])
+    for (now, count) in [(2u64, 0u64), (5, 0), (6, 2), (6, 0), (10, 0), (11, 2), (21, 2)] {
+        // It doesn't matter how the message is cut.
+        assert d.receive(sent[..100], now * minute, mut reply)?.is_empty()
+        assert d.receive(sent[100..], now * minute, mut reply)?.len() == count
+    }
+    // The node can also send some right after its part of the handshake.
+    let d = halfway()
+    let together = acknowledgement([known.clone()])
+    together.push_bytes(sent)
+    assert d.receive(together, 0, mut reply)?.len() == 1
+    assert reply.len() == 2 * len && d.held.is_empty()
+}
+
+test "after the handshake, too, the node has to follow the protocol" {
+    let known = unhex(albatross_light.testkit.CONTACT)?
+    let joined = halfway()
+    let reply: Vec<u8> = []
+    let _ = joined.receive(acknowledgement([]), 0, mut reply)?
+    for (sent, error) in [
+        (acknowledgement([]), DiscoveryError.WrongMessage), (unhex(albatross_light.testkit.HANDSHAKE)?, .WrongMessage)
+        (update(Vec.filled(65, known.clone())), .Garbled), (framed([2, 1]), .Garbled), (framed([3]), .Garbled)
+        (Vec.filled(12, 0xff), .Garbled)
+    ] {
+        let d = joined.clone()
+        assert (try d.receive(sent, MIN_INTERVAL, mut reply)) == .Err(error)
+    }
+    let d = joined.clone()
+    assert d.receive(update(Vec.filled(64, known)), MIN_INTERVAL, mut reply)?.len() == 64
 }
