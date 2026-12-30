@@ -79,34 +79,7 @@ enum Gap {
 impl Collector {
     /// Connects to the network that starts with `genesis`, through any of the `seeds`.
     pub async fn connect(genesis: Block, seeds: Vec<Multiaddr>) -> Result<Collector, String> {
-        let key = Keypair::generate_ed25519();
-        let contact = PeerContact::new(
-            [],
-            key.public(),
-            Services::provided(NodeType::Light),
-            clock() / 1000,
-        )
-        .map_err(|e| e.to_string())?;
-        // As in `lib/src/client.rs`, with the defaults of `lib/src/config`.
-        let config = Config::new(
-            key,
-            contact,
-            seeds,
-            genesis.hash(),
-            false,
-            Services::required(NodeType::Light),
-            None,
-            12,
-            4000,
-            20,
-            20,
-            false,
-            4,
-            true,
-            NonZeroU8::new(3).unwrap(),
-            1024,
-        );
-        let network = Arc::new(Network::new(config, ()).await);
+        let network = Arc::new(Network::new(config(&genesis, seeds)?, ()).await);
         let greeter = tokio::spawn(tell_head(Arc::clone(&network), &genesis));
         network.start_connecting().await;
         let connected = timeout(Duration::from_secs(60), async {
@@ -304,6 +277,37 @@ impl Collector {
         }
         recorder
     }
+}
+
+/// How `lib/src/client.rs` sets up the network for a light client, with the defaults of
+/// `lib/src/config`, and with a new key.
+pub fn config(genesis: &Block, seeds: Vec<Multiaddr>) -> Result<Config, String> {
+    let key = Keypair::generate_ed25519();
+    let contact = PeerContact::new(
+        [],
+        key.public(),
+        Services::provided(NodeType::Light),
+        clock() / 1000,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Config::new(
+        key,
+        contact,
+        seeds,
+        genesis.hash(),
+        false,
+        Services::required(NodeType::Light),
+        None,
+        12,
+        4000,
+        20,
+        20,
+        false,
+        4,
+        true,
+        NonZeroU8::new(3).unwrap(),
+        1024,
+    ))
 }
 
 /// Answers with `genesis` whenever a peer asks how far this client is. Nodes ask each new light client,

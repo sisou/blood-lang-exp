@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 pub mod blocks;
 pub mod crypto;
 #[cfg(feature = "network")]
+pub mod messages;
+#[cfg(feature = "network")]
 pub mod network;
 pub mod recorder;
 pub mod scenarios;

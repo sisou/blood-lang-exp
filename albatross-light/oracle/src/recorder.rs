@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::Receiver;
 
 /// The name of an enum variant, without its fields.
-fn variant(e: &impl std::fmt::Debug) -> String {
+pub fn variant(e: &impl std::fmt::Debug) -> String {
     let s = format!("{e:?}");
     s.split(['(', ' ']).next().unwrap().to_string()
 }

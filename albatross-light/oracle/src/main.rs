@@ -3,6 +3,8 @@
 
 use std::{env, fs, path::Path};
 
+#[cfg(feature = "network")]
+use albatross_light_oracle::messages;
 use albatross_light_oracle::{blocks, crypto, scenarios, write};
 use nimiq_genesis::NetworkInfo;
 use nimiq_primitives::{
@@ -93,6 +95,11 @@ fn main() {
             genesis(dir, "unit", NetworkId::UnitAlbatross);
             write(&dir.join("blocks.json"), &blocks::fixtures()).unwrap();
             scenarios::all(dir);
+        }
+        #[cfg(feature = "network")]
+        "messages" => {
+            let _ = Policy::get_or_init(TEST_POLICY);
+            write(&dir.join("messages.json"), &messages::fixtures()).unwrap();
         }
         other => panic!("unknown part {other}"),
     }

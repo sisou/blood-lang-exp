@@ -19,13 +19,14 @@ name = "record"
 required-features = ["network"]
 
 [features]
-# Everything that talks to other nodes. It makes the build much longer.
+# Everything that needs upstream's network code. It makes the build much longer.
 network = [
     "clap",
     "futures",
     "nimiq-consensus",
     "nimiq-network-interface",
     "nimiq-network-libp2p",
+    "nimiq-utils",
     "tokio/macros",
     "tokio/rt-multi-thread",
     "tokio/signal",
@@ -62,6 +63,7 @@ nimiq-network-libp2p = { workspace = true, features = ["kad", "tokio-websocket"]
 nimiq-primitives = { workspace = true, features = ["coin", "networks", "policy", "slots", "tendermint"] }
 nimiq-serde = { workspace = true }
 nimiq-transaction = { workspace = true }
+nimiq-utils = { workspace = true, features = ["libp2p", "tagged-signing"], optional = true }
 nimiq-vrf = { workspace = true, features = ["fuzzing", "serde-derive"] }
 
 [dev-dependencies]
