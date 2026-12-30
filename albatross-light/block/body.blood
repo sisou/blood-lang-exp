@@ -1,0 +1,52 @@
+namespace albatross_light.block
+
+/// Coins paid to a validator at the end of a batch.
+@derive(Copy)
+pub struct RewardTransaction {
+    pub validator_address: [u8; 20]
+    pub recipient: [u8; 20]
+    /// The amount in luna.
+    pub value: u64
+}
+
+/// The body of a macro block. Light clients drop it.
+pub struct MacroBody { pub transactions: Vec<RewardTransaction> }
+
+/// The largest number of luna, which is the largest integer that JavaScript numbers are safe for.
+/// = `Coin::MAX_SAFE_VALUE`
+priv const MAX_COIN: u64 = 9_007_199_254_740_991
+/// The size of an encoded reward transaction.
+priv const REWARD_SIZE: u64 = 48
+
+priv fn read_macro_body(mut r: std.bytes.Reader) -> MacroBody fails { DecodeError } {
+    let len = read_u64(mut r)?
+    let transactions = claimed_vec<RewardTransaction>(r, len, REWARD_SIZE)
+    for _ in 0..len {
+        let t = RewardTransaction { validator_address: [0; 20], recipient: [0; 20], value: 0 }
+        read_bytes(mut r, mut t.validator_address)?
+        read_bytes(mut r, mut t.recipient)?
+        // Coins are the only numbers that are not varints.
+        let .Some(value) = r.u64_be() else { fail .UnexpectedEnd }
+        if value > MAX_COIN { fail .BadCoin }
+        t.value = value
+        transactions.push(t)
+    }
+    MacroBody { transactions }
+}
+
+priv fn push_macro_body(mut out: Vec<u8>, body: MacroBody) {
+    push_varint(mut out, body.transactions.len())
+    for t in body.transactions {
+        out.push_bytes(t.validator_address)
+        out.push_bytes(t.recipient)
+        out.push_u64_be(t.value)
+    }
+}
+
+/// The hash that the header's body root has to be equal to.
+pub fn MacroBody.hash(body: MacroBody) -> [u8; 32] {
+    let out: Vec<u8> = []
+    push_macro_body(mut out, body)
+    // Twice, because upstream hashes the body's only field and then the body.
+    std.crypto.blake2s_256(std.crypto.blake2s_256(out))
+}

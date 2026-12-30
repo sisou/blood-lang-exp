@@ -1,0 +1,165 @@
+/// Recorded chains: which blocks upstream's light client was given, step by step, and what it made of
+/// them. `fixtures/chain_*.json` has some.
+///
+/// `Recording.read` reads such a file, and `Change.run` does a step again.
+namespace albatross_light.replay
+
+/// A chain that was recorded.
+pub struct Recording {
+    pub name: str
+    pub network: albatross_light.block.NetworkId
+    pub policy: albatross_light.block.Policy
+    /// What the clock of upstream's client showed all the time.
+    pub clock: std.time.Timestamp
+    /// The block that the chain starts from.
+    priv genesis: albatross_light.block.MacroBlock
+    pub steps: Vec<Step>
+}
+
+/// A step of a recording.
+pub enum Step {
+    /// Something that could change the chain.
+    Change(Change)
+    /// Questions about the chain and upstream's answers, each one in JSON.
+    Queries(Vec<str>)
+}
+
+/// Something that was done to the chain, and what upstream's client made of it.
+pub struct Change {
+    pub op: Op
+    /// What is special about this step, if anything.
+    pub note: str
+    /// The bytes of the block that was pushed, which need not be a proper block.
+    pub block: Vec<u8>
+    pub expected: Outcome
+}
+
+/// What was done: one of the calls that push a block, or a reset, which has no block.
+@derive(Copy, Eq)
+pub enum Op { Push, PushMacro, PushPicoElection, Reset }
+
+/// What a change led to.
+@derive(Eq)
+pub struct Outcome {
+    /// `PushResult.name` or `PushError.name`, or else `Undecodable` or `Reset`.
+    pub result: str
+    /// The events, in the notation of the recordings.
+    pub events: Vec<str>
+    pub head: albatross_light.block.BlockHash
+    pub macro_head: albatross_light.block.BlockHash
+    pub election_head: albatross_light.block.BlockHash
+}
+
+/// Why a file can't be replayed.
+pub struct BadRecording { pub reason: str }
+
+/// Reads all of a recording. The blocks in its steps are not decoded yet.
+pub fn Recording.read(json: [u8]) -> Recording fails { BadRecording } {
+    try {
+        let document = std.json.Cursor.new(json)
+        let rest = document
+        rest.skip_value()?
+        if !rest.at_end() { fail BadRecording { reason: "there is more after the end of the JSON" } }
+        Recording {
+            name: document.field("name")?.as_str()?
+            network: read_network(document.field("network")?.as_u64()?)?
+            policy: read_policy(document.field("policy")?.as_str()?)?
+            clock: read_clock(document.field("now")?.as_i64()?)?
+            genesis: read_genesis(read_hex(document, "genesis")?)?
+            steps: read_steps(document.field("steps")?)?
+        }
+    } catch {
+        BadRecording { reason } => fail BadRecording { reason }
+        e => fail BadRecording { reason: explain(e) }
+    }
+}
+
+priv fn explain(e: std.json.Bad) -> str {
+    let what = if e.field is .Some(name) { "\"$name\" is missing" } else { "expected ${e.expected}" }
+    "$what at byte ${e.at}"
+}
+
+priv fn read_network(byte: u64) -> albatross_light.block.NetworkId fails { BadRecording } {
+    if byte <= 255 && albatross_light.block.NetworkId.from_u8(byte.to_u8()) is .Some(network) { return network }
+    fail BadRecording { reason: "there is no network $byte" }
+}
+
+priv fn read_policy(name: str) -> albatross_light.block.Policy fails { BadRecording } {
+    if name != "unit" { fail BadRecording { reason: "there is no policy \"$name\"" } }
+    albatross_light.block.Policy.unit()
+}
+
+priv fn read_clock(milliseconds: i64) -> std.time.Timestamp fails { BadRecording } {
+    let ns = milliseconds.checked_mul(1_000_000) catch { _ => fail BadRecording { reason: "the time is out of range" } }
+    std.time.Timestamp { ns }
+}
+
+priv fn read_genesis(bytes: [u8]) -> albatross_light.block.MacroBlock fails { BadRecording } {
+    match try albatross_light.block.Block.decode(bytes) {
+        .Ok(.Macro(genesis)) => genesis,
+        _ => fail BadRecording { reason: "the genesis block is not a macro block" },
+    }
+}
+
+priv fn read_steps(move list: std.json.Cursor) -> Vec<Step> fails { std.json.Bad, BadRecording } {
+    let steps: Vec<Step> = []
+    while list.next_elem()? is .Some(step) {
+        steps.push(read_step(step) catch {
+            BadRecording { reason } => fail BadRecording { reason: "in step ${steps.len() + 1}, $reason" }
+            // This counts bytes from the start of the step.
+            e => fail BadRecording { reason: "in step ${steps.len() + 1}, ${explain(e)}" }
+        })
+    }
+    steps
+}
+
+priv fn read_step(step: std.json.Cursor) -> Step fails { std.json.Bad, BadRecording } {
+    let name = step.field("op")?.as_str()?
+    match name {
+        "query" => .Queries(read_queries(step.field("queries")?)?),
+        "push" => .Change(read_push(.Push, step)?),
+        "push_macro" => .Change(read_push(.PushMacro, step)?),
+        "push_pico_election" => .Change(read_push(.PushPicoElection, step)?),
+        "reset" => .Change(Change { op: .Reset, note: "", block: [], expected: read_outcome(step, "Reset", [])? }),
+        _ => fail BadRecording { reason: "there is no operation \"$name\"" },
+    }
+}
+
+priv fn read_queries(move list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let queries: Vec<str> = []
+    while list.next_elem()? is .Some(query) { queries.push(std.text.from_utf8_lossy(query.raw()?)) }
+    queries
+}
+
+priv fn read_push(op: Op, step: std.json.Cursor) -> Change fails { std.json.Bad, BadRecording } {
+    let result = step.field("result")?.as_str()?
+    let events = step.field("events")?.decode<Vec<str>>()?
+    Change {
+        op, note: step.field("note")?.as_str()?, block: read_hex(step, "block")?
+        expected: read_outcome(step, result, events)?
+    }
+}
+
+priv fn read_outcome(step: std.json.Cursor, move result: str, move events: Vec<str>) -> Outcome
+    fails { std.json.Bad, BadRecording }
+{
+    Outcome {
+        result, events, head: read_hash(step, "head")?
+        macro_head: read_hash(step, "macro")?, election_head: read_hash(step, "election")?
+    }
+}
+
+priv fn read_hash(object: std.json.Cursor, key: str) -> albatross_light.block.BlockHash
+    fails { std.json.Bad, BadRecording }
+{
+    let bytes = read_hex(object, key)?
+    let hash = albatross_light.block.BlockHash { bytes: [0; 32] }
+    if bytes.len() != 32 { fail BadRecording { reason: "\"$key\" is not a hash" } }
+    let _ = std.slice.copy_bytes(mut hash.bytes, bytes)
+    hash
+}
+
+priv fn read_hex(object: std.json.Cursor, key: str) -> Vec<u8> fails { std.json.Bad, BadRecording } {
+    let digits = object.field(key)?.as_str()?
+    std.enc.hex_decode_vec(digits) catch { _ => fail BadRecording { reason: "\"$key\" is not hex" } }
+}

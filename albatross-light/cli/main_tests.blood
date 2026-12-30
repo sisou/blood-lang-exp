@@ -1,0 +1,43 @@
+namespace albatross_light.cli
+
+test "wrong arguments are explained on standard error" {
+    provide { Sandbox } {
+        let cases: Vec<(Vec<str>, str, str)> = [
+            ([], "requires a subcommand", "albatross-light <COMMAND>"),
+            (["frob"], "unrecognized subcommand 'frob'", "albatross-light <COMMAND>"),
+            (["genesis", "moon"], "expected one of: main, test, unit", "albatross-light genesis [NETWORK]"),
+            (["genesis", "main", "unit"], "unexpected argument 'unit'", "albatross-light genesis [NETWORK]"),
+            (["block"], "<FILE>", "albatross-light block <FILE>"),
+            (["block", "a", "b"], "unexpected argument 'b'", "albatross-light block <FILE>"),
+            (["replay"], "<FILE>", "albatross-light replay <FILE> [FILE]..."),
+            (["replay", "--fast", "a"], "unexpected argument '--fast'", "albatross-light replay <FILE> [FILE]..."),
+        ]
+        for (args, complaint, usage) in cases {
+            let ran = run(args)?
+            assert ran.status == 2 && ran.out == ""
+            assert ran.err.starts_with("error: ") && ran.err.contains(complaint)
+            assert ran.err.contains("Usage: $usage\n")
+        }
+    }
+}
+
+test "help goes to standard output" {
+    provide { Sandbox } {
+        for args in [["--help"], ["-h"]] {
+            let ran = run(args)?
+            assert ran.status == 0 && ran.err == ""
+            for part in [
+                "Usage: albatross-light <COMMAND>", "\n  genesis ", "\n  block ", "\n  replay ", "Exit status: 0",
+            ] {
+                assert ran.out.contains(part)
+            }
+        }
+        assert run(["replay", "--help"])?.out.contains("Usage: albatross-light replay <FILE> [FILE]...")
+    }
+}
+
+test "a full disk is an error" {
+    provide { std.sys.Stdio.Full, std.sys.MemFs, std.sys.Clock.Fixed } {
+        assert perform(cli.parse<Args>(["genesis"])?) == 1
+    }
+}

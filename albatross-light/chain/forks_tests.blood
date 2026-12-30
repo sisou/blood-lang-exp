@@ -1,0 +1,57 @@
+namespace albatross_light.chain
+
+/// Unsigned blocks on top of `parent`, which `word` spells out: `m` for a micro block and `s` for a
+/// skip block. `mark` tells branches apart. `blocks` has a skip block and a micro block to copy.
+priv fn grow(
+    blocks: Vec<albatross_light.block.Block>, parent: albatross_light.block.Block, word: str, mark: u8,
+) -> Vec<albatross_light.block.Block> fails { std.NotFound } {
+    let branch = [parent.clone()]
+    for i in 0..word.len() {
+        let .Micro(like) = blocks[if word.byte(i) == 's' { 0 } else { 1 }] else { fail std.NotFound {} }
+        let header = like.header().to_owned()
+        header.block_number = branch[i].block_number() + 1
+        header.parent_hash = branch[i].hash()
+        header.state_root = [mark; 32]
+        branch.push(.Micro(albatross_light.block.MicroBlock.new(header, like.justification.clone())))
+    }
+    branch
+}
+
+/// How the last block of `branch` compares to the main chain `trunk` if both start at `fresh`'s head.
+priv fn compare(fresh: Blockchain, blocks: Vec<albatross_light.block.Block>, trunk: str, branch: str) -> ChainOrder
+    fails { std.NotFound }
+{
+    let chain = fresh.clone()
+    let old = grow(blocks, chain.head(), trunk, 1)?
+    let new = grow(blocks, chain.head(), branch, 2)?
+    for i in 1..old.len() {
+        put(mut chain.store, ChainInfo {
+            block: old[i].clone(), on_main_chain: true, main_chain_successor: .None, entropy: .None
+        })
+    }
+    for i in 1..new.len() - 1 {
+        put(mut chain.store, ChainInfo {
+            block: new[i].clone(), on_main_chain: false, main_chain_successor: .None, entropy: .None
+        })
+    }
+    let last = new[new.len() - 1]
+    let .Some(parent) = chain.info(last.parent_hash()) else { fail std.NotFound {} }
+    order_chains(chain.store, old[old.len() - 1], last, parent)
+}
+
+test "the earliest skip block decides between two branches" {
+    provide { std.sys.SystemFs } {
+        let (fresh, blocks) = opening("rebranch_to_macro", 2)?
+        assert blocks[0].is_skip() && !blocks[1].is_skip()
+        for (trunk, branch) in [("m", "s"), ("ms", "sm"), ("mms", "msm"), ("mmmm", "ms"), ("sm", "ss"), ("mss", "sm")] {
+            assert compare(fresh, blocks, trunk, branch)? == .Superior
+            assert compare(fresh, blocks, branch, trunk)? == .Inferior
+        }
+        // Without a difference the longer branch wins.
+        for (trunk, branch) in [("m", "mm"), ("sms", "smsm")] {
+            assert compare(fresh, blocks, trunk, branch)? == .Superior
+            assert compare(fresh, blocks, branch, trunk)? == .Unknown
+        }
+        assert compare(fresh, blocks, "m", "m")? == .Unknown && compare(fresh, blocks, "ss", "ss")? == .Unknown
+    }
+}

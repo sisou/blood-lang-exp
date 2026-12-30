@@ -1,0 +1,93 @@
+namespace albatross_light.curve25519
+
+priv fn limb_bytes(l: [u64; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..4 { std.bytes.store_u64_le_slice(mut out, i * 8, l[i]) }
+    out
+}
+
+/// `low + 2^256 * high` as a digest would hold it.
+priv fn digest_of(low: [u64; 4], high: [u64; 4]) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    for i in 0..4 {
+        std.bytes.store_u64_le_slice(mut out, i * 8, low[i])
+        std.bytes.store_u64_le_slice(mut out, i * 8 + 32, high[i])
+    }
+    out
+}
+
+/// `s * times`, for a small `times`.
+priv fn small_multiple(s: Scalar, times: u64) -> [u64; 4] {
+    let product: [u64; 4] = [0; 4]
+    for _ in 0..times { product = add_mod_order(product, s.limbs) }
+    product
+}
+
+test "only scalars below the order are canonical" {
+    let (below, _) = sub_limbs(ORDER, [1, 0, 0, 0])
+    let above = add_limbs(ORDER, [1, 0, 0, 0])
+    assert scalar_from_canonical(limb_bytes([0, 0, 0, 0])).is_some()
+    assert scalar_from_canonical(limb_bytes(below)) is .Some(s) && s.limbs == below
+    assert scalar_from_canonical(limb_bytes(ORDER)).is_none()
+    assert scalar_from_canonical(limb_bytes(above)).is_none()
+    assert scalar_from_canonical(limb_bytes([0, 0, 0, 0x2000000000000000])).is_none()
+    assert scalar_from_canonical(limb_bytes([0, 0, 0, 0x8000000000000000])).is_none()
+    assert scalar_from_canonical([0xff; 32]).is_none()
+}
+
+test "digests are reduced modulo the order" {
+    let (below, _) = sub_limbs(ORDER, [1, 0, 0, 0])
+    assert scalar_from_digest([0; 64]).limbs == [0, 0, 0, 0]
+    assert scalar_from_digest(digest_of(below, [0; 4])).limbs == below
+    assert scalar_from_digest(digest_of(ORDER, [0; 4])).limbs == [0, 0, 0, 0]
+    assert scalar_from_digest(digest_of(add_limbs(ORDER, [5, 0, 0, 0]), [0; 4])).limbs == [5, 0, 0, 0]
+    assert scalar_from_digest(digest_of([0; 4], ORDER)).limbs == [0, 0, 0, 0]
+    assert scalar_from_digest(digest_of(ORDER, ORDER)).limbs == [0, 0, 0, 0]
+    // 2^256 - 1 and 2^512 - 1, from `Scalar::from_bytes_mod_order_wide`.
+    assert scalar_from_digest(digest_of([std.u64.MAX; 4], [0; 4])).limbs == [
+        0xd6ec31748d98951c,
+        0xc6ef5bf4737dcf70,
+        0xfffffffffffffffe,
+        0x0fffffffffffffff,
+    ]
+    assert scalar_from_digest([0xff; 64]).limbs == [
+        0xa40611e3449c0f00,
+        0xd00e1ba768859347,
+        0xceec73d217f5be65,
+        0x0399411b7c309a3d,
+    ]
+}
+
+test "signed digits add up to the scalar" {
+    let (below, _) = sub_limbs(ORDER, [1, 0, 0, 0])
+    let scalars: [[u64; 4]; 6] = [
+        [0, 0, 0, 0],
+        [1, 0, 0, 0],
+        below,
+        [std.u64.MAX, std.u64.MAX, std.u64.MAX, 0x0fffffffffffffff],
+        [0x8080808080808080, 0x7f7f7f7f7f7f7f7f, 0xf0f0f0f0f0f0f0f0, 0x0123456789abcdef],
+        [0x243f6a8885a308d3, 0x13198a2e03707344, 0xa4093822299f31d0, 0x082efa98ec4e6c89],
+    ]
+    for limbs in scalars {
+        for width in [POINT_WIDTH, BASE_WIDTH] {
+            let digits = signed_digits(Scalar { limbs }, width)
+            let sum: [u64; 4] = [0; 4]
+            let since = width
+            for i in 0..256 {
+                let digit = digits[255 - i].to_i64()
+                sum = add_limbs(sum, sum)
+                // Sign-extended, since the sum is modulo 2^256.
+                let sign = (digit >> 63).to_u64()
+                sum = add_limbs(sum, [digit.to_u64(), sign, sign, sign])
+                if digit == 0 {
+                    since += 1
+                } else {
+                    assert digit & 1 == 1 && digit.abs() < 1 << (width.to_i64() - 1)
+                    assert since >= width
+                    since = 1
+                }
+            }
+            assert sum == limbs
+        }
+    }
+}

@@ -1,0 +1,55 @@
+/// Drawing the proposer of a block from the seed of the block before it.
+namespace albatross_light.block
+
+/// = `VrfUseCase::ViewSlotSelection`
+priv const VIEW_SLOT_SELECTION: u8 = 3
+
+/// Random numbers from the entropy of a seed. See `vrf/src/{vrf,rng}.rs`.
+priv struct VrfRng {
+    /// What gets hashed next: the use case, the number of earlier draws and the entropy.
+    input: Vec<u8>
+    draws: u64
+}
+
+priv fn new_rng(entropy: [u8; 32], use_case: u8) -> VrfRng {
+    let input = Vec.with_capacity<u8>(41)
+    input.push(use_case)
+    input.push_u64_be(0)
+    input.push_bytes(entropy)
+    VrfRng { input, draws: 0 }
+}
+
+priv fn next_u64(mut rng: VrfRng) -> u64 {
+    std.bytes.store_u64_be_slice(mut rng.input, 1, rng.draws)
+    rng.draws += 1
+    std.bytes.load_u64_be(blake2b_256(rng.input), 0)
+}
+
+/// A number below `limit`, each with the same chance.
+priv fn next_u64_below(mut rng: VrfRng, limit: u64) -> u64 requires limit > 0 {
+    let mask = if limit > 1 { std.u64.MAX >> (limit - 1).leading_zeros() } else { 0 }
+    loop {
+        let x = next_u64(mut rng) & mask
+        if x < limit { return x }
+    }
+}
+
+/// The slot that has to propose a block, given the entropy of the previous block's seed.
+/// `offset` is the block's `vrf_offset`, and `disabled` holds the slots that may not propose blocks
+/// at the moment. = `AbstractBlockchain::compute_slot_number`
+pub fn compute_slot_number(offset: u32, entropy: [u8; 32], disabled: BitSet) -> u16 {
+    let slots = [slot for slot in 0..SLOTS if !disabled.contains(slot)]
+    // Somebody has to go on if all are disabled. Upstream also asks for a set of `SLOTS` numbers
+    // here: those that are not slots could make up for an enabled one.
+    if slots.is_empty() || disabled.len() == SLOTS.to_u64() { slots = [slot for slot in 0..SLOTS] }
+    let index = offset.to_u64() % slots.len()
+    // Fisher-Yates, from the last place down to the one that is asked for: upstream goes on to the
+    // first, but that doesn't change this place any more.
+    let rng = new_rng(entropy, VIEW_SLOT_SELECTION)
+    let left = slots.len()
+    while left > 1 && left > index {
+        std.slice.swap(mut slots, next_u64_below(mut rng, left), left - 1)
+        left -= 1
+    }
+    slots[index]
+}

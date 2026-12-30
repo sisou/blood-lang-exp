@@ -1,0 +1,115 @@
+/// What it takes to follow the chain.
+namespace albatross_light.chain
+
+// Blocks from `fixtures/chain_forks.json` in Base64. There are five validators.
+
+/// The genesis block.
+priv const GENESIS: str = """
+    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
+    """
+
+/// Block 201, a micro block.
+priv const MICRO: str = """
+    AQcByQH88PKmrjS9ZEvLET5aNBzDl8cG5j1ool3TT2Bl4VaaJdDw4oliseImHwU8fsAlJuDV2uhyv46QWqArvc5bJpoUyHpg
+    yzGZhSs4P0mTLpNubNUB8Aw66Hiz8nEZ22GV8Njgg08QBgL4YvpBJN3h7y0Kp2cF9OO+JPwTP8ehZLleCR+kMDpLBwCk+kJZ
+    OjcckbNa2XvCiiYPdiHrv0jowd73vMyE0+ds6vStHSSlrS8mE0XGpL+FKMrzizXhBxElyBhuxg8j1xJk0ESZqsP7UyBmZM+u
+    hjsSuVCzmnGJYSAu9f5myMxJIx4V1K8lkHJJWdOTHf/A+oXq926fiKrnrY97OuVmbrAQegEAnl9wd2w9FhPcTpdp/opmSwcg
+    gxF3SZW6VQvfUzlp+qmBBcyDxDpmC4N3Xy3mbrTm/qEWbOn+iTyXAgHCGLITCgA=
+    """
+
+/// Block 232, which is the first checkpoint block after genesis.
+priv const CHECKPOINT: str = """
+    AAcB6AEAmd72pq40OqHsLAz7b+IgSbXSxvyzR9CHKWsvUl99w4EKlRxSFkS9ZEvLET5aNBzDl8cG5j1ool3TT2Bl4VaaJdDw
+    4olisQAqAzx9soIwlxQxbkC8MV9K9lubLXqn1d95p5xYXIY3fZXMp8Eo81NcgCwlsQIIQs2GRUjanjLcyhKmc8VfHdMIDBmU
+    06O4UY9Bcro5wXMpUNnpZnLLZ8O97gGquSPgPgEfGsCSbV9tog+R4cn3f14nWo/EeIMgxR2LnYQQW9LwoDs9fKEEbnrf/kg8
+    A4qCHx6Fc3OIT9MvHlq+crlP5VUVmVUTp58gYg/WOD9Y8zzZ0CWYjBDvQ3q9FaFBTa70nAO8TupK30+sX4ATTu/7E0GlqOk6
+    OI0iTac8VjtJ9REQG0qTspGOZbZCxy8+UZ4ZwWqQapEt4nTTgJq+pDEUM9qnAAiAgICQgILACICQoICCgICABNCAgICAIMSA
+    gIBAgISAwICIgIACANCAgICSgICACICAgKCAgIBAAAEAZ1K8voihuwe9mO8Oq8RV+2LODuppjojapMAn4hA+tP2N9DuH2/yd
+    qW5EnsvdxVQlvmbM7WJczjp55EYnW13sEBn7pIEYAcOexlHMRD4unckyJmhdX5+IOi558YgPs4EI/f+/9+//7P//Afn15v/y
+    //71/wH+p//X/9/rv/0Br///6t32vv//Afv+////1//f/wHX/+29+v////8B////////7/P/Af////u/8/u//wE=
+    """
+
+/// A chain with nothing but `GENESIS`.
+priv fn new_chain() -> Option<Blockchain> {
+    let .Some(.Macro(genesis)) = albatross_light.block.Block.from_base64(GENESIS) else { return .None }
+    Blockchain.with_genesis(.UnitAlbatross, albatross_light.block.Policy.unit(), genesis)
+}
+
+/// Whether the block extends the chain.
+priv fn extends(mut chain: Blockchain, move block: albatross_light.block.Block) -> bool needs { std.sys.Clock } {
+    let pushed = match move block {
+        .Macro(m) => try chain.push_macro(m),
+        .Micro(m) => try chain.push(.Micro(m)),
+    }
+    pushed is .Ok(p) && p.result is .Extended
+}
+
+/// Undoes a push. It takes half a microsecond; copying the whole chain would take far longer, because
+/// of its verifier.
+priv fn rewind(mut chain: Blockchain, start: Blockchain) {
+    chain.store = start.store.clone()
+    chain.head = start.head
+    chain.macro_head = start.macro_head
+    chain.election_head = start.election_head
+    chain.voters = start.voters.clone()
+}
+
+/// Pushes a block to a chain again and again. `with_keys` says whether the chain has already decoded
+/// the voting keys that it needs.
+priv fn bench_push(mut b: std.perf.Bencher, encoded: str, with_keys: bool) -> u64 {
+    let .Some(start) = new_chain() else { return 0 }
+    let .Some(block) = albatross_light.block.Block.from_base64(encoded) else { return 0 }
+    let extended: u64 = 0
+    provide { std.sys.Clock.Test } {
+        // Late enough for all blocks above.
+        std.sys.Clock.Test.advance(std.time.millis(1_800_000_000_000))
+        if with_keys {
+            let once = start.clone()
+            assert extends(mut once, block.clone())
+            start.voters = once.voters
+        }
+        let chain = start.clone()
+        while b.step() {
+            rewind(mut chain, start)
+            if extends(mut chain, block.clone()) { extended += 1 }
+        }
+    }
+    assert extended > 0
+    extended
+}
+
+/// Adding a micro block.
+pub fn bench_push_micro(mut b: std.perf.Bencher) -> u64 { bench_push(mut b, MICRO, false) }
+
+/// Adding a macro block when the voting keys are known already.
+pub fn bench_push_macro(mut b: std.perf.Bencher) -> u64 { bench_push(mut b, CHECKPOINT, true) }
+
+/// Adding the first macro block, which also decodes the voting keys of all five validators.
+pub fn bench_push_first_macro(mut b: std.perf.Bencher) -> u64 { bench_push(mut b, CHECKPOINT, false) }

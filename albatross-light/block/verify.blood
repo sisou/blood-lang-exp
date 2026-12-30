@@ -1,0 +1,79 @@
+/// The checks on blocks that need no signatures. Each returns the error that upstream returns, so
+/// the order of the checks matters. See `primitives/block/src/{block,macro_block}.rs`.
+namespace albatross_light.block
+
+priv const MAX_EXTRA_DATA: u64 = 32
+
+/// Checks what can be checked about a block on its own. `max_timestamp` is the latest acceptable
+/// time, which is the current time plus `TIMESTAMP_MAX_DRIFT`.
+pub fn Block.verify(b: Block, network: NetworkId, policy: Policy, max_timestamp: u64) fails { BlockError } {
+    if b.is_macro() != policy.is_macro_block_at(b.block_number()) { fail .InvalidBlockType }
+    if b.network() != network { fail .NetworkMismatch }
+    if b.timestamp() > max_timestamp { fail .InvalidTimestamp }
+    if b.version() > policy.max_supported_version() { fail .UnsupportedVersion }
+    match b {
+        .Micro(m) => {
+            let allowed = if m.is_skip() { 0 } else { MAX_EXTRA_DATA }
+            if m.header().extra_data.len() > allowed { fail .ExtraDataTooLarge }
+        }
+        .Macro(m) => {
+            if m.header().extra_data.len() > MAX_EXTRA_DATA { fail .ExtraDataTooLarge }
+            verify_macro_header(m.header(), policy)?
+            if m.body is .Some(body) && body.hash() != m.header().body_root { fail .BodyHashMismatch }
+        }
+    }
+}
+
+/// = `MacroHeader::verify`
+priv fn verify_macro_header(h: MacroHeader, policy: Policy) fails { BlockError } {
+    match h.validators {
+        .Some(set) => {
+            if !policy.is_election_block_at(h.block_number) || !set.is_well_formed() { fail .InvalidValidators }
+        }
+        .None => {
+            if policy.is_election_block_at(h.block_number) { fail .InvalidValidators }
+        }
+    }
+    if h.next_batch_initial_punished_set.slots() is .None { fail .InvalidPunishedSet }
+}
+
+/// The version can only go up in election blocks, and only by one.
+priv fn version_can_follow(b: Block, previous: u16, policy: Policy) -> bool {
+    b.version() == previous || b.is_election(policy) && b.version().to_u32() == previous.to_u32() + 1
+}
+
+/// Checks that a block can come right after `predecessor`.
+///
+/// Nothing can follow where a number would leave its range. Upstream adds without a check there: its
+/// debug builds panic, and its release builds go on from 0. No chain gets near those numbers.
+pub fn Block.verify_immediate_successor(b: Block, predecessor: Block, policy: Policy) fails { BlockError } {
+    if b.block_number().to_u64() != predecessor.block_number().to_u64() + 1 { fail .InvalidBlockNumber }
+    if b.parent_hash() != predecessor.hash() { fail .InvalidParentHash }
+    if !version_can_follow(b, predecessor.version(), policy) { fail .UnsupportedVersion }
+    if b.is_skip() {
+        let time = b.timestamp()
+        if time < MIN_PRODUCER_TIMEOUT || time - MIN_PRODUCER_TIMEOUT != predecessor.timestamp() {
+            fail .InvalidTimestamp
+        }
+        // A new seed would need a new proposer.
+        if b.seed() != predecessor.seed() { fail .InvalidSeed }
+    } else if b.timestamp() < predecessor.timestamp() {
+        fail .InvalidTimestamp
+    }
+}
+
+/// Checks that a block can be a macro block after `predecessor`, with any number of blocks in
+/// between, but no election block.
+pub fn Block.verify_macro_successor(b: Block, predecessor: MacroBlock, policy: Policy) fails { BlockError } {
+    let .Macro(m) = b else { fail .InvalidBlockType }
+    let before = predecessor.header()
+    let election =
+        if predecessor.is_election(policy) { predecessor.hash() } else { before.parent_election_hash }
+    if m.header().parent_election_hash != election { fail .InvalidParentElectionHash }
+    let number = b.block_number()
+    if number <= before.block_number || number > policy.election_block_after(before.block_number) {
+        fail .InvalidBlockNumber
+    }
+    if !version_can_follow(b, before.version, policy) { fail .UnsupportedVersion }
+    if b.timestamp() < before.timestamp { fail .InvalidTimestamp }
+}

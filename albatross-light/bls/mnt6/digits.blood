@@ -1,0 +1,39 @@
+namespace albatross_light.bls.mnt6
+
+/// The `width` bits of `k` from bit `i` on, for a width below 8. Bits past the end are zero.
+priv fn bits_at(k: [u64], i: u64, width: u64) -> u64 {
+    let limb = i / 64
+    let shift = i % 64
+    let bits = if limb < k.len() { k[limb] >> shift } else { 0 }
+    if shift > 56 && limb + 1 < k.len() { bits |= k[limb + 1] << (64 - shift) }
+    bits & ((1 << width) - 1)
+}
+
+/// `k` as digits for a square-and-multiply loop, least significant first.
+///
+/// Each digit is zero or odd and stands for that multiple of its power of two; `width - 1` zeros
+/// or more follow it. Unsigned digits stay below `2^width`. Signed ones stay below half of that
+/// in size and are rarer still; width 2 gives the non-adjacent form.
+priv fn window_digits(k: [u64], width: u64, signed: bool) -> Vec<i8> {
+    let digits: Vec<i8> = []
+    let carry: u64 = 0
+    let i: u64 = 0
+    let end = k.len() * 64 + 1
+    while i < end {
+        if bits_at(k, i, 1) == carry {
+            digits.push(0)
+            i += 1
+        } else {
+            let d = bits_at(k, i, width) + carry
+            let negative = signed && d >> (width - 1) == 1
+            carry = if negative { 1 } else { 0 }
+            digits.push(if negative { (d.to_i64() - (1 << width.to_i64())).to_i8() } else { d.to_i8() })
+            for _ in 1..width { digits.push(0) }
+            i += width
+        }
+    }
+    let len = digits.len()
+    while len > 0 && digits[len - 1] == 0 { len -= 1 }
+    digits.truncate(len)
+    digits
+}

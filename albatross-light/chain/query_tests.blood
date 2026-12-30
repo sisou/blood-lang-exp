@@ -1,0 +1,145 @@
+/// The questions of the recorded chains.
+namespace albatross_light.chain
+
+priv fn hash_at(c: std.json.Cursor, key: str) -> albatross_light.block.BlockHash fails { std.json.Bad, std.Malformed } {
+    albatross_light.block.BlockHash { bytes: albatross_light.testkit.unhex_32(c.field(key)?.as_str()?)? }
+}
+
+priv fn name_of(e: BlockchainError) -> str {
+    match e {
+        .BlockNotFound(_) => "BlockNotFound",
+        .BlockNotFoundByHash(_) => "BlockNotFoundByHash",
+        .BlockIsNotMacro => "BlockIsNotMacro",
+        .InvalidEpoch => "InvalidEpoch",
+        .NoProposer => "NoProposer",
+    }
+}
+
+/// Checks an answer that is either a list or the name of an error.
+priv fn check_answer(answer: Result<Vec<str>, BlockchainError>, expected: std.json.Cursor) fails { std.json.Bad } {
+    match answer {
+        .Ok(list) => { assert list == expected.decode<Vec<str>>()? }
+        .Err(e) => { assert name_of(e) == expected.as_str()? }
+    }
+}
+
+priv fn check_slot(answer: Result<Slot, BlockchainError>, expected: std.json.Cursor) fails { std.json.Bad } {
+    match answer {
+        .Ok(slot) => {
+            assert slot.number.to_u64() == expected.index(0)?.as_u64()?
+            assert slot.band == expected.index(1)?.as_u64()?
+            assert std.enc.hex_str(slot.validator.address) == expected.index(2)?.as_str()?
+        }
+        .Err(e) => { assert name_of(e) == expected.as_str()? }
+    }
+}
+
+/// A hash over everything about every validator. = `Validators::commitment_hash`
+priv fn fingerprint(set: albatross_light.block.Validators) -> str {
+    let all: Vec<u8> = []
+    for v in set.view_of() {
+        all.push_bytes(v.address)
+        all.push_bytes(v.signing_key)
+        all.push_bytes(v.voting_key)
+        all.push_u16_be(v.first_slot)
+        all.push_u16_be(v.end_slot)
+    }
+    std.enc.hex_str(std.crypto.blake2s_256(all))
+}
+
+priv fn check_height(chain: Blockchain, q: std.json.Cursor) fails { std.json.Bad, std.Malformed } {
+    let number = q.field("number")?.as_u64()?.to_u32()
+    match chain.block_at(number) {
+        .Some(block) => { assert block.hash() == hash_at(q, "block")? }
+        .None => { assert q.field("block")?.as_str()? == "BlockNotFound" }
+    }
+    let infos = q.field("infos")?
+    let count: u64 = 0
+    if chain.hashes_at(number) is .Some(hashes) {
+        for hash in hashes {
+            let .Some(expected) = infos.next_elem()? else { break }
+            let .Some(info) = chain.info(hash) else { break }
+            assert info.block.hash() == hash && hash == hash_at(expected, "hash")?
+            assert info.on_main_chain == expected.field("main")?.as_bool()?
+            assert !info.block.is_election(chain.policy()) == expected.field("prunable")?.as_bool()?
+            match info.main_chain_successor {
+                .Some(successor) => { assert successor == hash_at(expected, "successor")? }
+                .None => { expected.field("successor")?.as_null()? }
+            }
+            count += 1
+        }
+        assert count == hashes.len()
+    }
+    assert infos.next_elem()? is .None
+}
+
+priv fn check_epoch(chain: Blockchain, q: std.json.Cursor) fails { std.json.Bad, std.Malformed } {
+    let epoch = q.field("epoch")?.as_u64()?.to_u32()
+    let expected = q.field("validators")?
+    match try chain.validators_of(epoch) {
+        .Ok(set) => {
+            assert expected.index(0)?.as_str()? == "set"
+            assert expected.index(1)?.as_str()? == fingerprint(set)
+        }
+        .Err(e) => { assert name_of(e) == expected.as_str()? }
+    }
+    // Upstream indexes the election blocks by epoch, too, but leaves out genesis.
+    let number = chain.policy().election_block_of(epoch) ?? 0
+    if epoch > 0 && chain.block_at(number) is .Some(election) {
+        assert election.hash() == hash_at(q, "election")?
+    } else {
+        q.field("election")?.as_null()?
+    }
+}
+
+priv fn check_state(chain: Blockchain, q: std.json.Cursor) fails { std.json.Bad } {
+    let head = chain.head()
+    let policy = chain.policy()
+    assert head.version().to_u64() == q.field("version")?.as_u64()?
+    assert head.block_number().to_u64() == q.field("number")?.as_u64()?
+    assert policy.batch_at(head.block_number()).to_u64() == q.field("batch")?.as_u64()?
+    assert policy.epoch_at(head.block_number()).to_u64() == q.field("epoch")?.as_u64()?
+    assert head.timestamp() == q.field("timestamp")?.as_u64()?
+}
+
+priv fn check_query(chain: Blockchain, q: std.json.Cursor) fails { std.json.Bad, std.Malformed } {
+    match q.field("q")?.as_str()? {
+        "height" => check_height(chain, q)?,
+        "contains" => {
+            let hash = hash_at(q, "hash")?
+            assert chain.contains(hash, false) == q.field("main")?.as_bool()?
+            assert chain.contains(hash, true) == q.field("any")?.as_bool()?
+            assert chain.block(hash).is_some() == chain.contains(hash, true)
+        }
+        "blocks" => {
+            let (start, count, direction) = range_of(q)?
+            match try chain.blocks(start, count, direction) {
+                .Ok(blocks) => check_answer(.Ok([block.hash().to_hex() for block in blocks]), q.field("res")?)?,
+                .Err(e) => check_answer(.Err(e), q.field("res")?)?,
+            }
+        }
+        "macros" => {
+            let (start, count, direction) = range_of(q)?
+            match try chain.macro_blocks(start, count, direction, q.field("elections")?.as_bool()?) {
+                .Ok(blocks) => check_answer(.Ok([block.hash().to_hex() for block in blocks]), q.field("res")?)?,
+                .Err(e) => check_answer(.Err(e), q.field("res")?)?,
+            }
+        }
+        "proposer_at" => {
+            let number = q.field("number")?.as_u64()?.to_u32()
+            let offset = q.field("offset")?.as_u64()?.to_u32()
+            check_slot(try chain.proposer_at(number, offset), q.field("res")?)?
+        }
+        "proposer_of" => check_slot(try chain.proposer_of(hash_at(q, "hash")?), q.field("res")?)?,
+        "epoch" => check_epoch(chain, q)?,
+        "state" => check_state(chain, q)?,
+        _ => { assert false }
+    }
+}
+
+priv fn range_of(q: std.json.Cursor) -> (albatross_light.block.BlockHash, u64, Direction)
+    fails { std.json.Bad, std.Malformed }
+{
+    let direction: Direction = if q.field("dir")?.as_str()? == "F" { .Forward } else { .Backward }
+    (hash_at(q, "start")?, q.field("count")?.as_u64()?, direction)
+}

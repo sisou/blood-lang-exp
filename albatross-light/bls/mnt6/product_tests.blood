@@ -1,0 +1,40 @@
+namespace albatross_light.bls.mnt6
+
+/// The integer `low + 2^768 high`, as a sum that waits for its reduction.
+priv fn wide(low: [u64; 12], high: [u64; 12]) -> Product {
+    let r: [u64; 24] = [0; 24]
+    for i in 0..12 {
+        r[i] = low[i]
+        r[i + 12] = high[i]
+    }
+    Product { limbs: r }
+}
+
+test "carries and borrows run through all limbs of a product" {
+    let zero: [u64; 12] = [0; 12]
+    let one: [u64; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let ones: [u64; 12] = [0xffff_ffff_ffff_ffff; 12]
+    // `2^1472 - 1` and `2^1472`: the last limb is where a carry or borrow from the first one ends.
+    let below_top = ones
+    below_top[11] = 0
+    let top: [u64; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let a = wide(ones, below_top)
+    add_product(mut a, wide(one, zero))
+    assert a.limbs == wide(zero, top).limbs
+    sub_product(mut a, wide(one, zero))
+    assert a.limbs == wide(ones, below_top).limbs
+    add_nonresidue_product(mut a, wide(one, zero))
+    assert a.limbs == wide([NONRESIDUE - 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], top).limbs
+}
+
+test "adding the nonresidue's multiple is adding eleven times" {
+    let state: u64 = 0x6a09_e667_f3bc_c908
+    for _ in 0..40 {
+        let b = product(random_limbs(mut state, 752), random_limbs(mut state, 752))
+        let once = product(random_limbs(mut state, 752), random_limbs(mut state, 752))
+        let repeated = once.clone()
+        add_nonresidue_product(mut once, b)
+        for _ in 0..NONRESIDUE { add_product(mut repeated, b) }
+        assert once.limbs == repeated.limbs
+    }
+}

@@ -1,0 +1,108 @@
+/// Nimiq's light client: a chain that checks the signatures under blocks but not their contents.
+/// It is `nimiq/core-rs-albatross/light-blockchain` in Blood.
+///
+/// Blocks come in through `push`, `push_macro` and `push_pico_election`.
+namespace albatross_light.chain
+
+/// A light client's chain. See `light-blockchain/src/blockchain.rs`.
+pub struct Blockchain {
+    priv network: albatross_light.block.NetworkId
+    priv policy: albatross_light.block.Policy
+    priv genesis: albatross_light.block.MacroBlock
+    priv checkpoint: Option<albatross_light.block.Checkpoint>
+    /// Has the three heads below, always.
+    priv store: ChainStore
+    priv head: albatross_light.block.BlockHash
+    priv macro_head: albatross_light.block.BlockHash
+    priv election_head: albatross_light.block.BlockHash
+    /// Those that the election head elected.
+    priv voters: Voters
+    /// Checks the signatures of all voters.
+    priv verifier: albatross_light.bls.Verifier
+}
+
+/// A chain that starts from the genesis block of a network. `None` for networks without one.
+pub fn Blockchain.new(network: albatross_light.block.NetworkId) -> Option<Blockchain> {
+    let .Some(genesis) = albatross_light.block.genesis_block(network) else { return .None }
+    Blockchain.with_genesis(network, albatross_light.block.Policy.for_network(network), genesis)
+}
+
+/// A chain that starts from a trusted election block. Nobody has to have signed it, but otherwise it
+/// has to be a valid election block of the network. If not, no chain can go on from it, and there is
+/// no answer; upstream finds out later and panics.
+pub fn Blockchain.with_genesis(
+    network: albatross_light.block.NetworkId, policy: albatross_light.block.Policy,
+    move genesis: albatross_light.block.MacroBlock,
+) -> Option<Blockchain> {
+    let first = first_info(genesis)
+    if (try first.block.verify(network, policy, std.u64.MAX)).is_err() || first.entropy.is_none() { return .None }
+    let .Some(validators) = genesis.header().validators else { return .None }
+    let hash = genesis.hash()
+    .Some(Blockchain {
+        network, policy, checkpoint: albatross_light.block.election_checkpoint(network)
+        store: new_store(first), head: hash, macro_head: hash, election_head: hash
+        voters: new_voters(validators.clone()), verifier: albatross_light.bls.Verifier.new(), genesis
+    })
+}
+
+priv fn first_info(genesis: albatross_light.block.MacroBlock) -> ChainInfo {
+    ChainInfo {
+        entropy: albatross_light.curve25519.seed_entropy(genesis.header().seed)
+        block: without_body(.Macro(genesis.clone())), on_main_chain: true, main_chain_successor: .None
+    }
+}
+
+/// Forgets every block but the first. = `LightBlockchain::reset_blockchain`
+pub fn Blockchain.reset(mut chain: Blockchain) {
+    let hash = chain.genesis.hash()
+    chain.store = new_store(first_info(chain.genesis))
+    chain.head = hash
+    chain.macro_head = hash
+    if chain.election_head != hash && chain.genesis.header().validators is .Some(validators) {
+        chain.voters = new_voters(validators.clone())
+    }
+    chain.election_head = hash
+}
+
+/// The network the chain belongs to.
+pub fn Blockchain.network(chain: Blockchain) -> albatross_light.block.NetworkId { chain.network }
+
+/// The rules of the network, for instance to tell which epoch a block is in.
+pub fn Blockchain.policy(chain: Blockchain) -> albatross_light.block.Policy { chain.policy }
+
+/// The block that the chain started from, with its body.
+pub fn Blockchain.genesis(chain: Blockchain) -> view albatross_light.block.MacroBlock { chain.genesis }
+
+/// The last block of the main chain.
+pub fn Blockchain.head(chain: Blockchain) -> view albatross_light.block.Block { stored(chain.store, chain.head).block }
+
+/// The last macro block, which no other branch can replace.
+///
+/// If `push_pico_election` took it, nobody has checked the votes in its justification.
+pub fn Blockchain.macro_head(chain: Blockchain) -> view albatross_light.block.MacroBlock {
+    stored_macro(chain, chain.macro_head)
+}
+
+/// The last election block. What `macro_head` says about votes holds here too.
+pub fn Blockchain.election_head(chain: Blockchain) -> view albatross_light.block.MacroBlock {
+    stored_macro(chain, chain.election_head)
+}
+
+/// The validators that make the blocks after the election head. = `current_validators`
+pub fn Blockchain.validators(chain: Blockchain) -> view albatross_light.block.Validators {
+    chain.voters.validators
+}
+
+/// The entry of one of the heads, which are always stored. No other block is sure to be.
+priv fn stored(store: ChainStore, head: albatross_light.block.BlockHash) -> view ChainInfo {
+    let infos = store.infos.values_view()
+    let place = store.infos.index_of_opt(head)
+    assert place.is_some()
+    infos[place ?? 0]
+}
+
+priv fn stored_macro(chain: Blockchain, head: albatross_light.block.BlockHash)
+    -> view albatross_light.block.MacroBlock
+{
+    stored(chain.store, head).block.as_macro() ?? chain.genesis
+}

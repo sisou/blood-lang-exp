@@ -1,0 +1,66 @@
+namespace albatross_light.bls.mnt6
+
+/// A sum of products of field elements that still waits for its Montgomery reduction.
+///
+/// Reductions cost as much as products, so the extension fields add up products first and
+/// reduce once per coefficient. `MODULUS` leaves 15 of 768 bits free: `reduce` takes sums of up
+/// to 37000 products of reduced elements, and no formula here gets near that. Terms are only
+/// subtracted from sums that contain them, so a sum never drops below zero.
+priv struct Product { limbs: [u64; 24] }
+
+/// `a b`, not reduced.
+@inline(always)
+priv fn product(a: [u64; 12], b: [u64; 12]) -> Product { Product { limbs: multiply(a, b) } }
+
+/// Adds `b` to `a`.
+@inline(always)
+priv fn add_product(mut a: Product, b: Product) {
+    let carry = false
+    // Two loops, because the optimizer unrolls 12 rounds but not 24.
+    for i in 0..12 {
+        let (s, c) = std.u64.carrying_add(a.limbs[i], b.limbs[i], carry)
+        a.limbs[i] = s
+        carry = c
+    }
+    for i in 12..24 {
+        let (s, c) = std.u64.carrying_add(a.limbs[i], b.limbs[i], carry)
+        a.limbs[i] = s
+        carry = c
+    }
+}
+
+/// Takes `b` from `a`.
+@inline(always)
+priv fn sub_product(mut a: Product, b: Product) {
+    let borrow = false
+    for i in 0..12 {
+        let (d, c) = std.u64.borrowing_sub(a.limbs[i], b.limbs[i], borrow)
+        a.limbs[i] = d
+        borrow = c
+    }
+    for i in 12..24 {
+        let (d, c) = std.u64.borrowing_sub(a.limbs[i], b.limbs[i], borrow)
+        a.limbs[i] = d
+        borrow = c
+    }
+}
+
+/// Adds `b * NONRESIDUE` to `a`.
+@inline(always)
+priv fn add_nonresidue_product(mut a: Product, b: Product) {
+    let low: [u64; 12] = [0; 12]
+    let high: [u64; 12] = [0; 12]
+    for i in 0..12 {
+        low[i] = b.limbs[i]
+        high[i] = b.limbs[i + 12]
+    }
+    let carry = add_row(mut a.limbs, 0, low, NONRESIDUE)
+    let _ = add_row(mut a.limbs, 12, high, NONRESIDUE)
+    let i: u64 = 12
+    while carry != 0 && i < 24 {
+        let (s, c) = std.u64.carrying_add(a.limbs[i], carry, false)
+        a.limbs[i] = s
+        carry = if c { 1 } else { 0 }
+        i += 1
+    }
+}

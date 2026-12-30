@@ -1,0 +1,159 @@
+namespace albatross_light.bls
+
+/// The bytes that a JSON string holds in hex.
+priv fn hex_of(c: std.json.Cursor) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    std.enc.hex_decode_vec(c.as_str()?)?
+}
+
+priv fn bytes32(c: std.json.Cursor) -> [u8; 32] fails { std.json.Bad, std.Malformed } {
+    albatross_light.testkit.unhex_32(c.as_str()?)?
+}
+
+priv fn bytes95(c: std.json.Cursor) -> [u8; 95] fails { std.json.Bad, std.Malformed } {
+    let out: [u8; 95] = [0; 95]
+    albatross_light.testkit.unhex_into(c.as_str()?, mut out)?
+    out
+}
+
+priv fn bytes285(c: std.json.Cursor) -> [u8; 285] fails { std.json.Bad, std.Malformed } {
+    let out: [u8; 285] = [0; 285]
+    albatross_light.testkit.unhex_into(c.as_str()?, mut out)?
+    out
+}
+
+priv fn fq_of(bytes: [u8]) -> mnt6.Fq fails { std.Malformed } {
+    let .Some(x) = mnt6.Fq.from_bytes(bytes) else { fail std.Malformed { at: 0 } }
+    x
+}
+
+priv fn fq3_of(bytes: [u8]) -> mnt6.Fq3 fails { std.Malformed } {
+    assert bytes.len() == 285
+    mnt6.Fq3 { c0: fq_of(bytes[0..95])?, c1: fq_of(bytes[95..190])?, c2: fq_of(bytes[190..285])? }
+}
+
+/// The point `[x, y]` of a case, or none for `null`, which stands for infinity.
+priv fn g1_of(c: std.json.Cursor) -> Option<mnt6.Affine<mnt6.Fq>> fails { std.json.Bad, std.Malformed } {
+    if c.kind()? is .Null { return .None }
+    .Some(mnt6.Affine { x: fq_of(hex_of(c.index(0)?)?)?, y: fq_of(hex_of(c.index(1)?)?)? })
+}
+
+priv fn g2_of(c: std.json.Cursor) -> Option<mnt6.Affine<mnt6.Fq3>> fails { std.json.Bad, std.Malformed } {
+    if c.kind()? is .Null { return .None }
+    .Some(mnt6.Affine { x: fq3_of(hex_of(c.index(0)?)?)?, y: fq3_of(hex_of(c.index(1)?)?)? })
+}
+
+priv fn signature_of(c: std.json.Cursor) -> Signature fails { std.json.Bad, std.Malformed } {
+    let .Some(s) = decode_signature(bytes95(c)?) else { fail std.Malformed { at: 0 } }
+    s
+}
+
+priv fn key_of(c: std.json.Cursor) -> PublicKey fails { std.json.Bad, std.Malformed } {
+    let .Some(k) = decode_public_key(bytes285(c)?) else { fail std.Malformed { at: 0 } }
+    k
+}
+
+test "blake2x blocks match the fixtures" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("bls.json")?
+        let cases = std.json.Cursor.new(raw).field("blake2x")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let input = hex_of(c.field("input")?)?
+            assert blake2x_block(input, c.field("offset")?.as_u64()?.to_u32()) == bytes32(c.field("out")?)?
+            n += 1
+        }
+        assert n == 4
+    }
+}
+
+test "hashes map to the points of the fixtures" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("bls.json")?
+        let cases = std.json.Cursor.new(raw).field("hash_to_g1")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            assert g1_of(c.field("point")?)? == .Some(hash_to_g1(bytes32(c.field("hash")?)?))
+            n += 1
+        }
+        assert n == 40
+    }
+}
+
+test "signatures decompress as in the fixtures" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("bls.json")?
+        let cases = std.json.Cursor.new(raw).field("decompress_sig")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let got = decode_signature(bytes95(c.field("bytes")?)?)
+            assert got.is_some() == c.field("ok")?.as_bool()?
+            if got is .Some(s) { assert s.point.to_affine() == g1_of(c.field("point")?)? }
+            n += 1
+        }
+        assert n == 31
+    }
+}
+
+test "public keys decompress as in the fixtures" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("bls.json")?
+        let cases = std.json.Cursor.new(raw).field("decompress_pk")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let got = decode_public_key(bytes285(c.field("bytes")?)?)
+            assert got.is_some() == c.field("ok")?.as_bool()?
+            if got is .Some(k) { assert k.point.to_affine() == g2_of(c.field("point")?)? }
+            n += 1
+        }
+        assert n == 43
+    }
+}
+
+/// Checks the cases of the section `verify` from `first` up to `end`, and that there are 36.
+priv fn check_verify_cases(first: u64, end: u64)
+    needs { std.sys.Fs } fails { std.json.Bad, std.Malformed, std.sys.IoError }
+{
+    let raw = albatross_light.testkit.load("bls.json")?
+    let cases = std.json.Cursor.new(raw).field("verify")?
+    let verifier = Verifier.new()
+    let n: u64 = 0
+    while cases.next_elem()? is .Some(c) {
+        if n >= first && n < end {
+            let hash = bytes32(c.field("hash")?)?
+            let ok = verifier.verify_hash(key_of(c.field("pk")?)?, hash, signature_of(c.field("sig")?)?)
+            assert ok == c.field("ok")?.as_bool()?
+        }
+        n += 1
+    }
+    assert n == 36
+}
+
+// These two take seven seconds each at -O0, and far longer on a busy machine.
+@timeout(ms: 120_000)
+test "signatures verify as in the first half of the fixtures" {
+    provide { std.sys.SystemFs } { check_verify_cases(0, 18)? }
+}
+
+@timeout(ms: 120_000)
+test "signatures verify as in the second half of the fixtures" {
+    provide { std.sys.SystemFs } { check_verify_cases(18, 36)? }
+}
+
+test "aggregates match the fixtures" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("bls.json")?
+        let cases = std.json.Cursor.new(raw).field("aggregate")?
+        let verifier = Verifier.new()
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let sum = no_keys()
+            let keys = c.field("keys")?
+            while keys.next_elem()? is .Some(k) { sum = add_key(sum, key_of(k.index(0)?)?, k.index(1)?.as_u64()?) }
+            assert sum.point.to_affine() == key_of(c.field("agg_pk")?)?.point.to_affine()
+            let ok = verifier.verify_hash(sum, bytes32(c.field("hash")?)?, signature_of(c.field("sig")?)?)
+            assert ok == c.field("ok")?.as_bool()?
+            n += 1
+        }
+        assert n == 4
+    }
+}

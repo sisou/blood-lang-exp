@@ -1,0 +1,98 @@
+/// Looking up blocks. See `light-blockchain/src/chain_store.rs`.
+///
+/// The store keeps the blocks of the last batch, and election blocks for an epoch.
+namespace albatross_light.chain
+
+/// Which way to follow the chain.
+@derive(Copy, Eq, Show)
+pub enum Direction { Forward, Backward }
+
+/// A stored block and its place in the chain. = `get_chain_info`
+pub fn Blockchain.info(chain: Blockchain, hash: albatross_light.block.BlockHash) -> Option<view ChainInfo> {
+    chain.store.infos.get_view(hash)
+}
+
+/// A stored block, on whichever branch. = `get_block`
+pub fn Blockchain.block(chain: Blockchain, hash: albatross_light.block.BlockHash)
+    -> Option<view albatross_light.block.Block>
+{
+    match chain.info(hash) { .Some(info) => .Some(info.block), .None => .None }
+}
+
+/// The block of the main chain at a height. = `get_block_at`
+pub fn Blockchain.block_at(chain: Blockchain, number: u32) -> Option<view albatross_light.block.Block> {
+    match info_at(chain.store, number) { .Some(info) => .Some(info.block), .None => .None }
+}
+
+/// The hashes of the blocks at a height on all branches, in the order in which they came. `None` if
+/// there are none. = `ChainStore::get_block_hashes`
+pub fn Blockchain.hashes_at(chain: Blockchain, number: u32) -> Option<view Vec<albatross_light.block.BlockHash>> {
+    chain.store.heights.get_view(number)
+}
+
+/// Whether a block is stored and on the main chain or, `with_forks`, on any branch.
+pub fn Blockchain.contains(chain: Blockchain, hash: albatross_light.block.BlockHash, with_forks: bool) -> bool {
+    chain.info(hash) is .Some(info) && (with_forks || info.on_main_chain)
+}
+
+/// The block next to a stored one: its parent, or its successor on the main chain.
+priv fn neighbour(chain: Blockchain, info: ChainInfo, direction: Direction) -> Option<view ChainInfo> {
+    match direction {
+        .Backward => chain.info(info.block.parent_hash()),
+        .Forward => {
+            let .Some(hash) = info.main_chain_successor else { return .None }
+            chain.info(hash)
+        }
+    }
+}
+
+/// Up to `count` blocks next to `start`, nearest first. Backward these are its ancestors, and
+/// forward its successors on the main chain. = `get_blocks`
+pub fn Blockchain.blocks(
+    chain: Blockchain, start: albatross_light.block.BlockHash, count: u64, direction: Direction,
+) -> Vec<view albatross_light.block.Block> fails { BlockchainError } {
+    let .Some(first) = chain.info(start) else { fail .BlockNotFoundByHash(start) }
+    let at: view ChainInfo = first
+    let blocks: Vec<view albatross_light.block.Block> = []
+    while blocks.len() < count && neighbour(chain, at, direction) is .Some(next) {
+        at = next
+        let block: view albatross_light.block.Block = next.block
+        blocks.push(block)
+    }
+    blocks
+}
+
+/// The macro block before or after another one, or the election block. = the steps of
+/// `get_macro_blocks`
+priv fn macro_neighbour(
+    chain: Blockchain, block: albatross_light.block.MacroBlock, direction: Direction, elections_only: bool,
+) -> Option<view albatross_light.block.MacroBlock> {
+    let h = block.header()
+    let found = match direction {
+        .Backward => chain.block(if elections_only { h.parent_election_hash } else { h.parent_hash }),
+        .Forward => chain.block_at(
+            if elections_only { chain.policy.election_block_after(h.block_number) }
+            else { chain.policy.macro_block_after(h.block_number) }),
+    }
+    let .Some(next) = found else { return .None }
+    next.as_macro()
+}
+
+/// Up to `count` macro blocks before or after the macro block `start`, nearest first, or election
+/// blocks only. = `get_macro_blocks`
+///
+/// Backward this finds nothing without `elections_only`, as it looks for macro blocks among the
+/// direct parents of macro blocks. So does upstream.
+pub fn Blockchain.macro_blocks(
+    chain: Blockchain, start: albatross_light.block.BlockHash, count: u64, direction: Direction, elections_only: bool,
+) -> Vec<view albatross_light.block.MacroBlock> fails { BlockchainError } {
+    let .Some(first) = chain.block(start) else { fail .BlockNotFoundByHash(start) }
+    let .Some(first_macro) = first.as_macro() else { fail .BlockIsNotMacro }
+    let at: view albatross_light.block.MacroBlock = first_macro
+    let blocks: Vec<view albatross_light.block.MacroBlock> = []
+    while blocks.len() < count && macro_neighbour(chain, at, direction, elections_only) is .Some(next) {
+        at = next
+        blocks.push(at)
+    }
+    blocks
+}

@@ -1,0 +1,74 @@
+namespace albatross_light.replay
+
+/// Why this is not a recording, or nothing if it is one.
+priv fn refusal(json: [u8]) -> str {
+    match try Recording.read(json) {
+        .Ok(recording) => if (try recording.start()) is .Err(e) { e.reason } else { "" },
+        .Err(e) => e.reason,
+    }
+}
+
+test "recordings are read completely" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("chain_forks.json")?
+        let recording = Recording.read(raw)?
+        assert recording.name == "forks" && recording.network == .UnitAlbatross
+        assert recording.clock.ns == 1_800_000_000_000_000_000
+        assert recording.steps.len() == 75
+        let .Change(change) = recording.steps[2] else { fail std.NotFound {} }
+        assert change.op == .Push && change.note == "a1"
+        assert change.expected.result == "Extended" && change.expected.events.len() == 1
+        assert recording.steps[7] is .Queries(queries) && queries.len() == 350
+        assert recording.steps[70] is .Change(reset) && reset.op == .Reset && reset.block.is_empty()
+    }
+}
+
+test "what is not a recording is refused with a reason" {
+    provide { std.sys.SystemFs } {
+        let good = albatross_light.testkit.load_steps("macro_sync", 2)?
+        assert refusal(good) == ""
+        for (from, to, reason) in [
+            ("\"name\"", "\"nome\"", "\"name\" is missing at byte ${good.len() - 1}"),
+            ("\"network\": 7", "\"network\": 9", "there is no network 9"),
+            ("\"network\": 7", "\"network\": 263", "there is no network 263"),
+            ("\"network\": 7", "\"network\": 5", "no chain can start from the genesis block"),
+            ("\"policy\": \"unit\"", "\"policy\": \"\"", "there is no policy \"\""),
+            ("\"now\": 1", "\"now\": 1000", "the time is out of range"),
+            ("\"genesis\": \"00", "\"genesis\": \"", "the genesis block is not a macro block"),
+            ("\"genesis\": \"00", "\"genesis\": \"0", "\"genesis\" is not hex"),
+            ("\"op\":\"push\"", "\"op\":\"pull\"", "in step 2, there is no operation \"pull\""),
+            ("\"head\":\"3a", "\"head\":\"", "in step 1, \"head\" is not a hash"),
+            ("\"steps\": [", "\"steps\": [1,", "in step 1, expected an object at byte 0"),
+        ] {
+            assert good.contains(from)
+            assert refusal(good.replace(from, to)) == reason
+        }
+        assert refusal(good.replace("\"op\":\"push\",", "")).starts_with("in step 2, \"op\" is missing at byte ")
+        assert refusal("$good\n") == ""
+        assert refusal("$good,") == "there is more after the end of the JSON"
+        assert refusal("[]") == "expected an object at byte 0"
+        assert refusal(std.text.repeat("[", 100_000)).starts_with("expected at most ")
+        assert refusal([0xff, 0x00]) == "expected a JSON value at byte 0"
+    }
+}
+
+test "a recording that was cut short is refused wherever the cut is" {
+    provide { std.sys.SystemFs } {
+        let good = albatross_light.testkit.load_steps("forks", 1)?
+        for len in 0..good.len() { assert refusal(good[..len]) != "" }
+    }
+}
+
+test "a micro block can't be pushed as a macro block" {
+    provide { std.sys.SystemFs } {
+        for op in ["push_macro", "push_pico_election"] {
+            let json = albatross_light.testkit.load_steps("forks", 1)?.replace("\"op\":\"push\"", "\"op\":\"$op\"")
+            let recording = Recording.read(json)?
+            let chain = recording.start()?
+            let .Change(change) = recording.steps[0] else { fail std.NotFound {} }
+            let outcome = change.run(mut chain, recording.clock)
+            assert outcome.result == "InvalidBlock(InvalidBlockType)" && outcome.events.is_empty()
+            assert outcome.head == recording.genesis.hash()
+        }
+    }
+}

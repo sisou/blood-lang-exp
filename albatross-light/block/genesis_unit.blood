@@ -1,0 +1,14 @@
+namespace albatross_light.block
+
+/// The encoded genesis block of the unit test network in base64, as upstream's
+/// `genesis/src/genesis/unit-albatross.toml` makes it.
+priv const GENESIS_UNIT: str = """
+    AAcByAEAoMfpgc0v17gIEpY5snz8bDJFER2ze6hQmUlsZv/LFKZ1TrWhAH8mSq+KT5gop2xVBjXaB460ZjBqGJ/MA3EL7p9knIadEgEA6Mfy85Ndqco5QZqn
+    0syQgXJF915YzFQ/K5R4dmMI6KUIYz17XQjuqWdw1V/nTGZmC/+fBfhMB/a0dgB37AyrCnubYZ20T4R/cl2VPVhWIXubHK/yX0Q0tByHz+YfUSkECAAAAOso
+    snqgbdCPNBg9CJ8+lZF+BevcEZg6pvQz2ZMyrwy3Sw4pnaJPOsjR50fS9G2i/vgfUcrYviZkrOxLMJJgg9EbfIEcbAMXCi51l7e349hMBTkdE5pisVfnh4bY
+    wILync9MERMUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAd6WBr9V5FLAlhiCoS3txGjqpBUuC/tqKH+cPjWtL2OrbqJu7HwFtY8hLKLJVM46
+    GCbY3QREULCVp8+U3C6ZRklfApVSYuS85DzanqYgUtx/WBHMMQxUSSZIFDh73rLHYQ5HMp0bJ3OSpYBb0OxIUOOhnwCeYKVNjl6mzHIxNuKlfVsGFMKjtcgr
+    1wOxUIlWDa7rbir2VlJjCep9SC8307EeLkeKHdvdGAqt59fPCGuqnNXSfESfdNByW/4TJylzeFsH58/bbfHZtpsgUwxMbv8IAHR38GjXP37EIFn73QeTw68U
+    VhdJp1gFauRFH86OJqu311A0z+grd1Z/IUVS+FNDHm8W3TQbbnQ/uHh5HangljaSOAx9jatN5c0Yd59CrXWeWmm3yarHX9OR4nLR0QkBek0W2A0K+rSvjcOO
+    Tr0gz0b1uKqM1bqkWlJxeul2EZwAgAQAAQAA
+    """

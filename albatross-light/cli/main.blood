@@ -1,0 +1,80 @@
+/// The command line program: genesis blocks, encoded blocks and recorded chains on the terminal.
+namespace albatross_light.cli
+
+/// Look at blocks and chains of Nimiq's Albatross protocol the way a light client does.
+@derive(cli.Command)
+@cli.Command(name: "albatross-light", after_help: """
+In the output of replay, a macro step jumps ahead to a macro block and a pico step to a trusted
+election block. A step is the same as upstream if the result, the events and the heads are.
+
+Exit status: 0 if all went well, 1 if a file is no good or a replay differs, 2 for wrong arguments.
+""")
+priv enum Args {
+    /// Show the genesis block that a client of a network starts from
+    Genesis {
+        @cli.Command(positional: true, default: "main", help: "The network")
+        network: Network
+    }
+    /// Decode a block and check what can be checked without its chain
+    Block {
+        @cli.Command(positional: true, help: "The block, as bytes or in hex, or - for standard input")
+        file: cli.RawOperand
+    }
+    /// Push the blocks of recorded chains again and compare each step with upstream's client
+    Replay {
+        @cli.Command(positional: true, value_name: "FILE", help: "A recording, like fixtures/chain_forks.json")
+        first: cli.RawOperand
+        @cli.Command(positional: true, value_name: "FILE", help: "More recordings")
+        more: Vec<cli.RawOperand>
+    }
+}
+
+/// The networks whose genesis block is built in.
+@derive(Copy, cli.Value)
+priv enum Network { Main, Test, Unit }
+
+/// The program.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    cli.run_as<Args>("", "") { args => perform(args) }
+}
+
+/// Does what the arguments say. Returns the exit status.
+priv fn perform(args: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    try {
+        match args {
+            .Genesis(network) => show_genesis(network)?,
+            .Block(file) => show_block(file)?,
+            .Replay { first, more } => {
+                let files: Vec<cli.RawOperand> = [first.clone()]
+                files.append_cloned(more)
+                replay_files(files)?
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            complain("cannot write: ${kind.message()}")
+            1
+        }
+    }
+}
+
+/// Says on standard error what went wrong.
+priv fn complain(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("albatross-light: $what") }
+
+/// Why a file is no good.
+priv struct Unusable { reason: str }
+
+/// The bytes of a file or, for `-`, of standard input.
+priv fn read_input(file: cli.RawOperand) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Unusable } {
+    try {
+        if !file.is_stdin() { return std.sys.Fs.read_os(file.path)? }
+        std.sys.Stdio.read_all_bytes(std.u64.MAX)?.into_vec()
+    } catch {
+        std.sys.IoError { kind, .. } => fail Unusable { reason: kind.message() }
+    }
+}
+
+/// How to call a file in the output.
+priv fn title(file: cli.RawOperand) -> str {
+    if file.is_stdin() { "standard input" } else { file.path.display_safe() }
+}

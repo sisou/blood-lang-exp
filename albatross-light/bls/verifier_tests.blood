@@ -1,0 +1,15 @@
+namespace albatross_light.bls
+
+test "no signature is valid for no keys" {
+    let verifier = Verifier.new()
+    let hash: [u8; 32] = [7; 32]
+    let signature = Signature { point: hash_to_g1(hash).to_point() }
+    // With the secret 1, the key is the generator: then this is a valid signature.
+    let generator = PublicKey { point: mnt6.G2_GENERATOR.to_point() }
+    assert verifier.verify_hash(generator, hash, signature)
+    assert !verifier.verify_hash(generator, [8; 32], signature)
+    assert !verifier.verify_hash(no_keys(), hash, signature)
+    let infinity: [u8; 285] = [0; 285]
+    infinity[284] = 0x40
+    assert decode_public_key(infinity) is .Some(key) && !verifier.verify_hash(key, hash, signature)
+}

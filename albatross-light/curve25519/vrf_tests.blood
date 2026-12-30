@@ -1,0 +1,130 @@
+namespace albatross_light.curve25519
+
+test "a seed depends on every one of its inputs" {
+    assert verify_seed(BENCH_SEED, BENCH_PREVIOUS, BENCH_KEY, BENCH_NONCE)
+    for i in 0..96 {
+        let seed = BENCH_SEED
+        seed[i] ^= 1
+        assert !verify_seed(seed, BENCH_PREVIOUS, BENCH_KEY, BENCH_NONCE)
+    }
+    let key = BENCH_KEY
+    key[7] ^= 1
+    assert !verify_seed(BENCH_SEED, BENCH_PREVIOUS, key, BENCH_NONCE)
+    assert !verify_seed(BENCH_SEED, BENCH_PREVIOUS, BENCH_KEY, BENCH_NONCE + 1)
+    let previous = BENCH_PREVIOUS
+    previous[31] ^= 1
+    assert !verify_seed(BENCH_SEED, previous, BENCH_KEY, BENCH_NONCE)
+}
+
+test "only the point in a seed counts for its entropy" {
+    let seed = BENCH_SEED
+    seed[95] ^= 1
+    assert seed_entropy(seed) == seed_entropy(BENCH_SEED)
+    seed[32] ^= 1
+    assert seed_entropy(seed) == seed_entropy(BENCH_SEED)
+    // y = 2 belongs to no point.
+    for i in 0..32 { seed[i] = if i == 0 { 2 } else { 0 } }
+    assert seed_entropy(seed).is_none()
+}
+
+/// A seed for block 1 after a seed with `entropy`, and the key it is made with: `secret` times B
+/// plus `low`, a point of low order. V has the same point added.
+///
+/// The verifier subtracts h times `low` from both R and R_v. The maker settles on `residue`, which
+/// is h modulo 8, before computing them, and then tries until h turns out that way.
+priv fn make_seed(secret: u64, low: Point, residue: u64, entropy: [u8; 32]) -> ([u8; 96], [u8; 32]) {
+    let nothing = Scalar { limbs: [0; 4] }
+    let a = Scalar { limbs: [secret, 0, 0, 0] }
+    let key = compress(to_point(add(multiply_with_base(nothing, BASE, a), to_addend(low))))
+    let message = seed_message(entropy, 1)
+    let b_v = seed_base(key, message)
+    let v_bytes = compress(to_point(add(multiply_two(a, b_v, nothing, b_v), to_addend(low))))
+    // `seed_challenge` wants z = 1.
+    let v = decompress(v_bytes) ?? IDENTITY
+    let times = Scalar { limbs: [residue, 0, 0, 0] }
+    let r = Scalar { limbs: [1, 0, 0, 0] }
+    let h = nothing
+    loop {
+        let r_point = multiply_with_base(times, negate(low), r)
+        h = seed_challenge(key, v, r_point, multiply_two(times, negate(low), r, b_v), message)
+        if h.limbs[0] % 8 == residue { break }
+        r.limbs[0] += 1
+    }
+    let h_bytes = limb_bytes(h.limbs)
+    let s_bytes = limb_bytes(add_mod_order(r.limbs, small_multiple(h, secret)))
+    let seed: [u8; 96] = [0; 96]
+    for i in 0..32 {
+        seed[i] = v_bytes[i]
+        seed[32 + i] = h_bytes[i]
+        seed[64 + i] = s_bytes[i]
+    }
+    (seed, key)
+}
+
+test "keys of low order make no seeds" {
+    // The points with y = 1, -1 and 0, of order 1, 2 and 4.
+    for encoding in [limb_bytes([1, 0, 0, 0]), limb_bytes(EDGES[6]), limb_bytes([0; 4])] {
+        let .Some(low) = decompress(encoding) else {
+            assert false
+            return
+        }
+        for secret in 0..3u64 {
+            let (seed, key) = make_seed(secret, low, 0, BENCH_PREVIOUS)
+            // The equations hold for all of them, as the other secrets show.
+            assert verify_seed(seed, BENCH_PREVIOUS, key, 1) == (secret != 0)
+        }
+    }
+}
+
+test "low order parts count modulo eight" {
+    let bytes = albatross_light.testkit.unhex_32("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05")?
+    let .Some(low) = decompress(bytes) else {
+        assert false
+        return
+    }
+    let times_four = to_point(double_fraction(double(low.x, low.y, low.z)))
+    assert !is_identity(times_four) && is_identity(times_eight(low))
+    // L times this point is not the identity. So subtracting h times the key or V is not the same
+    // as adding L - h times it.
+    for residue in 0..8u64 {
+        let (seed, key) = make_seed(3, low, residue, BENCH_PREVIOUS)
+        assert verify_seed(seed, BENCH_PREVIOUS, key, 1)
+    }
+}
+
+// Seeds by a producer who adds points of low order to both the key and V, but computes R and R_v
+// as if there were none. Both come from signing with curve25519-dalek 5.1.0, and upstream's
+// `VrfSeed::verify` gave the verdicts.
+
+/// A seed from the hex of its V, h and s.
+priv fn seed_of(v: str, h: str, s: str) -> [u8; 96] fails { std.Malformed } { unhex_96("$v$h$s")? }
+
+test "low order parts that vanish are accepted" {
+    let seed = seed_of(
+        "9146e146ad2342c50cb7e0efd7afacf649677531dd5d792e9c63af1210c22c7b",
+        "98aa81ee44ec09e97654c06cf3ad1d7c772a1bb2274695542ca7174dac8d140d",
+        "ddad83f278a4b6be93288620002559e64ebb2f029fa13566cc82dd8e1b203f07",
+    )?
+    let .Some(previous) = seed_entropy(seed_of(
+        "73cdc2a721e4d4d59ae27fbc66ac76ffab2601ac9f70b5879ff086a4052703f3",
+        "62ebdab1234e44debaaad692ea065fdf191d4e1f97290928cb7997885e5e410b",
+        "da8e48d18e0a78a5751641d1a2fb6a0a8eec935b5baf6169d1aafdcb9cb0d806",
+    )?) else { fail std.NotFound {} }
+    let key = albatross_light.testkit.unhex_32("dd4129c639906fe7d38aeb0fbe2d635835a2aa0032657be38417175860c46b74")?
+    assert verify_seed(seed, previous, key, 906635409)
+}
+
+test "low order parts that stay are rejected" {
+    let seed = seed_of(
+        "2b6b6d9ed92fbf4e1f271d331144b8673cd30e7b666cfe48cea4e30ddb234649",
+        "fd4a36df681dfe8faaec9eb15c0689ffd8715d53dc7305654e2cd186bd2b7a01",
+        "fe6f5bcd87e53223a4385b7a99c51d163cf40afc114d241196d27615a7107d02",
+    )?
+    let .Some(previous) = seed_entropy(seed_of(
+        "2b22545bd49592c335c87102aa18e18f1699eb13e790cb18a31b2cd33352efba",
+        "37f9fe9b5825274758cbee52fe3eb71d061908ec58730ab9017dab982aaccd0c",
+        "8e6d02cbd10fff172ab2a72abf80367e2b224069d6a68efae440ee3916c77a0a",
+    )?) else { fail std.NotFound {} }
+    let key = albatross_light.testkit.unhex_32("2615dc9f02900f47a48063d0aca57733ff06cba4af9264b2c7f391b6faa6899d")?
+    assert !verify_seed(seed, previous, key, 3883583185)
+}

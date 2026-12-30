@@ -1,0 +1,63 @@
+namespace albatross_light.curve25519
+
+/// `VrfUseCase::Seed` in upstream's vrf/src/vrf.rs.
+priv const SEED_USE_CASE: u8 = 1
+
+/// Whether the holder of `key` made `seed` for block number `nonce`, after a block whose seed has the
+/// entropy `previous`: `VrfSeed::verify` in upstream's vrf/src/vrf.rs, which follows VXEdDSA.
+///
+/// A seed is the encoding of a point V, then the scalars h and s.
+pub fn verify_seed(seed: [u8; 96], previous: [u8; 32], key: [u8; 32], nonce: u32) -> bool {
+    let .Some(h) = scalar_from_canonical(seed[32..64]) else { return false }
+    let .Some(s) = scalar_from_canonical(seed[64..96]) else { return false }
+    let .Some(v) = decompress(seed[0..32]) else { return false }
+    let .Some(a) = decompress(key) else { return false }
+    // With these a seed could be made without knowing any secret.
+    if is_identity(times_eight(a)) || is_identity(times_eight(v)) { return false }
+    let message = seed_message(previous, nonce)
+    let b_v = seed_base(key, message)
+    if is_identity(b_v) { return false }
+    // R = s B - h A and R_v = s B_v - h V
+    let r = multiply_with_base(h, negate(a), s)
+    let r_v = multiply_two(h, negate(v), s, b_v)
+    seed_challenge(key, v, r, r_v, message) == h
+}
+
+/// The 32 random bytes that a seed stands for, or nothing if it does not hold a point:
+/// `VrfSeed::try_entropy` in upstream's vrf/src/vrf.rs. The producer can sign the same block with
+/// different seeds, but they all have the same entropy.
+pub fn seed_entropy(seed: [u8; 96]) -> Option<[u8; 32]> {
+    let .Some(v) = decompress(seed[0..32]) else { return .None }
+    .Some(std.crypto.sha256(compress(times_eight(v))))
+}
+
+/// What the producer signs. It has the entropy and not the seed before, which is not unique.
+priv fn seed_message(entropy: [u8; 32], nonce: u32) -> [u8; 37] {
+    let message: [u8; 37] = [0; 37]
+    message[0] = SEED_USE_CASE
+    std.bytes.store_u32_be_slice(mut message, 1, nonce)
+    for i in 0..32 { message[i + 5] = entropy[i] }
+    message
+}
+
+/// B_v, which stands in for the base point: V is the secret key times this.
+priv fn seed_base(key: [u8; 32], message: [u8; 37]) -> Point {
+    let hash = std.crypto.Sha512.new()
+    hash.update(key)
+    hash.update(message)
+    map_to_curve(hash.finish())
+}
+
+/// The scalar that h must be. It covers the key as given but V in its canonical encoding, which
+/// need not be the one in the seed.
+priv fn seed_challenge(key: [u8; 32], v: Point, r: Point, r_v: Point, message: [u8; 37]) -> Scalar {
+    let (r_bytes, r_v_bytes) = compress_two(r, r_v)
+    let hash = std.crypto.Sha512.new()
+    hash.update(key)
+    // V was just decompressed, so its z is 1.
+    hash.update(compress_scaled(v, FE_ONE))
+    hash.update(r_bytes)
+    hash.update(r_v_bytes)
+    hash.update(message)
+    scalar_from_digest(hash.finish())
+}

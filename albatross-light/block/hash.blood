@@ -1,0 +1,43 @@
+/// Blocks of Nimiq's Albatross chain and every check on them that needs no curve arithmetic:
+/// wire format, hashes, policy, validators, slot selection, verification and fork proofs.
+/// Keys, signatures and seeds are raw bytes here.
+namespace albatross_light.block
+
+/// The Blake2b hash of a block's header, which names the block.
+@derive(Copy, Eq)
+pub struct BlockHash { pub bytes: [u8; 32] }
+
+impl std.Hash for BlockHash {
+    fn hash(v: Self) -> u64 { std.slice.hash(v.bytes) }
+}
+
+impl std.Show for BlockHash {
+    fn show(x: Self, mut s: str) { std.enc.push_hex(mut s, x.bytes, 32) }
+}
+
+/// Lowercase hex, as upstream prints it.
+pub fn BlockHash.to_hex(hash: BlockHash) -> str { std.enc.hex_str(hash.bytes) }
+
+priv fn blake2b_256(data: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let hashed = try std.crypto.blake2b_into(data, mut out)
+    // Only an output length out of range can fail.
+    assert hashed.is_ok()
+    out
+}
+
+/// The root of the Blake2s tree over a power of two of leaf hashes.
+/// See `primitives/src/merkle_tree.rs`.
+priv fn merkle_root(move nodes: Vec<[u8; 32]>) -> [u8; 32] requires nodes.len().popcount() == 1 {
+    while nodes.len() > 1 {
+        let parents = nodes.len() / 2
+        for i in 0..parents {
+            let state = std.crypto.Blake2s.new()
+            state.update(nodes[2 * i])
+            state.update(nodes[2 * i + 1])
+            nodes[i] = state.finish()
+        }
+        nodes.truncate(parents)
+    }
+    nodes[0]
+}

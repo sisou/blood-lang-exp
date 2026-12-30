@@ -1,0 +1,237 @@
+/// Curve25519 in Edwards form, as the Albatross light client needs it: Ed25519 with the ZIP-215
+/// rules, and the VRF behind the seeds in the block headers.
+///
+/// Everything here is verification and sees only public data, so nothing tries to run in
+/// constant time. Do not use any of it with secrets.
+namespace albatross_light.curve25519
+
+/// An integer modulo p = 2^255 - 19, as four little-endian limbs. Any value below 2^256 may be
+/// stored, so each residue has two or three representations; `fe_canonical` picks the lowest.
+/// The arithmetic rests on 2^256 = 38 (mod p): whatever falls off the top comes back times 38.
+@derive(Copy)
+priv struct Fe { limbs: [u64; 4] }
+
+priv const FE_ZERO: Fe = Fe { limbs: [0, 0, 0, 0] }
+priv const FE_ONE: Fe = Fe { limbs: [1, 0, 0, 0] }
+/// The even square root of -1.
+priv const SQRT_M1: Fe = Fe {
+    limbs: [0xc4ee1b274a0ea0b0, 0x2f431806ad2fe478, 0x2b4d00993dfbd7a7, 0x2b8324804fc1df0b]
+}
+
+priv const LOW_63_BITS: u64 = 0x7fffffffffffffff
+
+/// 38 if `carry` is 1, 0 if it is 0.
+@inline(always) @overflow(wrap)
+priv fn wrap_carry(carry: u64) -> u64 { (0 - carry) & 38 }
+
+@inline(always) @overflow(wrap)
+priv fn fe_add(a: Fe, b: Fe) -> Fe {
+    let (r0, c) = std.u64.add_carry(a.limbs[0], b.limbs[0], 0)
+    let (r1, c) = std.u64.add_carry(a.limbs[1], b.limbs[1], c)
+    let (r2, c) = std.u64.add_carry(a.limbs[2], b.limbs[2], c)
+    let (r3, c) = std.u64.add_carry(a.limbs[3], b.limbs[3], c)
+    fe_fold([r0, r1, r2, r3], wrap_carry(c))
+}
+
+@inline(always) @overflow(wrap)
+priv fn fe_sub(a: Fe, b: Fe) -> Fe {
+    let (r0, c) = std.u64.sub_borrow(a.limbs[0], b.limbs[0], 0)
+    let (r1, c) = std.u64.sub_borrow(a.limbs[1], b.limbs[1], c)
+    let (r2, c) = std.u64.sub_borrow(a.limbs[2], b.limbs[2], c)
+    let (r3, c) = std.u64.sub_borrow(a.limbs[3], b.limbs[3], c)
+    let (r0, c) = std.u64.sub_borrow(r0, wrap_carry(c), 0)
+    let (r1, c) = std.u64.sub_borrow(r1, 0, c)
+    let (r2, c) = std.u64.sub_borrow(r2, 0, c)
+    let (r3, c) = std.u64.sub_borrow(r3, 0, c)
+    // A second borrow leaves a value just under 2^256, so this one cannot borrow again.
+    Fe { limbs: [r0 - wrap_carry(c), r1, r2, r3] }
+}
+
+@inline(always)
+priv fn fe_neg(a: Fe) -> Fe { fe_sub(FE_ZERO, a) }
+
+/// `a + extra`, for an `extra` far below 2^64.
+@inline(always) @overflow(wrap)
+priv fn fe_fold(a: [u64; 4], extra: u64) -> Fe {
+    let (r0, c) = std.u64.add_carry(a[0], extra, 0)
+    let (r1, c) = std.u64.add_carry(a[1], 0, c)
+    let (r2, c) = std.u64.add_carry(a[2], 0, c)
+    let (r3, c) = std.u64.add_carry(a[3], 0, c)
+    // After a carry the value is below `extra`, so this one cannot carry again.
+    Fe { limbs: [r0 + wrap_carry(c), r1, r2, r3] }
+}
+
+/// `r + a * b` over five limbs, for a four-limb `r` and `b`.
+@inline(always) @overflow(wrap)
+priv fn mul_row(r: [u64; 4], a: u64, b: [u64; 4]) -> [u64; 5] {
+    let p0 = a.mul_wide(b[0])
+    let p1 = a.mul_wide(b[1])
+    let p2 = a.mul_wide(b[2])
+    let p3 = a.mul_wide(b[3])
+    let (m1, c) = std.u64.add_carry(p1.lo, p0.hi, 0)
+    let (m2, c) = std.u64.add_carry(p2.lo, p1.hi, c)
+    let (m3, c) = std.u64.add_carry(p3.lo, p2.hi, c)
+    let m4 = p3.hi + c
+    let (r0, c) = std.u64.add_carry(r[0], p0.lo, 0)
+    let (r1, c) = std.u64.add_carry(r[1], m1, c)
+    let (r2, c) = std.u64.add_carry(r[2], m2, c)
+    let (r3, c) = std.u64.add_carry(r[3], m3, c)
+    [r0, r1, r2, r3, m4 + c]
+}
+
+/// `lo + 2^256 * hi` reduced to four limbs.
+@inline(always) @overflow(wrap)
+priv fn fe_reduce(lo: [u64; 4], hi: [u64; 4]) -> Fe {
+    let r = mul_row(lo, 38, hi)
+    fe_fold([r[0], r[1], r[2], r[3]], r[4] * 38)
+}
+
+@inline(always)
+priv fn fe_mul(x: Fe, y: Fe) -> Fe {
+    let a = x.limbs
+    let b = y.limbs
+    let r = mul_row([0, 0, 0, 0], a[0], b)
+    let s = mul_row([r[1], r[2], r[3], r[4]], a[1], b)
+    let t = mul_row([s[1], s[2], s[3], s[4]], a[2], b)
+    let u = mul_row([t[1], t[2], t[3], t[4]], a[3], b)
+    fe_reduce([r[0], s[0], t[0], u[0]], [u[1], u[2], u[3], u[4]])
+}
+
+@inline(always) @overflow(wrap)
+priv fn fe_sq(x: Fe) -> Fe {
+    let a = x.limbs
+    // The products of different limbs, once each.
+    let p01 = a[0].mul_wide(a[1])
+    let p02 = a[0].mul_wide(a[2])
+    let p03 = a[0].mul_wide(a[3])
+    let p12 = a[1].mul_wide(a[2])
+    let p13 = a[1].mul_wide(a[3])
+    let p23 = a[2].mul_wide(a[3])
+    let (m2, c) = std.u64.add_carry(p02.lo, p01.hi, 0)
+    let (m3, c) = std.u64.add_carry(p03.lo, p02.hi, c)
+    let (m4, c) = std.u64.add_carry(p13.lo, p03.hi, c)
+    let (m5, c) = std.u64.add_carry(p23.lo, p13.hi, c)
+    let m6 = p23.hi + c
+    let (m3, c) = std.u64.add_carry(m3, p12.lo, 0)
+    let (m4, c) = std.u64.add_carry(m4, p12.hi, c)
+    let (m5, c) = std.u64.add_carry(m5, 0, c)
+    let m6 = m6 + c
+    // Twice that, plus the squares of the limbs.
+    let (r1, c) = std.u64.add_carry(p01.lo, p01.lo, 0)
+    let (r2, c) = std.u64.add_carry(m2, m2, c)
+    let (r3, c) = std.u64.add_carry(m3, m3, c)
+    let (r4, c) = std.u64.add_carry(m4, m4, c)
+    let (r5, c) = std.u64.add_carry(m5, m5, c)
+    let (r6, r7) = std.u64.add_carry(m6, m6, c)
+    let s0 = a[0].mul_wide(a[0])
+    let s1 = a[1].mul_wide(a[1])
+    let s2 = a[2].mul_wide(a[2])
+    let s3 = a[3].mul_wide(a[3])
+    let (r1, c) = std.u64.add_carry(r1, s0.hi, 0)
+    let (r2, c) = std.u64.add_carry(r2, s1.lo, c)
+    let (r3, c) = std.u64.add_carry(r3, s1.hi, c)
+    let (r4, c) = std.u64.add_carry(r4, s2.lo, c)
+    let (r5, c) = std.u64.add_carry(r5, s2.hi, c)
+    let (r6, c) = std.u64.add_carry(r6, s3.lo, c)
+    fe_reduce([s0.lo, r1, r2, r3], [r4, r5, r6, r7 + s3.hi + c])
+}
+
+/// `x` squared `times` times: x^(2^times).
+priv fn fe_sq_times(x: Fe, times: u64) -> Fe {
+    let r = x
+    for _ in 0..times { r = fe_sq(r) }
+    r
+}
+
+/// (x^11, x^(2^250 - 1)), the common part of the two exponents needed here.
+priv fn fe_powers(x: Fe) -> (Fe, Fe) {
+    let x2 = fe_sq(x)
+    let x9 = fe_mul(x, fe_sq_times(x2, 2))
+    let x11 = fe_mul(x2, x9)
+    let ones5 = fe_mul(x9, fe_sq(x11))
+    let ones10 = fe_mul(fe_sq_times(ones5, 5), ones5)
+    let ones20 = fe_mul(fe_sq_times(ones10, 10), ones10)
+    let ones40 = fe_mul(fe_sq_times(ones20, 20), ones20)
+    let ones50 = fe_mul(fe_sq_times(ones40, 10), ones10)
+    let ones100 = fe_mul(fe_sq_times(ones50, 50), ones50)
+    let ones200 = fe_mul(fe_sq_times(ones100, 100), ones100)
+    (x11, fe_mul(fe_sq_times(ones200, 50), ones50))
+}
+
+/// x^(p - 2), which is 1/x, or 0 for 0.
+priv fn fe_invert(x: Fe) -> Fe {
+    let (x11, ones250) = fe_powers(x)
+    fe_mul(fe_sq_times(ones250, 5), x11)
+}
+
+/// x^((p - 5) / 8), the exponentiation inside a square root.
+priv fn fe_root_power(x: Fe) -> Fe {
+    let (_, ones250) = fe_powers(x)
+    fe_mul(fe_sq_times(ones250, 2), x)
+}
+
+/// Whether u/v is a square, and the even root of u/v if it is or of sqrt(-1) * u/v if not.
+/// `u` = 0 counts as a square, `v` = 0 with any other `u` does not; both have root 0.
+/// This is `FieldElement::sqrt_ratio_i` in curve25519-dalek.
+priv fn fe_sqrt_ratio(u: Fe, v: Fe) -> (bool, Fe) {
+    let v3 = fe_mul(fe_sq(v), v)
+    let v7 = fe_mul(fe_sq(v3), v)
+    let r = fe_mul(fe_mul(u, v3), fe_root_power(fe_mul(u, v7)))
+    // v * r^2 is u times a fourth root of 1.
+    let check = fe_mul(v, fe_sq(r))
+    let square = fe_eq(check, u)
+    if !square {
+        let minus_u = fe_neg(u)
+        square = fe_eq(check, minus_u)
+        if square || fe_eq(check, fe_mul(minus_u, SQRT_M1)) { r = fe_mul(r, SQRT_M1) }
+    }
+    (square, if fe_is_odd(r) { fe_neg(r) } else { r })
+}
+
+/// The one representation below p.
+@overflow(wrap)
+priv fn fe_canonical(a: Fe) -> [u64; 4] {
+    // Bit 255 is worth 19, which leaves less than 2p.
+    let (r0, c) = std.u64.add_carry(a.limbs[0], (a.limbs[3] >> 63) * 19, 0)
+    let (r1, c) = std.u64.add_carry(a.limbs[1], 0, c)
+    let (r2, c) = std.u64.add_carry(a.limbs[2], 0, c)
+    let r3 = (a.limbs[3] & LOW_63_BITS) + c
+    // It is p or more exactly if adding 19 reaches bit 255, and then that sum is the answer.
+    let (s0, c) = std.u64.add_carry(r0, 19, 0)
+    let (s1, c) = std.u64.add_carry(r1, 0, c)
+    let (s2, c) = std.u64.add_carry(r2, 0, c)
+    let s3 = r3 + c
+    if s3 > LOW_63_BITS { [s0, s1, s2, s3 & LOW_63_BITS] } else { [r0, r1, r2, r3] }
+}
+
+priv fn fe_is_zero(a: Fe) -> bool { fe_canonical(a) == [0, 0, 0, 0] }
+
+priv fn fe_eq(a: Fe, b: Fe) -> bool { fe_is_zero(fe_sub(a, b)) }
+
+/// Whether the canonical representation is odd. An odd coordinate is what the encoding of a
+/// point calls negative.
+priv fn fe_is_odd(a: Fe) -> bool { fe_canonical(a)[0] & 1 == 1 }
+
+/// Reads 32 little-endian bytes. Bit 255 is ignored, and p or more is accepted and wraps around.
+priv fn fe_from_bytes(bytes: [u8]) -> Fe {
+    let l = load_limbs(bytes)
+    Fe { limbs: [l[0], l[1], l[2], l[3] & LOW_63_BITS] }
+}
+
+/// The canonical 32 little-endian bytes.
+priv fn fe_bytes(a: Fe) -> [u8; 32] {
+    let l = fe_canonical(a)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..4 { std.bytes.store_u64_le_slice(mut out, i * 8, l[i]) }
+    out
+}
+
+/// The first 32 bytes as a little-endian integer.
+priv fn load_limbs(bytes: [u8]) -> [u64; 4] {
+    [
+        std.bytes.load_u64_le(bytes, 0),
+        std.bytes.load_u64_le(bytes, 8),
+        std.bytes.load_u64_le(bytes, 16),
+        std.bytes.load_u64_le(bytes, 24),
+    ]
+}

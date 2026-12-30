@@ -8,3 +8,7 @@ Experiments with the new Blood programming language and AI
 A grayscale slingshot game in the style of Angry Birds, for phones and desktop. Topple every piece of the tower with five birds; each unused bird multiplies the round's score. The rules and the rigid-body physics are written in Blood and compiled to a 45 KB WebAssembly module, and a little JavaScript draws the game and handles input.
 
 **Play it:** https://sisou.github.io/blood-lang-exp/gray-birds/
+
+### [Albatross light client](albatross-light/)
+
+A port of the light client of the Nimiq blockchain from Rust to Blood. It checks blocks, votes and signatures and follows forks and validator elections, with the pairing cryptography written in Blood too. Recordings of the original's behaviour serve as its tests. It has no networking: you can inspect blocks and replay recorded chains on the command line.

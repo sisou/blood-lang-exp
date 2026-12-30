@@ -1,0 +1,63 @@
+namespace albatross_light.block
+
+/// The networks a block can belong to. Only the ones named `Albatross` run this protocol, but
+/// blocks of the others decode too. See `primitives/src/networks.rs`.
+@derive(Copy, Eq, Show)
+pub enum NetworkId {
+    Test
+    Dev
+    Bounty
+    Dummy
+    Main
+    TestAlbatross
+    DevAlbatross
+    UnitAlbatross
+    MainAlbatross
+}
+
+priv const NETWORKS: [NetworkId; 9] = [
+    .Test, .Dev, .Bounty, .Dummy, .Main, .TestAlbatross, .DevAlbatross, .UnitAlbatross, .MainAlbatross,
+]
+
+/// The byte that stands for the network, on the wire and in hashes.
+pub fn NetworkId.to_u8(network: NetworkId) -> u8 {
+    match network {
+        .Test => 1,
+        .Dev => 2,
+        .Bounty => 3,
+        .Dummy => 4,
+        .Main => 42,
+        .TestAlbatross => 5,
+        .DevAlbatross => 6,
+        .UnitAlbatross => 7,
+        .MainAlbatross => 24,
+    }
+}
+
+/// The network that a byte stands for, if there is one.
+pub fn NetworkId.from_u8(byte: u8) -> Option<NetworkId> {
+    for network in NETWORKS {
+        if network.to_u8() == byte { return .Some(network) }
+    }
+    .None
+}
+
+/// The network's name. = `NetworkId::as_str`
+pub fn NetworkId.name(network: NetworkId) -> str {
+    match network {
+        .Test => "Test",
+        .Dev => "Dev",
+        .Bounty => "Bounty",
+        .Dummy => "Dummy",
+        .Main => "Main",
+        .TestAlbatross => "TestAlbatross",
+        .DevAlbatross => "DevAlbatross",
+        .UnitAlbatross => "UnitAlbatross",
+        .MainAlbatross => "MainAlbatross",
+    }
+}
+
+priv fn read_network(mut r: std.bytes.Reader) -> NetworkId fails { DecodeError } {
+    let .Some(network) = NetworkId.from_u8(read_u8(mut r)?) else { fail .UnknownNetwork }
+    network
+}

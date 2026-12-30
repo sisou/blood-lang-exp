@@ -1,0 +1,9 @@
+namespace albatross_light.chain
+
+test "blocks stay for a batch and election blocks for an epoch" {
+    let policy = albatross_light.block.Policy.unit()
+    assert is_recent(policy, 233, 264) && is_recent(policy, 232, 264) && !is_recent(policy, 231, 264)
+    assert is_recent(policy, 200, 328) && !is_recent(policy, 200, 329)
+    // At the end of the number range nothing overflows.
+    assert is_recent(policy, 4_294_967_294, 4_294_967_295)
+}

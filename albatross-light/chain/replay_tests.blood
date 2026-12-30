@@ -1,0 +1,45 @@
+/// Replays recorded chains: every push has to have the same result and events as upstream, and leave
+/// the same heads, and every question the same answer.
+namespace albatross_light.chain
+
+/// How much of a recording was replayed.
+@derive(Copy, Eq, Show)
+priv struct Replayed { pushes: u64, undecodable: u64, events: u64, resets: u64, queries: u64 }
+
+/// Replays `fixtures/chain_NAME.json`.
+priv fn replay(name: str) -> Replayed
+    needs { std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, albatross_light.replay.BadRecording }
+{
+    let recording = recording_of(name)?
+    assert recording.name == name && recording.clock.ns == RECORDED_AT * 1_000_000
+    assert recording.network == .UnitAlbatross && recording.policy == albatross_light.block.Policy.unit()
+    let chain = recording.start()?
+    let done = Replayed { pushes: 0, undecodable: 0, events: 0, resets: 0, queries: 0 }
+    for step in recording.steps {
+        match step {
+            .Queries(queries) => {
+                for query in queries {
+                    check_query(chain, std.json.Cursor.new(query))?
+                    done.queries += 1
+                }
+            }
+            .Change(change) => {
+                let outcome = change.run(mut chain, recording.clock)
+                std.test.assert_eq("push ${done.pushes}, ${change.note}", outcome.result, change.expected.result)
+                assert outcome.events == change.expected.events
+                assert outcome.head == change.expected.head
+                assert outcome.macro_head == change.expected.macro_head
+                assert outcome.election_head == change.expected.election_head
+                done.events += outcome.events.len()
+                if change.op == .Reset { done.resets += 1 } else { done.pushes += 1 }
+                if outcome.result == "Undecodable" { done.undecodable += 1 }
+                // What can be decoded has to have the same bytes again.
+                if (try albatross_light.block.Block.decode(change.block)) is .Ok(block) {
+                    assert block.encode() == change.block
+                }
+            }
+        }
+    }
+    done
+}

@@ -1,0 +1,105 @@
+namespace albatross_light.block
+
+@derive(std.Json, Copy)
+priv struct PeriodRow {
+    i: u32
+    first_block_of: Option<u32>
+    first_block_of_batch: Option<u32>
+    election_block_of: Option<u32>
+    macro_block_of: Option<u32>
+}
+
+@derive(std.Json, Copy)
+priv struct NumberRow {
+    n: u32
+    epoch: u32
+    epoch_index: u32
+    batch: u32
+    batch_index: u32
+    is_election: bool
+    is_macro: bool
+    is_micro: bool
+    election_after: u32
+    macro_after: u32
+    election_before: Option<u32>
+    macro_before: Option<u32>
+    last_election: Option<u32>
+    last_macro: Option<u32>
+}
+
+priv fn check_policy(p: Policy, name: str, rows: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad }
+{
+    let raw = albatross_light.testkit.load("policy_$name.json")?
+    let doc = std.json.Cursor.new(raw)
+    assert doc.field("policy")?.as_str()? == name
+    assert doc.field("genesis")?.as_u64()? == p.genesis_block_number().to_u64()
+    assert doc.field("blocks_per_batch")?.as_u64()? == p.blocks_per_batch().to_u64()
+    assert doc.field("batches_per_epoch")?.as_u64()? == (p.blocks_per_epoch() / p.blocks_per_batch()).to_u64()
+    assert doc.field("max_supported_version")?.as_u64()? == p.max_supported_version().to_u64()
+
+    let of = doc.field("of")?.decode<Vec<PeriodRow>>()?
+    assert of.len() == 5
+    for row in of {
+        assert p.first_block_of(row.i) == row.first_block_of
+        assert p.first_block_of_batch(row.i) == row.first_block_of_batch
+        assert p.election_block_of(row.i) == row.election_block_of
+        assert p.macro_block_of(row.i) == row.macro_block_of
+    }
+
+    let numbers = doc.field("rows")?.decode<Vec<NumberRow>>()?
+    assert numbers.len() == rows
+    for row in numbers {
+        assert p.epoch_at(row.n) == row.epoch
+        assert p.epoch_index_at(row.n) == row.epoch_index
+        assert p.batch_at(row.n) == row.batch
+        assert p.batch_index_at(row.n) == row.batch_index
+        assert p.is_election_block_at(row.n) == row.is_election
+        assert p.is_macro_block_at(row.n) == row.is_macro
+        assert p.is_micro_block_at(row.n) == row.is_micro
+        assert p.election_block_after(row.n) == row.election_after
+        assert p.macro_block_after(row.n) == row.macro_after
+        assert p.election_block_before(row.n) == row.election_before
+        assert p.macro_block_before(row.n) == row.macro_before
+        assert p.last_election_block(row.n) == row.last_election
+        assert p.last_macro_block(row.n) == row.last_macro
+    }
+}
+
+test "policies match upstream" {
+    provide { std.sys.SystemFs } {
+        check_policy(Policy.main(), "main", 40)?
+        check_policy(Policy.test(), "test", 40)?
+        check_policy(Policy.unit(), "unit", 37)?
+    }
+}
+
+test "policies have an answer for the largest numbers" {
+    let last = std.u32.MAX
+    for p in [Policy.main(), Policy.test(), Policy.unit()] {
+        assert p.election_block_after(last) == last
+        assert p.macro_block_after(last) == last
+        assert p.first_block_of(last) is .None
+        assert p.election_block_of(last) is .None
+        assert p.last_election_block(last) is .Some(_)
+    }
+}
+
+test "every network has the right policy" {
+    assert Policy.for_network(.MainAlbatross) == Policy.main()
+    assert Policy.for_network(.TestAlbatross) == Policy.test()
+    assert Policy.for_network(.DevAlbatross) == Policy.test()
+    assert Policy.for_network(.UnitAlbatross) == Policy.unit()
+    assert Policy.for_network(.Main) == Policy.main()
+}
+
+test "only known networks decode" {
+    let known: Vec<u8> = []
+    for byte in 0..256u64 {
+        if NetworkId.from_u8(byte.to_u8()) is .Some(network) {
+            assert network.to_u8().to_u64() == byte
+            known.push(byte.to_u8())
+        }
+    }
+    assert known == [1, 2, 3, 4, 5, 6, 7, 24, 42]
+}

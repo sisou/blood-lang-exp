@@ -1,0 +1,82 @@
+namespace albatross_light.curve25519
+
+/// The 96 bytes that `s` holds in hex.
+priv fn unhex_96(s: str) -> [u8; 96] fails { std.Malformed } {
+    let out: [u8; 96] = [0; 96]
+    albatross_light.testkit.unhex_into(s, mut out)?
+    out
+}
+
+test "ed25519 verification agrees with upstream" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("ed25519.json")?
+        let cases = std.json.Cursor.new(raw).field("cases")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let key = albatross_light.testkit.unhex_32(c.field("pk")?.as_str()?)?
+            let signature: [u8; 64] = [0; 64]
+            albatross_light.testkit.unhex_into(c.field("sig")?.as_str()?, mut signature)?
+            let message = std.enc.hex_decode_vec(c.field("msg")?.as_str()?)?
+            let note = c.field("note")?.as_str()?
+            std.test.assert_eq("case $n, $note", ed25519_verify(key, signature, message), c.field("ok")?.as_bool()?)
+            n += 1
+        }
+        assert n == 256
+    }
+}
+
+test "seed verification agrees with upstream" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("vrf.json")?
+        let cases = std.json.Cursor.new(raw).field("verify")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let seed = unhex_96(c.field("seed")?.as_str()?)?
+            let previous = seed_entropy(unhex_96(c.field("prev")?.as_str()?)?)
+            let key = albatross_light.testkit.unhex_32(c.field("pk")?.as_str()?)?
+            let nonce = c.field("nonce")?.as_u64()?.to_u32()
+            let note = c.field("note")?.as_str()?
+            let ok = previous is .Some(entropy) && verify_seed(seed, entropy, key, nonce)
+            std.test.assert_eq("case $n, $note", ok, c.field("ok")?.as_bool()?)
+            n += 1
+        }
+        assert n == 156
+    }
+}
+
+test "seed entropy agrees with upstream" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("vrf.json")?
+        let cases = std.json.Cursor.new(raw).field("entropy")?
+        let n: u64 = 0
+        let absent: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let entropy = seed_entropy(unhex_96(c.field("seed")?.as_str()?)?)
+            if c.field("entropy")?.kind()? is .Null {
+                assert entropy.is_none()
+                absent += 1
+            } else {
+                let expected = albatross_light.testkit.unhex_32(c.field("entropy")?.as_str()?)?
+                assert (entropy ?? [0; 32]) == expected
+            }
+            n += 1
+        }
+        assert n == 55
+        assert absent == 13
+    }
+}
+
+test "the map to the curve agrees with upstream" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("vrf.json")?
+        let cases = std.json.Cursor.new(raw).field("map_to_curve")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let input = std.enc.hex_decode_vec(c.field("input")?.as_str()?)?
+            let expected = albatross_light.testkit.unhex_32(c.field("point")?.as_str()?)?
+            assert compress(map_to_curve(std.crypto.sha512(input))) == expected
+            n += 1
+        }
+        assert n == 40
+    }
+}

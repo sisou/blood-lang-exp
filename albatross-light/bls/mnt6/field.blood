@@ -1,0 +1,60 @@
+/// The curve MNT6-753 under Nimiq's BLS signatures: its fields, its two groups and its pairing,
+/// as `ark-mnt6-753` and `ark-ec/src/models/mnt6` define them.
+///
+/// Nothing here handles secrets: a light client only checks signatures over public data, so all
+/// arithmetic runs in variable time.
+///
+/// `albatross_light.bls` needs little of what is public here. Most methods are public only because a
+/// private one can't be called from the other files of its namespace.
+namespace albatross_light.bls.mnt6
+
+/// What a curve needs from the field its coordinates come from. Each field here has one curve,
+/// `y^2 = x^3 + A x + B`: G1 is the one over `Fq`, G2 is a part of the one over `Fq3`.
+pub trait Field {
+    /// The neutral element of addition.
+    fn zero() -> Self;
+    /// The neutral element of multiplication.
+    fn one() -> Self;
+    /// Whether `a` is zero.
+    fn is_zero(a: Self) -> bool;
+    /// `a + b`.
+    fn add(a: Self, b: Self) -> Self;
+    /// `a - b`.
+    fn sub(a: Self, b: Self) -> Self;
+    /// `-a`.
+    fn neg(a: Self) -> Self;
+    /// `a b`.
+    fn mul(a: Self, b: Self) -> Self;
+    /// `a^2`, cheaper than a product.
+    fn sqr(a: Self) -> Self;
+    /// `a b - c d`, cheaper than two products.
+    fn mul_sub_mul(a: Self, b: Self, c: Self, d: Self) -> Self;
+    /// `1 / a`, and zero for zero.
+    fn inverse(a: Self) -> Self;
+    /// One of the two square roots, or none if `a` is not a square.
+    fn sqrt(a: Self) -> Option<Self>;
+    /// Whether `a > -a`, in the order by which compressed points tell apart the two `y` of an `x`.
+    fn is_larger_root(a: Self) -> bool;
+    /// `3 xx + A zzzz`, with the `A` of this field's curve: the numerator of a tangent's slope.
+    fn slope(xx: Self, zzzz: Self) -> Self;
+    /// The `B` of this field's curve.
+    fn curve_b() -> Self;
+}
+
+/// `x^k` for an exponent of any length.
+priv fn pow<F: Field + Copy>(x: F, k: [u64]) -> F {
+    let digits = window_digits(k, 5, false)
+    let xx = x.sqr()
+    // x, x^3, .., x^31
+    let odd: Vec<F> = Vec.with_capacity(16)
+    odd.push(x.clone())
+    for i in 1..16 { odd.push(odd[i - 1].mul(xx)) }
+    let r = Field.one<F>()
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        r = r.sqr()
+        if digits[i] != 0 { r = r.mul(odd[digits[i].to_u64() / 2]) }
+    }
+    r
+}

@@ -21,7 +21,7 @@ use nimiq_primitives::{
     slots_allocation::{Validator, Validators},
     TendermintIdentifier, TendermintStep, TendermintVote,
 };
-use nimiq_serde::Serialize;
+use nimiq_serde::{Deserialize, Serialize};
 use nimiq_vrf::VrfSeed;
 use parking_lot::RwLock;
 use rand::{rngs::StdRng, RngExt, SeedableRng};
@@ -372,34 +372,49 @@ impl Recorder {
         out
     }
 
-    fn record(&mut self, op: &str, note: &str, block: &Block, r: &Result<PushResult, PushError>) {
-        self.seen.push(block.hash());
+    /// Pushes a block the way a peer would deliver it: encoded, then decoded. The result of a block
+    /// that upstream's decoder refuses is "Undecodable", and nothing is pushed.
+    fn deliver(
+        &mut self,
+        op: &str,
+        note: &str,
+        block: &Block,
+        push: impl FnOnce(&RwLock<LightBlockchain>, Block) -> Result<PushResult, PushError>,
+    ) -> String {
+        let result = match Block::deserialize_from_vec(&block.serialize_to_vec()) {
+            Ok(decoded) => {
+                self.seen.push(decoded.hash());
+                result_name(&push(&self.light, decoded))
+            }
+            Err(_) => "Undecodable".to_string(),
+        };
         let events = self.events();
         let lb = self.light.read();
         let step = json!({"op": op, "note": note, "block": hex_of(block),
-            "result": result_name(r), "head": lb.head_hash().to_hex(),
+            "result": result, "head": lb.head_hash().to_hex(),
             "macro": lb.macro_head_hash().to_hex(), "election": lb.election_head_hash().to_hex(),
             "events": events});
         drop(lb);
         self.steps.push(step);
+        result
     }
 
     pub fn push(&mut self, note: &str, block: &Block) -> String {
-        let r = LightBlockchain::push(self.light.upgradable_read(), block.clone());
-        self.record("push", note, block, &r);
-        result_name(&r)
+        self.deliver("push", note, block, |light, b| {
+            LightBlockchain::push(light.upgradable_read(), b)
+        })
     }
 
     pub fn push_macro(&mut self, note: &str, block: &Block) -> String {
-        let r = LightBlockchain::push_macro(self.light.upgradable_read(), block.clone());
-        self.record("push_macro", note, block, &r);
-        result_name(&r)
+        self.deliver("push_macro", note, block, |light, b| {
+            LightBlockchain::push_macro(light.upgradable_read(), b)
+        })
     }
 
     pub fn push_pico(&mut self, note: &str, block: &Block) -> String {
-        let r = LightBlockchain::push_pico_election(self.light.upgradable_read(), block.clone());
-        self.record("push_pico_election", note, block, &r);
-        result_name(&r)
+        self.deliver("push_pico_election", note, block, |light, b| {
+            LightBlockchain::push_pico_election(light.upgradable_read(), b)
+        })
     }
 
     pub fn reset(&mut self) {

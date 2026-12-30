@@ -1,0 +1,24 @@
+namespace albatross_light.curve25519
+
+/// Whether `signature` is an Ed25519 signature of `message` under `key`, in the sense that
+/// consensus gives it: `Ed25519PublicKey::verify` in upstream's keys/src/public_key.rs.
+///
+/// These are the ZIP-215 rules of the ed25519-zebra crate. They accept the key and R in
+/// non-canonical encodings and of low order, require s to be canonical, and multiply the equation
+/// by the cofactor 8. Upstream adds one exception: the all-zero key signs nothing, since with an
+/// all-zero signature it would sign everything.
+pub fn ed25519_verify(key: [u8; 32], signature: [u8; 64], message: [u8]) -> bool {
+    if key == [0; 32] { return false }
+    let .Some(s) = scalar_from_canonical(signature[32..64]) else { return false }
+    let .Some(a) = decompress(key) else { return false }
+    let .Some(r) = decompress(signature[0..32]) else { return false }
+    // R and the key count as given. Hashing their canonical encodings would give another k.
+    let hash = std.crypto.Sha512.new()
+    hash.update(signature[0..32])
+    hash.update(key)
+    hash.update(message)
+    let k = scalar_from_digest(hash.finish())
+    // 8 (s B - k A - R) = 0
+    let expected = multiply_with_base(k, negate(a), s)
+    is_identity(times_eight(to_point(subtract(expected, to_addend(r)))))
+}

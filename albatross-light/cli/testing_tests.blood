@@ -1,0 +1,23 @@
+/// Helpers for the tests in this folder.
+namespace albatross_light.cli
+
+/// An empty machine whose clock stands at 1970.
+priv bundle Sandbox = { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed }
+
+/// What a run of the program left behind.
+priv struct Ran { status: u8, out: str, err: str }
+
+/// Runs the program with these arguments.
+priv fn run(args: [str]) -> Ran
+    needs {
+        std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock
+    }
+    fails { std.Malformed }
+{
+    std.sys.Env.Test.clear_args()
+    for arg in args { std.sys.Env.Test.push_arg(arg) }
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let status = cli.run_as<Args>("", "") { args => perform(args) }
+    Ran { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+}

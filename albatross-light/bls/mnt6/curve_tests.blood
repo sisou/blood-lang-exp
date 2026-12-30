@@ -1,0 +1,122 @@
+namespace albatross_light.bls.mnt6
+
+/// The number of points of the curve that holds G2, divided by `r`, the order of G2. Computed as
+/// `(q^3 + 1 + t^3 - 3 q t) / r` from the modulus `q` and the trace `t = q - r + 1`.
+priv const TWIST_COFACTOR: [u64; 24] = [
+    0xf791c4a6c0000000, 0x06f2920fb3d823ec, 0x1d491f05951364e8, 0x14d431154f3deeb0,
+    0xb22ff5f7a2d737ff, 0x7c9a2c218777f2a9, 0xbfee11b09da07297, 0x69d6d25c051da042,
+    0xce73086230450ba5, 0x20263932a197b6eb, 0x24193d3622676e8d, 0xfdf90b0a130158dc,
+    0xf06212969fa553ca, 0xaeab6a88d8766394, 0x0b367861ecb8a3fa, 0xb59bf579e2771844,
+    0xe655d99477c1a210, 0x4d6ae2386a6cc1eb, 0xe4add8dcc2b66488, 0xa80fe42e26865a9f,
+    0x51e513f8f3102a9c, 0x2f48ca819e99ddc4, 0xcb8078713bbf018b, 0x0000000320cc6a58,
+]
+
+/// The order of G1 and G2.
+priv fn group_order() -> [u64; 12] {
+    let factor: [u64; 12] = [0; 12]
+    for i in 0..6 { factor[i] = FROBENIUS_FACTOR[i] }
+    let (r, _) = difference(MODULUS, factor)
+    r
+}
+
+/// `k / d`, rounded down.
+priv fn quotient(k: [u64], d: u64) -> Vec<u64> fails { std.DivByZero, std.Overflow } {
+    let r: Vec<u64> = Vec.filled(k.len(), 0)
+    let rest: u64 = 0
+    let i = k.len()
+    while i > 0 {
+        i -= 1
+        let (q, m) = std.u64.div_rem_wide(std.u64.Wide { hi: rest, lo: k[i] }, d)?
+        r[i] = q
+        rest = m
+    }
+    r
+}
+
+/// Whether `is_in_g2` gives the answer that multiplying by the order gives.
+priv fn agrees(p: Point<Fq3>) -> bool {
+    let .Some(a) = p.to_affine() else { return true }
+    is_in_g2(a) == p.mul(group_order()).is_infinity()
+}
+
+/// `2^30 3^6 5^4 7^2`, the part of `TWIST_COFACTOR` made of primes below 10.
+priv const SMALL_PRIMES_PART: u64 = 23_971_957_309_440_000
+
+test "membership in g2 agrees with multiplying by the order" {
+    let x = G2_GENERATOR.y
+    let found = loop {
+        x = x.add(Field.one<Fq3>())
+        if Affine.from_x(x, false) is .Some(a) { break a }
+    }
+    // Most points of the twist have parts in G2 and in the cofactor's subgroups.
+    let p = found.to_point()
+    assert agrees(p) && !is_in_g2(found)
+    let g = p.mul(TWIST_COFACTOR)
+    assert agrees(g) && g.to_affine() is .Some(a) && is_in_g2(a)
+    // Points of order 2, 3, 5 and 7, alone and added to a point of G2, are all outside.
+    let rest = p.mul(group_order()).mul(quotient(TWIST_COFACTOR, SMALL_PRIMES_PART)?)
+    let small_points: u64 = 0
+    for (d, power) in [(2u64, 1u64 << 30), (3, 729), (5, 625), (7, 49)] {
+        let t = rest.mul([SMALL_PRIMES_PART / power])
+        // `t` has an order that divides `power`, so this ends after at most 30 steps.
+        for _ in 0..30 {
+            if !t.mul([d]).is_infinity() { t = t.mul([d]) }
+        }
+        let .Some(small) = t.to_affine() else { continue }
+        small_points += 1
+        assert !is_in_g2(small) && t.add(g).to_affine() is .Some(mixed) && !is_in_g2(mixed)
+    }
+    assert small_points == 4
+    assert is_in_g2(G2_GENERATOR)
+}
+
+/// `x^k`, one bit at a time.
+priv fn slow_pow(x: Fq, k: [u64]) -> Fq {
+    let r = Field.one<Fq>()
+    let bit = k.len() * 64
+    while bit > 0 {
+        bit -= 1
+        r = r.sqr()
+        if (k[bit / 64] >> (bit % 64)) & 1 == 1 { r = r.mul(x) }
+    }
+    r
+}
+
+/// `k p`, one bit at a time.
+priv fn slow_mul(p: Point<Fq>, k: [u64]) -> Point<Fq> {
+    let r = Point.infinity<Fq>()
+    let bit = k.len() * 64
+    while bit > 0 {
+        bit -= 1
+        r = r.double()
+        if (k[bit / 64] >> (bit % 64)) & 1 == 1 { r = r.add(p) }
+    }
+    r
+}
+
+/// A point of G1: the first one whose `x` is above that of a coefficient of `G2_GENERATOR`.
+priv fn g1_point() -> Point<Fq> {
+    let x = G2_GENERATOR.y.c0
+    loop {
+        x = x.add(Field.one<Fq>())
+        if Affine.from_x(x, true) is .Some(p) { return p.to_point() }
+    }
+}
+
+test "windowed powers and multiples match one bit at a time" {
+    let state: u64 = 0x1234_5678_9abc_def1
+    let x = G2_GENERATOR.x.c0
+    let g = g1_point()
+    let scalars: Vec<Vec<u64>> = [
+        [0], [1], [2], [3], [0xffff_ffff_ffff_ffff], [0, 1], [0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa],
+    ]
+    for _ in 0..6 {
+        let k: Vec<u64> = []
+        for _ in 0..3 { k.push(next_word(mut state)) }
+        scalars.push(k)
+    }
+    for k in scalars {
+        assert pow(x, k) == slow_pow(x, k)
+        assert g.mul(k).to_affine() == slow_mul(g, k).to_affine()
+    }
+}

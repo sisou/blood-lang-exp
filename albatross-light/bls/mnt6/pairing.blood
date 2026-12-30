@@ -1,0 +1,90 @@
+namespace albatross_light.bls.mnt6
+
+/// A multiple of a G2 point on its way through the Miller loop, in Jacobian coordinates with
+/// `t = z^2`.
+priv struct Runner { x: Fq3, y: Fq3, z: Fq3, t: Fq3 }
+
+/// Doubles `r` and returns the tangent there, evaluated at `p`.
+///
+/// Lines come scaled by factors in `Fq3` and by `X W`, all of which the final exponentiation
+/// turns into one. With the slope `m / (z' t)` in the twisted curve's coordinates, the tangent is
+/// `m (x - t p.x X) - 2 y^2 + z' t p.y X W`.
+priv fn double_step(mut r: Runner, p: Affine<Fq>) -> Fq6 {
+    let yy = r.y.sqr()
+    let yy2 = yy.add(yy)
+    let s = r.x.mul(yy2.add(yy2))
+    let m = Field.slope(r.x.sqr(), r.t.sqr())
+    let x = m.sqr().sub(s).sub(s)
+    let y = m.mul_sub_mul(s.sub(x), yy, yy2.add(yy2).add(yy2).add(yy2))
+    let z = r.y.add(r.y).mul(r.z)
+    let line = Fq6 {
+        c0: m.mul(r.x.sub(r.t.scale(p.x).times_x())).sub(yy2)
+        c1: z.mul(r.t.scale(p.y)).times_x()
+    }
+    r = Runner { x, y, z, t: z.sqr() }
+    line
+}
+
+/// Adds `q` to `r` and returns the line through both, evaluated at `p`.
+///
+/// With the slope `m / z'`, the line is `m (q.x - p.x X) - q.y z' + z' p.y X W`. The two points
+/// are never equal or opposite, because `q` has prime order and `r` is a small multiple of it.
+priv fn add_step(mut r: Runner, q: Affine<Fq3>, p: Affine<Fq>) -> Fq6 {
+    let h = q.x.mul(r.t).sub(r.x)
+    let m = q.y.mul(r.z.mul(r.t)).sub(r.y)
+    let hh = h.sqr()
+    let hhh = h.mul(hh)
+    let v = r.x.mul(hh)
+    let x = m.sqr().sub(hhh).sub(v).sub(v)
+    let y = m.mul_sub_mul(v.sub(x), r.y, hhh)
+    let z = r.z.mul(h)
+    r = Runner { x, y, z, t: z.sqr() }
+    let u = q.x
+    u.c1 = u.c1.sub(p.x)
+    Fq6 { c0: m.mul_sub_mul(u, q.y, z), c1: z.scale(p.y).times_x() }
+}
+
+/// Goes through the Miller loop of the ate pairing for `q`, which has to have order `r`. Calls `visit`
+/// with the value at `p` of each line and whether the loop squares before it takes that line.
+priv fn each_line(q: Affine<Fq3>, p: Affine<Fq>, visit: (Fq6, bool) -> ()) {
+    let r = Runner { x: q.x, y: q.y, z: Field.one<Fq3>(), t: Field.one<Fq3>() }
+    let digits = window_digits(FROBENIUS_FACTOR, 2, true)
+    let i = digits.len() - 1
+    while i > 0 {
+        i -= 1
+        visit(double_step(mut r, p), true)
+        let d = digits[i]
+        if d != 0 { visit(add_step(mut r, if d > 0 { q } else { q.neg() }, p), false) }
+    }
+}
+
+/// The Miller loop of the pairing of `p` and `q`, times the one of `fixed` and the point that `lines`
+/// were made for. Both share their squarings. `lines` may be empty, and then only the first counts.
+///
+/// The values differ from those of `ark-ec/src/models/mnt6` by factors that
+/// `final_exponentiation` removes.
+priv fn miller_loop(p: Affine<Fq>, q: Affine<Fq3>, fixed: Affine<Fq>, lines: [Line]) -> Fq6 {
+    let f = FQ6_ONE
+    let i: u64 = 0
+    each_line(q, p) { value, square =>
+        if square { f = f.sqr() }
+        f = f.mul(value)
+        if i < lines.len() { f = f.mul(value_at(lines[i], fixed)) }
+        i += 1
+    }
+    f
+}
+
+/// `f^((q^6 - 1) / r)`, and zero for zero.
+///
+/// The exponent is `(q^3 - 1) (q + 1) (q + FROBENIUS_FACTOR)`, taken one factor at a time.
+priv fn final_exponentiation(f: Fq6) -> Fq6 {
+    let g = f.conjugate().mul(f.inverse())
+    let h = g.frobenius().mul(g)
+    h.frobenius().mul(unitary_pow(h, FROBENIUS_FACTOR))
+}
+
+/// Whether `e(p, g) e(h, q) = 1`, for a `q` in G2 and the point `g` of G2 that `lines` were made for.
+pub fn pairings_cancel(p: Affine<Fq>, lines: [Line], h: Affine<Fq>, q: Affine<Fq3>) -> bool {
+    final_exponentiation(miller_loop(h, q, p, lines)) == FQ6_ONE
+}

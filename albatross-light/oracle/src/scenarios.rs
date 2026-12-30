@@ -560,6 +560,37 @@ fn pico_sync() -> Recorder {
     r
 }
 
+/// Votes of 64 validators, where the other chains have four or five.
+fn many_validators() -> Recorder {
+    let mut w = World::new(80, 64);
+    let mut spec: Vec<(usize, u16)> = (0..64).map(|i| (i, 8)).collect();
+    let all = w.set(&spec);
+    let mut r = Recorder::new(&w.genesis(all, 1));
+    let light = r.light.clone();
+    let genesis = r.head();
+    let at = |n: u32| genesis.block_number() + n;
+    r.extend(&mut w, 3, 2);
+
+    // The sum lacks a slot of the last validator.
+    let mut most = slot_range(0..512);
+    most.remove(511);
+    let opts = Opts { signers: Some(slot_range(0..512)), signed_by: Some(most), ..Default::default() };
+    let block = w.macro_at(&light.read(), &genesis, at(BATCH), opts);
+    r.push_macro("claims one slot too many", &block);
+    let opts = Opts { signers: Some(slot_range(0..512)), ..Default::default() };
+    let block = w.macro_at(&light.read(), &genesis, at(BATCH), opts);
+    r.push_macro("everybody", &block);
+
+    // The next validators are the same ones, but two of them change places.
+    spec.swap(0, 63);
+    let opts = Opts { elect: Some(w.set(&spec)), ..Default::default() };
+    let block = w.macro_at(&light.read(), &r.head(), at(EPOCH), opts);
+    r.push_macro("election", &block);
+    r.extend(&mut w, 2, 2);
+    r.query();
+    r
+}
+
 pub fn all(dir: &Path) {
     for (name, r) in [
         ("long_chain", long_chain()),
@@ -569,6 +600,7 @@ pub fn all(dir: &Path) {
         ("rebranch_to_macro", rebranch_to_macro()),
         ("macro_sync", macro_sync()),
         ("pico_sync", pico_sync()),
+        ("many_validators", many_validators()),
     ] {
         write(dir, &format!("chain_{name}.json"), &r.finish(name));
     }

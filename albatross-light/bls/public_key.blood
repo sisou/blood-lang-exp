@@ -1,0 +1,20 @@
+namespace albatross_light.bls
+
+/// A public key, or a sum of several: a point of G2, possibly infinity.
+@derive(Copy)
+pub struct PublicKey { priv point: mnt6.Point<mnt6.Fq3> }
+
+/// Decompresses a public key, as `CompressedPublicKey::uncompress` does. That includes the check
+/// that the point is in G2.
+pub fn decode_public_key(bytes: [u8; 285]) -> Option<PublicKey> {
+    let .Some(point) = mnt6.decode_g2(bytes) else { return .None }
+    .Some(PublicKey { point })
+}
+
+/// The sum of no keys, which is the point at infinity.
+pub fn no_keys() -> PublicKey { PublicKey { point: mnt6.Point.infinity<mnt6.Fq3>() } }
+
+/// `sum + times * key`: adds the key of a validator that signed with `times` slots.
+pub fn add_key(sum: PublicKey, key: PublicKey, times: u64) -> PublicKey {
+    PublicKey { point: sum.point.add(key.point.mul([times])) }
+}

@@ -1,0 +1,77 @@
+namespace albatross_light.block
+
+/// Validators with these slot ranges, whose addresses are their bands.
+priv fn validators_with(ranges: [(u16, u16)]) -> Validators {
+    let list: Vec<Validator> = []
+    for (first_slot, end_slot) in ranges {
+        let address: [u8; 20] = [0; 20]
+        address[0] = list.len().to_u8()
+        address[1] = (list.len() / 256).to_u8()
+        list.push(Validator { address, voting_key: [1; 285], signing_key: [2; 32], first_slot, end_slot })
+    }
+    Validators { list }
+}
+
+test "validators have to share all slots" {
+    let good: Vec<Vec<(u16, u16)>> = [
+        [(0, 512)],
+        [(0, 1), (1, 2), (2, 512)],
+        [(slot, slot + 1) for slot in 0..512u16],
+    ]
+    for ranges in good { assert validators_with(ranges).is_well_formed() }
+    let bad: Vec<Vec<(u16, u16)>> = [
+        [],
+        [(0, 511)],
+        [(0, 513)],
+        [(1, 512)],
+        [(0, 256)],
+        [(0, 0), (0, 512)],
+        [(0, 512), (512, 512)],
+        [(0, 200), (201, 512)],
+        [(0, 200), (199, 512)],
+        [(0, 200), (200, 100), (100, 512)],
+        [(0, 512), (512, 65_535)],
+    ]
+    for ranges in bad { assert !validators_with(ranges).is_well_formed() }
+    let twins = validators_with([(0, 1), (1, 2), (2, 512)])
+    twins.list[2].address = twins.list[0].address
+    assert !twins.is_well_formed()
+}
+
+test "slots without an owner have no band" {
+    let set = validators_with([(0, 100), (100, 101), (101, 512)])
+    assert [set.band_of_slot(slot) for slot in [0u16, 99, 100, 101, 511]]
+        == [.Some(0u64), .Some(0), .Some(1), .Some(2), .Some(2)]
+    assert set.band_of_slot(512) is .None
+    assert set.band_of_slot(std.u16.MAX) is .None
+    assert validators_with([]).band_of_slot(0) is .None
+    let holed = validators_with([(1, 100), (200, 512)])
+    assert holed.band_of_slot(0) is .None
+    assert holed.band_of_slot(150) is .None
+    assert holed.band_of_slot(200) == .Some(1)
+}
+
+priv fn signed_by(slots: [u64]) -> MultiSignature {
+    MultiSignature { signature: [0; 95], signers: set_of(slots) }
+}
+
+test "a quorum takes two thirds of the slots" {
+    let set = validators_with([(0, 100), (100, 400), (400, 512)])
+    assert signed_by([slot for slot in 0..342u64]).votes(set) == .Some([100, 242, 0])
+    assert signed_by([slot for slot in 0..341u64]).votes(set) is .None
+    assert signed_by([slot for slot in 170..512u64]).votes(set) == .Some([0, 230, 112])
+    assert signed_by([slot for slot in 0..512u64]).votes(set) == .Some([100, 300, 112])
+    assert signed_by([slot for slot in 0..513u64]).votes(set) is .None
+    assert signed_by([]).votes(set) is .None
+    assert signed_by([slot for slot in 0..512u64]).votes(validators_with([(0, 400)])) is .None
+}
+
+test "malformed validator sets still have hashes" {
+    let empty = validators_with([])
+    let nothing = std.crypto.blake2s_256([])
+    assert commitment(empty) == nothing
+    assert voting_keys_root(empty) == merkle_root([nothing for _ in 0..32u64])
+    let backwards = validators_with([(300, 200), (7, 7)])
+    assert voting_keys_root(backwards) == voting_keys_root(empty)
+    assert commitment(backwards) != nothing
+}

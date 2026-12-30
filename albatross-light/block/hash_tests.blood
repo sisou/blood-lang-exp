@@ -1,0 +1,27 @@
+namespace albatross_light.block
+
+test "merkle roots match upstream" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("hash.json")?
+        let doc = std.json.Cursor.new(raw)
+        assert holds(doc, "blake2s_empty", std.crypto.blake2s_256([]))?
+        let trees = doc.field("merkle")?
+        let sizes: Vec<u64> = []
+        while trees.next_elem()? is .Some(tree) {
+            let nodes: Vec<[u8; 32]> = []
+            for leaf in tree.field("leaves")?.decode<Vec<str>>()? {
+                nodes.push(std.crypto.blake2s_256(std.enc.hex_decode_vec(leaf)?))
+            }
+            sizes.push(nodes.len())
+            assert holds(tree, "root", merkle_root(nodes))?
+        }
+        assert sizes == [1, 2, 4, 32]
+    }
+}
+
+test "block hashes print as hex" {
+    let hash = BlockHash { bytes: [0; 32] }
+    hash.bytes[0] = 0xab
+    let hex = "ab${"00".repeat(31)}"
+    assert "$hash" == hex && hash.to_hex() == hex
+}

@@ -1,0 +1,100 @@
+namespace albatross_light.bls.mnt6
+
+/// The next number of a xorshift generator: test inputs that are the same on every run.
+priv fn next_word(mut state: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    state
+}
+
+/// An integer below `2^bits`, for at most 768 bits.
+priv fn random_limbs(mut state: u64, bits: u64) -> [u64; 12] {
+    let r: [u64; 12] = [0; 12]
+    for i in 0..12 {
+        let word = next_word(mut state)
+        r[i] = if 64 * (i + 1) <= bits { word } else if 64 * i >= bits { 0 } else { word >> (64 * (i + 1) - bits) }
+    }
+    r
+}
+
+/// `a b`, by doubling and adding one bit of `b` at a time: the reference for the kernels.
+priv fn slow_product(a: [u64; 12], b: [u64; 12]) -> [u64; 24] {
+    let r: [u64; 24] = [0; 24]
+    let bit: u64 = 768
+    while bit > 0 {
+        bit -= 1
+        for i in 0..23 { r[23 - i] = (r[23 - i] << 1) | (r[22 - i] >> 63) }
+        r[0] <<= 1
+        if (b[bit / 64] >> (bit % 64)) & 1 == 1 {
+            let carry = false
+            for i in 0..24 {
+                let (s, c) = std.u64.carrying_add(r[i], if i < 12 { a[i] } else { 0 }, carry)
+                r[i] = s
+                carry = c
+            }
+        }
+    }
+    r
+}
+
+/// `x / 2^768` modulo `MODULUS`, by halving one bit at a time, adding `MODULUS` to odd values.
+priv fn slow_reduction(x: [u64; 24]) -> [u64; 12] {
+    let t: [u64; 25] = [0; 25]
+    for i in 0..24 { t[i] = x[i] }
+    for _ in 0..768 {
+        if t[0] & 1 == 1 {
+            let carry = false
+            for i in 0..25 {
+                let (s, c) = std.u64.carrying_add(t[i], if i < 12 { MODULUS[i] } else { 0 }, carry)
+                t[i] = s
+                carry = c
+            }
+        }
+        for i in 0..24 { t[i] = (t[i] >> 1) | (t[i + 1] << 63) }
+        t[24] >>= 1
+    }
+    let r: [u64; 12] = [0; 12]
+    for i in 0..12 { r[i] = t[i] }
+    let (d, below) = difference(r, MODULUS)
+    if below { r } else { d }
+}
+
+/// `MODULUS - 1`.
+priv fn largest_element() -> [u64; 12] {
+    let (r, _) = difference(MODULUS, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    r
+}
+
+test "products and reductions match the bit by bit reference" {
+    let ones: [u64; 12] = [0xffff_ffff_ffff_ffff; 12]
+    let below_767 = ones
+    below_767[11] >>= 1
+    let zero: [u64; 12] = [0; 12]
+    let one: [u64; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let top = largest_element()
+    // `multiply` takes any two integers below 2^768, `square` one below 2^767.
+    let edges: [[u64; 12]; 4] = [zero, one, top, below_767]
+    for a in edges {
+        for b in edges { assert multiply(a, b) == slow_product(a, b) }
+        assert square(a) == slow_product(a, a)
+        assert multiply(a, ones) == slow_product(a, ones)
+    }
+    assert multiply(ones, ones) == slow_product(ones, ones)
+    let state: u64 = 0x9e37_79b9_7f4a_7c15
+    for _ in 0..40 {
+        let a = random_limbs(mut state, 768)
+        let b = random_limbs(mut state, 768)
+        let c = random_limbs(mut state, 767)
+        assert multiply(a, b) == slow_product(a, b)
+        assert square(c) == slow_product(c, c)
+        // Below `2^768 * 2^752`, so below `2^768 * MODULUS`.
+        let x = slow_product(a, random_limbs(mut state, 752))
+        assert reduce(x) == slow_reduction(x)
+    }
+    // `reduce` takes anything below `2^768 * MODULUS`.
+    let largest: [u64; 24] = [0xffff_ffff_ffff_ffff; 24]
+    for i in 0..12 { largest[12 + i] = top[i] }
+    let wide_edges: [[u64; 24]; 4] = [[0; 24], slow_product(one, one), slow_product(top, top), largest]
+    for x in wide_edges { assert reduce(x) == slow_reduction(x) }
+}

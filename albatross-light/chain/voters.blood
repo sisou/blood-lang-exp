@@ -1,0 +1,126 @@
+/// The signatures under blocks. See `primitives/block/src/{block,macro_block,micro_block}.rs`.
+namespace albatross_light.chain
+
+/// A voting key as it is encoded in a block.
+@derive(Copy, Eq)
+priv struct VotingKey { bytes: [u8; 285] }
+
+impl std.Hash for VotingKey {
+    fn hash(v: Self) -> u64 { std.slice.hash(v.bytes) }
+}
+
+/// The validators of an epoch, whose votes make macro blocks and skip blocks valid.
+priv struct Voters {
+    validators: albatross_light.block.Validators
+    /// Those of their voting keys that were needed so far. Decoding one takes half as long as
+    /// checking a signature, so it happens only once, like with upstream's `LazyPublicKey`.
+    keys: Map<VotingKey, albatross_light.bls.PublicKey>
+}
+
+priv fn new_voters(move validators: albatross_light.block.Validators) -> Voters {
+    Voters { validators, keys: Map.new() }
+}
+
+/// Checks everything about a block but the votes of the validators, and returns the address of its
+/// proposer. `parent` is the block it names as its parent, on any branch. Cheap checks come first.
+priv fn verify_proposal(
+    chain: Blockchain, block: albatross_light.block.Block, parent: ChainInfo, latest: u64,
+) -> [u8; 20] fails { albatross_light.block.BlockError } {
+    let macro_head = chain.macro_head()
+    block.verify(chain.network, chain.policy, latest)?
+    block.verify_immediate_successor(parent.block, chain.policy)?
+    if block.is_macro() { block.verify_macro_successor(macro_head, chain.policy)? }
+
+    // Now the block is in the batch after the macro head, whichever branch it is on. A parent that came
+    // through `push_macro` need not have a proper seed.
+    let .Some(previous) = parent.entropy else { fail .InvalidSeed }
+    let validators = chain.voters.validators
+    let .Some((_, band)) = draw_slot(validators, macro_head, block.vrf_offset(), previous) else { fail .InvalidSeed }
+    let proposer = validators.view_of()[band]
+    verify_proposer(block, proposer.signing_key, previous)?
+    proposer.address
+}
+
+/// Checks the seed of a block and, unless it is a macro block, the signature of its proposer, whose
+/// signing key is `key`. `previous` is the entropy of the parent's seed. = `Block::verify_proposer`
+priv fn verify_proposer(block: albatross_light.block.Block, key: [u8; 32], previous: [u8; 32])
+    fails { albatross_light.block.BlockError }
+{
+    // A skip block repeats its parent's seed, as `verify_immediate_successor` has checked.
+    if block.is_skip() { return }
+    if !albatross_light.curve25519.verify_seed(block.seed(), previous, key, block.block_number()) {
+        fail .InvalidSeed
+    }
+    let .Micro(b) = block else { return }
+    let .Some(.Micro(signature)) = b.justification else { fail .MissingJustification }
+    if !albatross_light.curve25519.ed25519_verify(key, signature, b.hash().bytes) { fail .InvalidJustification }
+}
+
+/// Checks that the voters agreed to a macro block or skip block; other blocks need no votes. Returns
+/// those that an election block elects. `entropy` is that of a skip block's seed.
+/// = `Block::verify_validators`
+priv fn verify_votes(
+    verifier: albatross_light.bls.Verifier, mut voters: Voters,
+    block: albatross_light.block.Block, entropy: Option<[u8; 32]>,
+) -> Option<Voters> fails { albatross_light.block.BlockError } {
+    match block {
+        .Macro(b) => {
+            let .Some(proof) = b.justification else { fail .InvalidJustification }
+            if !have_signed(verifier, mut voters, proof.sig, { => b.header().precommit_hash(proof.round) }) {
+                fail .InvalidJustification
+            }
+        }
+        .Micro(b) => {
+            let .Some(.Skip(sig)) = b.justification else { return .None }
+            let .Some(random) = entropy else { fail .InvalidSkipBlockProof }
+            if !have_signed(verifier, mut voters, sig, { => b.header().skip_hash(random) }) {
+                fail .InvalidSkipBlockProof
+            }
+        }
+    }
+    // Last, because it can take two seconds.
+    elected_voters(block, voters)?
+}
+
+/// Whether enough of the voters signed `message`, which is only made if there are enough votes.
+/// See `TendermintProof::verify` and `SkipBlockProof::verify`.
+priv fn have_signed(
+    verifier: albatross_light.bls.Verifier, mut voters: Voters,
+    sig: albatross_light.block.MultiSignature, message: () -> [u8; 32],
+) -> bool {
+    let .Some(votes) = sig.votes(voters.validators) else { return false }
+    // Upstream decodes the signature last, but that is cheaper than decoding a single key.
+    let .Some(signature) = albatross_light.bls.decode_signature(sig.signature) else { return false }
+    let sum = albatross_light.bls.no_keys()
+    for band in 0..votes.len() {
+        if votes[band] == 0 { continue }
+        let key = VotingKey { bytes: voters.validators.view_of()[band].voting_key }
+        if !voters.keys.contains(key) {
+            let .Some(decoded) = albatross_light.bls.decode_public_key(key.bytes) else { return false }
+            voters.keys.insert(key, decoded)
+        }
+        if voters.keys.get_view(key) is .Some(decoded) {
+            sum = albatross_light.bls.add_key(sum, decoded, votes[band])
+        }
+    }
+    verifier.verify_hash(sum, message(), signature)
+}
+
+/// The voters that an election block elects, or `None` for any other block. Decodes all their voting
+/// keys, except for those that the present voters have as well. = `Block::verify_voting_keys`
+priv fn elected_voters(block: albatross_light.block.Block, voters: Voters) -> Option<Voters>
+    fails { albatross_light.block.BlockError }
+{
+    let .Macro(b) = block else { return .None }
+    let .Some(validators) = b.header().validators else { return .None }
+    let keys: Map<VotingKey, albatross_light.bls.PublicKey> = Map.with_capacity(validators.view_of().len())
+    for v in validators.view_of() {
+        let key = VotingKey { bytes: v.voting_key }
+        if keys.contains(key) { continue }
+        let known = voters.keys.get_cloned(key)
+        if known.is_none() { known = albatross_light.bls.decode_public_key(key.bytes) }
+        let .Some(decoded) = known else { fail .InvalidValidators }
+        keys.insert(key, decoded)
+    }
+    .Some(Voters { validators: validators.clone(), keys })
+}

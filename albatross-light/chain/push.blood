@@ -1,0 +1,76 @@
+/// Taking in blocks one after the other. See `light-blockchain/src/push.rs`.
+namespace albatross_light.chain
+
+/// Adds a block whose parent is stored, once all the signatures and rules that a light client can
+/// check are fine. This is how a client that is up to date follows the chain.
+///
+/// Like the other ways to push blocks, this drops the block's body: light clients don't need it.
+pub fn Blockchain.push(mut chain: Blockchain, move block: albatross_light.block.Block) -> Pushed
+    needs { std.sys.Clock }
+    fails { PushError }
+{
+    if block.block_number() <= chain.macro_head().header().block_number { return unchanged(.Ignored) }
+    let hash = block.hash()
+    if chain.store.infos.contains(hash) { return unchanged(.Known) }
+    let .Some(parent) = chain.store.infos.get_view(block.parent_hash()) else { fail .Orphan }
+
+    let new = without_body(block)
+    let latest = latest_timestamp()
+    let owner = verify_proposal(chain, new, parent, latest) catch { e => fail .InvalidBlock(e) }
+    let entropy = if new.is_skip() { parent.entropy } else { albatross_light.curve25519.seed_entropy(new.seed()) }
+    let elected = verify_votes(chain.verifier, mut chain.voters, new, entropy) catch { e => fail .InvalidBlock(e) }
+
+    let events: Vec<Event> = []
+    if find_fork(chain.store, new, entropy, owner) is .Some(proof) { events.push(.Fork(proof)) }
+    let order = order_chains(chain.store, stored(chain.store, chain.head).block, new, parent)
+    // Upstream compares the versions too late in a rebranch and so never reports an upgrade there.
+    let upgrade = order is .Extend && new.version() > chain.head().version()
+    put(mut chain.store, ChainInfo { block: new, on_main_chain: false, main_chain_successor: .None, entropy })
+    if order is .Inferior || order is .Unknown {
+        events.push(.Stored(hash))
+        return Pushed { result: if order is .Unknown { .Forked } else { .Ignored }, events }
+    }
+
+    let (reverted, adopted) = switch_main_chain(mut chain.store, chain.head, hash)
+    chain.head = hash
+    events.push(if order is .Extend { .Extended(hash) } else { .Rebranched { reverted, adopted } })
+    if chain.head().is_macro() { finish_batch(mut chain, elected, upgrade, mut events) }
+    Pushed { result: if order is .Extend { .Extended } else { .Rebranched }, events }
+}
+
+priv fn unchanged(result: PushResult) -> Pushed { Pushed { result, events: [] } }
+
+/// Nothing below needs bodies. A header only names the hash of its block's body.
+priv fn without_body(move block: albatross_light.block.Block) -> albatross_light.block.Block {
+    match move block {
+        .Macro(m) => {
+            m.body = .None
+            .Macro(m)
+        }
+        .Micro(m) => .Micro(m)
+    }
+}
+
+/// The latest time that a new block may claim, in milliseconds since 1970.
+pub fn latest_timestamp() -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    (if now > 0 { now.to_u64() / 1_000_000 } else { 0 }) + albatross_light.block.TIMESTAMP_MAX_DRIFT
+}
+
+/// Makes the head, a macro block, the last block of its batch. `elected` are the voters it elects if
+/// it is an election block, and then `upgrade` says whether to report a new protocol version.
+priv fn finish_batch(mut chain: Blockchain, move elected: Option<Voters>, upgrade: bool, mut events: Vec<Event>) {
+    let hash = chain.head
+    let version = chain.head().version()
+    clear_old_blocks(mut chain.store, chain.policy, chain.head().block_number())
+    chain.macro_head = hash
+    match move elected {
+        .Some(voters) => {
+            chain.election_head = hash
+            chain.voters = voters
+            if upgrade { events.push(.ProtocolUpgrade { hash, version }) }
+            events.push(.EpochFinalized(hash))
+        }
+        .None => events.push(.Finalized(hash))
+    }
+}

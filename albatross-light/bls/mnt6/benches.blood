@@ -1,0 +1,50 @@
+namespace albatross_light.bls.mnt6
+
+/// Times a product in `Fq`, the operation that everything else is made of.
+pub fn bench_fq_mul(mut b: std.perf.Bencher) -> u64 {
+    let x = G2_GENERATOR.x.c0
+    let k = G2_GENERATOR.y.c0
+    while b.step() { x = x.mul(k) }
+    x.limbs[0]
+}
+
+/// Times a square in `Fq`.
+pub fn bench_fq_sqr(mut b: std.perf.Bencher) -> u64 {
+    let x = G2_GENERATOR.x.c0
+    while b.step() { x = x.sqr() }
+    x.limbs[0]
+}
+
+/// Times a product in `Fq3`.
+pub fn bench_fq3_mul(mut b: std.perf.Bencher) -> u64 {
+    let x = G2_GENERATOR.x
+    while b.step() { x = x.mul(G2_GENERATOR.y) }
+    x.c0.limbs[0]
+}
+
+/// Times a product in `Fq6`.
+pub fn bench_fq6_mul(mut b: std.perf.Bencher) -> u64 {
+    let x = Fq6 { c0: G2_GENERATOR.x, c1: G2_GENERATOR.y }
+    let y = x
+    while b.step() { x = x.mul(y) }
+    x.c0.c0.limbs[0]
+}
+
+/// Times a square root in `Fq3`, the larger part of decompressing a public key but for the
+/// check that it is in G2.
+pub fn bench_fq3_sqrt(mut b: std.perf.Bencher) -> u64 {
+    let x = G2_GENERATOR.x
+    let n: u64 = 0
+    while b.step() {
+        if x.sqrt() is .Some(r) { n ^= r.c0.limbs[0] }
+        x = x.add(G2_GENERATOR.y)
+    }
+    n
+}
+
+/// Times the final exponentiation of a pairing.
+pub fn bench_final_exponentiation(mut b: std.perf.Bencher) -> u64 {
+    let x = Fq6 { c0: G2_GENERATOR.x, c1: G2_GENERATOR.y }
+    while b.step() { x = final_exponentiation(x) }
+    x.c0.c0.limbs[0]
+}

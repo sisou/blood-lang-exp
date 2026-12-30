@@ -2,4 +2,6 @@
 Package {
     name: "albatross-light"
     version: "0.1.0"
+    entry: "albatross_light.cli.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
 }

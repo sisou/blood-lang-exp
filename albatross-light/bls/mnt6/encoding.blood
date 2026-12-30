@@ -1,0 +1,45 @@
+namespace albatross_light.bls.mnt6
+
+/// What the two top bits of a compressed point say: `SWFlags` in
+/// `ark-ec/src/models/short_weierstrass/serialization_flags.rs`.
+@derive(Copy)
+priv enum Flags { SmallerY, LargerY, Infinity }
+
+/// Reads and clears the flags in the last byte. Both bits together are invalid.
+priv fn take_flags(mut last: u8) -> Option<Flags> {
+    let bits = last >> 6
+    last &= 0x3f
+    match bits {
+        0 => .Some(.SmallerY)
+        1 => .Some(.Infinity)
+        2 => .Some(.LargerY)
+        _ => .None
+    }
+}
+
+/// Decodes a compressed point of G1: `x`, little-endian, with flags in its two top bits.
+///
+/// As upstream, `x` has to be below the modulus even if the flags say infinity, but is then
+/// ignored. See `deserialize_with_mode` in `ark-ec/src/models/short_weierstrass/mod.rs`.
+pub fn decode_g1(bytes: [u8; 95]) -> Option<Point<Fq>> {
+    let raw = bytes
+    let .Some(flags) = take_flags(mut raw[94]) else { return .None }
+    let .Some(x) = Fq.from_bytes(raw) else { return .None }
+    if flags is .Infinity { return .Some(Point.infinity<Fq>()) }
+    let .Some(p) = Affine.from_x(x, flags is .LargerY) else { return .None }
+    .Some(p.to_point())
+}
+
+/// Decodes a compressed point of G2: the three coefficients of `x` in turn, with flags in the
+/// two top bits of the last. Refuses points of the curve that are outside G2.
+pub fn decode_g2(bytes: [u8; 285]) -> Option<Point<Fq3>> {
+    let raw = bytes
+    let .Some(flags) = take_flags(mut raw[284]) else { return .None }
+    let .Some(c0) = Fq.from_bytes(raw[0..95]) else { return .None }
+    let .Some(c1) = Fq.from_bytes(raw[95..190]) else { return .None }
+    let .Some(c2) = Fq.from_bytes(raw[190..285]) else { return .None }
+    if flags is .Infinity { return .Some(Point.infinity<Fq3>()) }
+    let .Some(p) = Affine.from_x(Fq3 { c0, c1, c2 }, flags is .LargerY) else { return .None }
+    if !is_in_g2(p) { return .None }
+    .Some(p.to_point())
+}

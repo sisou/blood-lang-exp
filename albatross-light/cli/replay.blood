@@ -1,0 +1,144 @@
+/// The command `replay`.
+namespace albatross_light.cli
+
+/// How the replay of one or several recordings went.
+@derive(Copy)
+priv struct Tally {
+    /// Steps that were replayed.
+    steps: u64 = 0
+    /// Those of them that did not go as upstream.
+    different: u64 = 0
+    /// Steps with questions about the chain, and how many questions they have.
+    skipped: u64 = 0
+    questions: u64 = 0
+    /// The time that the chain took.
+    ns: u64 = 0
+}
+
+/// Replays recordings one after the other. Returns the exit status.
+priv fn replay_files(files: Vec<cli.RawOperand>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let total = Tally {}
+    let replayed: u64 = 0
+    for file in files {
+        let (recording, chain) = open_recording(file) catch {
+            Unusable { reason } => {
+                complain("${title(file)}: $reason")
+                continue
+            }
+        }
+        if replayed > 0 { std.sys.Stdio.write_out("\n")? }
+        let done = replay_recording(title(file), recording, mut chain)?
+        replayed += 1
+        total.steps += done.steps
+        total.different += done.different
+        total.skipped += done.skipped
+        total.questions += done.questions
+        total.ns += done.ns
+    }
+    if replayed > 1 { std.sys.Stdio.write_out("\n${summary("$replayed of ${files.len()} recordings", total)}")? }
+    if replayed == files.len() && total.different == 0 { 0 } else { 1 }
+}
+
+/// The recording in a file and the chain that it starts with.
+priv fn open_recording(file: cli.RawOperand) -> (albatross_light.replay.Recording, albatross_light.chain.Blockchain)
+    needs { std.sys.Stdio, std.sys.Fs }
+    fails { Unusable }
+{
+    let input = read_input(file)?
+    try {
+        let recording = albatross_light.replay.Recording.read(input)?
+        let chain = recording.start()?
+        (recording, chain)
+    } catch {
+        albatross_light.replay.BadRecording { reason } => {
+            fail Unusable { reason: "not a recording: ${std.text.escape_term_hazards(reason)}" }
+        }
+    }
+}
+
+/// Replays a recording and prints a line for each step.
+priv fn replay_recording(
+    title: str, recording: albatross_light.replay.Recording, mut chain: albatross_light.chain.Blockchain,
+) -> Tally
+    needs { std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let name = std.text.escape_term_hazards(recording.name)
+    let clock = std.time.format_rfc3339(recording.clock)
+    std.sys.Stdio.write_out("$title: \"$name\" on ${recording.network.name()}, clock at $clock\n$HEADING")?
+    let done = Tally {}
+    for step in recording.steps {
+        let number = done.steps + done.skipped + 1
+        let line = match step {
+            .Queries(queries) => {
+                done.skipped += 1
+                done.questions += queries.len()
+                "${pad_start("$number", 5)}  query            ${count_of(queries.len(), "question")} skipped\n"
+            }
+            .Change(change) => {
+                let start = std.sys.Clock.now()
+                let outcome = change.run(mut chain, recording.clock)
+                done.ns += std.sys.Clock.now() - start
+                done.steps += 1
+                if outcome != change.expected { done.different += 1 }
+                step_line(number, change, outcome, chain.head().block_number())
+            }
+        }
+        std.sys.Stdio.write_out(line)?
+    }
+    std.sys.Stdio.write_out(summary(title, done))?
+    done
+}
+
+priv const HEADING: str = " step  op       height  result                         head           upstream  note\n"
+
+/// The line about a step and, if it did not go as upstream, what was different. `head` is the number
+/// of the head after the step.
+priv fn step_line(
+    number: u64, change: albatross_light.replay.Change, outcome: albatross_light.replay.Outcome, head: u32,
+) -> str {
+    let op = match change.op { .Push => "push", .PushMacro => "macro", .PushPicoElection => "pico", .Reset => "reset" }
+    let block = try albatross_light.block.Block.decode(change.block)
+    let height = if block is .Ok(b) { "${b.block_number()}" } else { "-" }
+    // The names of errors say enough without the `InvalidBlock` around them.
+    let result = outcome.result.replace("InvalidBlock(", "").replace(")", "")
+    let same = outcome == change.expected
+    let line = "${pad_start("$number", 5)}  ${pad_end(op, 5)}  ${pad_start(height, 8)}  ${pad_end(result, 25)}"
+    line.push("  ${pad_start("$head", 8)} ${outcome.head.to_hex()[..8]}  ${if same { "same    " } else { "DIFFERS " }}")
+    line.push("  ${std.text.escape_term_hazards(change.note)}")
+    line = "${line.trim_end()}\n"
+    if !same { line.push(differences(outcome, change.expected)) }
+    line
+}
+
+/// What is different, with the replay's value above upstream's.
+priv fn differences(ours: albatross_light.replay.Outcome, upstream: albatross_light.replay.Outcome) -> str {
+    let out: str = ""
+    push_difference(mut out, "result", ours.result, upstream.result)
+    for i in 0..std.num.max(ours.events.len(), upstream.events.len()) {
+        let event = ours.events.get_cloned(i) ?? "none"
+        push_difference(mut out, "event ${i + 1}", event, upstream.events.get_cloned(i) ?? "none")
+    }
+    push_difference(mut out, "head", ours.head.to_hex(), upstream.head.to_hex())
+    push_difference(mut out, "macro head", ours.macro_head.to_hex(), upstream.macro_head.to_hex())
+    push_difference(mut out, "election head", ours.election_head.to_hex(), upstream.election_head.to_hex())
+    out
+}
+
+priv fn push_difference(mut out: str, what: str, ours: str, upstream: str) {
+    if ours == upstream { return }
+    out.push("${pad_start(what, 22)}  ${std.text.escape_term_hazards(ours)}\n")
+    out.push("${pad_start("upstream", 22)}  ${std.text.escape_term_hazards(upstream)}\n")
+}
+
+priv fn summary(what: str, tally: Tally) -> str {
+    let verdict = if tally.different == 0 { "all as upstream" } else { "${tally.different} NOT as upstream" }
+    let seconds = std.text.fmt_f64_fixed(tally.ns.to_f64() / 1_000_000_000.0, 2)
+    let skipped = "${count_of(tally.questions, "question")} in ${count_of(tally.skipped, "step")} skipped"
+    "$what: ${count_of(tally.steps, "step")} replayed in $seconds s, $verdict; $skipped\n"
+}
+
+priv fn count_of(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }

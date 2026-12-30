@@ -1,0 +1,51 @@
+/// Helpers for the tests in this folder.
+namespace albatross_light.chain
+
+/// The time in all recordings, in milliseconds.
+priv const RECORDED_AT: i64 = 1_800_000_000_000
+
+/// The recording in `fixtures/chain_NAME.json`.
+priv fn recording_of(name: str) -> albatross_light.replay.Recording
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording }
+{
+    let json = albatross_light.testkit.load("chain_$name.json")?
+    albatross_light.replay.Recording.read(json)?
+}
+
+/// The start of a recording: a chain with only its genesis, and the blocks of the first `count`
+/// pushes, whatever became of them.
+priv fn opening(name: str, count: u64) -> (Blockchain, Vec<albatross_light.block.Block>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
+{
+    let recording = recording_of(name)?
+    let blocks: Vec<albatross_light.block.Block> = []
+    for step in recording.steps {
+        if blocks.len() < count && step is .Change(change) && change.op != .Reset {
+            blocks.push(albatross_light.block.Block.decode(change.block)?)
+        }
+    }
+    (recording.start()?, blocks)
+}
+
+/// What a push led to, in upstream's notation.
+priv fn outcome(pushed: Result<Pushed, PushError>) -> str {
+    match pushed { .Ok(p) => p.result.name(), .Err(e) => e.name() }
+}
+
+/// The macro block in `block`.
+priv fn macro_in(block: albatross_light.block.Block) -> albatross_light.block.MacroBlock fails { std.NotFound } {
+    let .Some(m) = block.as_macro() else { fail std.NotFound {} }
+    m.to_owned()
+}
+
+/// The micro block in `block` with another number. Its signature is no longer valid.
+priv fn renumbered(block: albatross_light.block.Block, number: u32) -> albatross_light.block.Block
+    fails { std.NotFound }
+{
+    let .Micro(m) = block else { fail std.NotFound {} }
+    let header = m.header().to_owned()
+    header.block_number = number
+    .Micro(albatross_light.block.MicroBlock.new(header, m.justification.clone()))
+}

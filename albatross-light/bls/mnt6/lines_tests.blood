@@ -1,0 +1,14 @@
+namespace albatross_light.bls.mnt6
+
+test "kept lines have the values that the loop computes" {
+    let lines = lines_of(G2_GENERATOR)
+    // The formulas hold for any coordinates, not only for those of a point of G1.
+    let p = Affine { x: G2_GENERATOR.y.c0, y: G2_GENERATOR.y.c1 }
+    let i: u64 = 0
+    each_line(G2_GENERATOR, p) { value, _ =>
+        // They differ by a factor in `Fq3`.
+        assert value.c0.scale(p.y) == value_at(lines[i], p).c0.mul(value.c1)
+        i += 1
+    }
+    assert i == lines.len() && i == 499
+}

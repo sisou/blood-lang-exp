@@ -1,0 +1,95 @@
+/// The blocks that a light client keeps: those of the current batch and, for its users, some older
+/// ones. See `light-blockchain/src/chain_store.rs`.
+namespace albatross_light.chain
+
+/// A block and its place in the chain.
+pub struct ChainInfo {
+    /// The block without its body. A macro block keeps its justification, which upstream only has for
+    /// the macro head and the election head.
+    pub block: albatross_light.block.Block
+    pub on_main_chain: bool
+    /// The next block on the main chain. There is none if the next one came from `push_macro` or
+    /// `push_pico_election`, because there may be blocks in between.
+    pub main_chain_successor: Option<albatross_light.block.BlockHash>
+    /// `seed_entropy` of the block's seed, which its successors need several times.
+    priv entropy: Option<[u8; 32]>
+}
+
+/// Only blocks that passed all checks get in, and `clear_old_blocks` limits how long they stay.
+/// What is left is a proposer who signs many blocks for their slot, as upstream.
+priv struct ChainStore {
+    infos: Map<albatross_light.block.BlockHash, ChainInfo>
+    /// The blocks at each height, in the order in which they came.
+    heights: Map<u32, Vec<albatross_light.block.BlockHash>>
+}
+
+/// A store with nothing but a block that starts the main chain.
+priv fn new_store(move first: ChainInfo) -> ChainStore {
+    let store = ChainStore { infos: Map.new(), heights: Map.new() }
+    put(mut store, first)
+    store
+}
+
+/// The block at a height that is on the main chain. = `ChainStore::get_chain_info_at`
+priv fn info_at(store: ChainStore, number: u32) -> Option<view ChainInfo> {
+    let .Some(hashes) = store.heights.get_view(number) else { return .None }
+    for hash in hashes {
+        if store.infos.get_view(hash) is .Some(info) && info.on_main_chain { return .Some(info) }
+    }
+    .None
+}
+
+/// Adds a block that is not in the store yet. = `ChainStore::put_chain_info`
+priv fn put(mut store: ChainStore, move info: ChainInfo) {
+    let hash = info.block.hash()
+    store.heights.push_entry(info.block.block_number(), hash)
+    store.infos.insert(hash, info)
+}
+
+/// Forgets blocks from more than a batch before `current`, but keeps election blocks for an epoch.
+/// The last macro block and the last election block always stay. = `ChainStore::clear_old_blocks`
+priv fn clear_old_blocks(mut store: ChainStore, policy: albatross_light.block.Policy, current: u32) {
+    store.heights.retain { number, _ => is_recent(policy, number, current) }
+    store.infos.retain { _, info => is_recent(policy, info.block.block_number(), current) }
+}
+
+priv fn is_recent(policy: albatross_light.block.Policy, number: u32, current: u32) -> bool {
+    let age = if policy.is_election_block_at(number) { policy.blocks_per_epoch() } else { policy.blocks_per_batch() }
+    number.to_u64() + age.to_u64() >= current.to_u64()
+}
+
+/// Makes a stored block the end of the main chain, which ended with `head` before. Returns the
+/// blocks that left the main chain and those that joined it, both from the lowest one up.
+priv fn switch_main_chain(
+    mut store: ChainStore, head: albatross_light.block.BlockHash, new_head: albatross_light.block.BlockHash,
+) -> (Vec<albatross_light.block.BlockHash>, Vec<albatross_light.block.BlockHash>) {
+    let adopted: Vec<albatross_light.block.BlockHash> = []
+    let ancestor = new_head
+    while store.infos.get_view(ancestor) is .Some(info) && !info.on_main_chain {
+        adopted.push(ancestor)
+        ancestor = info.block.parent_hash()
+    }
+    adopted.reverse()
+    let reverted: Vec<albatross_light.block.BlockHash> = []
+    let last = head
+    while last != ancestor && store.infos.get_view(last) is .Some(info) {
+        reverted.push(last)
+        last = info.block.parent_hash()
+    }
+    reverted.reverse()
+
+    for hash in reverted { place(mut store, hash, false, .None) }
+    place(mut store, ancestor, true, adopted.get_cloned(0))
+    for i in 0..adopted.len() { place(mut store, adopted[i], true, adopted.get_cloned(i + 1)) }
+    (reverted, adopted)
+}
+
+priv fn place(
+    mut store: ChainStore, hash: albatross_light.block.BlockHash,
+    on_main_chain: bool, successor: Option<albatross_light.block.BlockHash>,
+) {
+    let _ = store.infos.modify(hash) { info =>
+        info.on_main_chain = on_main_chain
+        info.main_chain_successor = successor
+    }
+}

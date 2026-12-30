@@ -1,0 +1,190 @@
+namespace albatross_light.cli
+
+test "genesis blocks are shown" {
+    provide { Sandbox } {
+        let ran = run(["genesis", "unit"])?
+        assert ran.status == 0 && ran.err == ""
+        assert ran.out == """
+            genesis block of UnitAlbatross
+
+            number            200
+            hash              4f8f18fcfe98ccacee0745b6aa69365cd28c836f962d577de57f04aa17fe54a1
+            version           1
+            time              2021-10-30T08:04:20Z
+            checkpoint        none
+            validators        1
+
+            band    slots  count  address
+               0    0-511    512  NQ20 TSB0 DFSM UH9C 15GQ GAGJ TTE4 D3MA 859E
+
+            """
+
+        // The main network is what you get without asking for one. The addresses and slots are from
+        // `genesis/src/genesis/main-albatross.toml`.
+        let main_network = run(["genesis"])?
+        assert main_network.out == run(["genesis", "main"])?.out
+        for line in [
+            "number            3456000",
+            "checkpoint        67953600 f4cb12d4d526bcc70d2d7a3565bc3aad41e85814ef60e5eee479ee6ed348bd0d",
+            "   0      0-6      7  NQ26 0000 0000 02A5 YAK7 4QNF 9MH0 TE2B GVRU",
+            "  29  486-511     26  NQ96 X97C 94M1 6MV3 KJ0G JA5U 6VB4 6Y63 EUH4",
+        ] {
+            assert main_network.out.contains("$line\n")
+        }
+        let test_network = run(["genesis", "test"])?.out
+        assert test_network.starts_with("genesis block of TestAlbatross\n")
+        assert test_network.contains("\nvalidators        14\n")
+    }
+}
+
+test "blocks are shown from bytes, hex and standard input" {
+    let genesis = provide { std.sys.SystemFs } { albatross_light.testkit.load("genesis_unit.dat")? }
+    let hex = std.enc.hex_str(genesis)
+    provide { Sandbox } {
+        std.sys.Fs.write("block.dat", genesis)?
+        std.sys.write_text("block.hex", " ${hex.replace("a", "A").replace("00", "0 0\r\n\t")}")?
+        let ran = run(["block", "block.dat"])?
+        assert ran.status == 0 && ran.err == ""
+        assert run(["block", "block.hex"])?.out == ran.out
+        std.sys.Stdio.Capture.feed(genesis)
+        assert run(["block", "-"])?.out == ran.out
+        assert ran.out == """
+            election block of UnitAlbatross
+
+            number            200 (epoch 0, batch 0)
+            hash              4f8f18fcfe98ccacee0745b6aa69365cd28c836f962d577de57f04aa17fe54a1
+            version           1
+            time              2021-10-30T08:04:20Z
+            parent            d7b808129639b27cfc6c3245111db37ba85099496c66ffcb14a6754eb5a1007f
+            parent election   264aaf8a4f9828a76c550635da078eb466306a189fcc03710bee9f649c869d12
+            interlink hashes  0
+            round             0
+            seed              e8c7f2f3935da9ca39419aa7d2cc90817245f75e58cc543f2b9478766308e8a5
+                              08633d7b5d08eea96770d55fe74c66660bff9f05f84c07f6b4760077ec0cab0a
+                              7b9b619db44f847f725d953d5856217b9b1caff25f4434b41c87cfe61f512904
+            extra data        000000eb28b27aa0
+            state root        6dd08f34183d089f3e95917e05ebdc11983aa6f433d99332af0cb74b0e299da2
+            body root         4f3ac8d1e747d2f46da2fef81f51cad8be2664acec4b30926083d11b7c811c6c
+            diff root         03170a2e7597b7b7e3d84c05391d139a62b157e78786d8c082f29dcf4c111314
+            history root      0000000000000000000000000000000000000000000000000000000000000000
+            punished slots    0
+            validators        1
+            rewards           0
+            justification     none
+            checks            failed: InvalidTimestamp
+
+            band    slots  count  address
+               0    0-511    512  NQ20 TSB0 DFSM UH9C 15GQ GAGJ TTE4 D3MA 859E
+
+            """
+        // The clock of the test is the only thing wrong with the block.
+        let block = read_block(genesis) catch { _ => fail std.NotFound {} }
+        let page = block_page(block, block.timestamp())
+        assert page.contains("\nchecks            passed, but signatures need the chain\n")
+    }
+}
+
+/// The page of a block in `fixtures/blocks.json`, with the clock at the time of the block.
+priv fn page_of(cases: std.json.Cursor, index: u64) -> str fails { std.json.Bad, std.Malformed, Unusable } {
+    let block = read_block(std.enc.hex_decode_vec(cases.index(index)?.field("bytes")?.as_str()?)?)?
+    block_page(block, block.timestamp())
+}
+
+test "every kind of block is told apart" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("blocks.json")?
+        let cases = std.json.Cursor.new(raw).field("blocks")?
+        let number: u64 = 0
+        let rest = cases
+        while rest.next_elem()? is .Some(case) {
+            let page = page_of(cases, number)?
+            assert page.contains("\nhash              ${case.field("hash")?.as_str()?}\n")
+            assert page.contains("\nnumber            ${case.field("number")?.as_u64()?} (epoch ")
+            let kind = if case.field("type")?.as_str()? == "macro" {
+                if case.field("number")?.as_u64()? == 232 { "checkpoint block" } else { "election block" }
+            } else if case.field("skip")?.as_bool()? { "skip block" } else { "micro block" }
+            assert page.starts_with("$kind of UnitAlbatross\n")
+            number += 1
+        }
+        assert number == 18
+        assert page_of(cases, 1)?.contains("\njustification     signature of the proposer\n")
+        assert page_of(cases, 3)?.contains("\njustification     signature of 503 of 512 slots to skip the proposer\n")
+        assert page_of(cases, 4)?.contains("\njustification     signature of 455 of 512 slots in round 300\n")
+        assert page_of(cases, 4)?.contains("\ninterlink hashes  none\n")
+        assert page_of(cases, 6)?.contains("\npunished slots    32\nvalidators        none\nrewards           3\n")
+    }
+}
+
+/// Blocks with everything that a decoded block can get wrong.
+test "blocks that make no sense are shown, too" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("blocks.json")?
+        let mutated = std.json.Cursor.new(raw).field("mutated")?
+        let shown: u64 = 0
+        let refused: u64 = 0
+        while mutated.next_elem()? is .Some(case) {
+            let bytes = std.enc.hex_decode_vec(case.field("bytes")?.as_str()?)?
+            match try read_block(bytes) {
+                .Ok(block) => {
+                    assert block_page(block, std.u64.MAX).contains(block.hash().to_hex())
+                    shown += 1
+                }
+                .Err(e) => {
+                    assert e.reason.starts_with("not a block: ")
+                    refused += 1
+                }
+            }
+        }
+        assert shown + refused == 870 && shown > 100 && refused > 100
+    }
+}
+
+test "numbers at the end of their range can be shown" {
+    let .Some(genesis) = albatross_light.block.genesis_block(.UnitAlbatross) else { fail std.NotFound {} }
+    let header = genesis.header().to_owned()
+    header.block_number = 4_294_967_295
+    header.version = 65_535
+    header.round = 4_294_967_295
+    header.timestamp = std.u64.MAX
+    header.extra_data = Vec.filled(33, 7)
+    let page = block_page(.Macro(albatross_light.block.MacroBlock.new(header, .None, .None)), 0)
+    assert page.starts_with("checkpoint block") && page.contains("\nnumber            4294967295 (epoch ")
+    assert page.contains("\ntime              18446744073709551615 ms after 1970\n")
+    assert page.contains("\nextra data        33 bytes\n") && page.contains("\nrewards           no body\n")
+}
+
+test "what is not a block is refused" {
+    let genesis = provide { std.sys.SystemFs } { albatross_light.testkit.load("genesis_unit.dat")? }
+    provide { Sandbox } {
+        for (content, reason) in [
+            ("", "not a block: it is empty"),
+            (" \n", "not a block: it stops in the middle of a value"),
+            ("hello", "not a block: it is neither the bytes of one nor whole bytes in hex"),
+            ("000", "not a block: it is neither the bytes of one nor whole bytes in hex"),
+            ("02", "not a block: it has a kind of block or justification that does not exist"),
+            ("0009", "not a block: it is from an unknown network"),
+            ("${std.enc.hex_str(genesis)}00", "not a block: it goes on after the end of the block"),
+        ] {
+            std.sys.write_text("file", content)?
+            let ran = run(["block", "file"])?
+            assert ran.status == 1 && ran.out == ""
+            assert ran.err == "albatross-light: file: $reason\n"
+        }
+        // Bytes that are not even text.
+        std.sys.Fs.write("file", [0xff, 0xfe, 0x00])?
+        assert run(["block", "file"])?.err.contains("neither the bytes of one nor whole bytes in hex")
+
+        std.sys.Fs.make_dir_all("folder")?
+        assert run(["block", "folder"])?.err == "albatross-light: folder: Is a directory\n"
+        let missing = run(["block", "nowhere"])?
+        assert missing.status == 1 && missing.err == "albatross-light: nowhere: No such file or directory\n"
+    }
+}
+
+test "a block that was cut short is refused wherever the cut is" {
+    let genesis = provide { std.sys.SystemFs } { albatross_light.testkit.load("genesis_unit.dat")? }
+    for len in 1..genesis.len() {
+        assert (try read_block(genesis[..len])) is .Err(e)
+            && e.reason == "not a block: it stops in the middle of a value"
+    }
+}
