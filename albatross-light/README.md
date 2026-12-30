@@ -77,7 +77,7 @@ Upstream's Rust code is the reference. The code in [`oracle/`](oracle/) runs it 
 
 During development the port was also compared with upstream on random chains (more than 400,000 pushed blocks) and on random input for each layer. The only differences were the intended ones below. That comparison is not part of this folder.
 
-The client as a whole is tested in a simulated network whose nodes go away, fall silent or send false blocks. It has also followed local networks of upstream's own nodes for hours, through broken connections, slow lines and validator elections. **It hasn't been tried on the public networks yet.**
+The client as a whole is tested in a simulated network whose nodes go away, fall silent or send false blocks. It has also followed local networks of upstream's own nodes for hours, through broken connections, slow lines and validator elections. It has followed Nimiq's public test network too. **It hasn't been tried on the main network yet.**
 
 ### Blocks of the real network
 
