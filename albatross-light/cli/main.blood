@@ -1,15 +1,21 @@
-/// The command line program: genesis blocks, encoded blocks and recorded chains on the terminal.
+/// The command line program: a network that is followed live, genesis blocks, encoded blocks and recorded chains.
 namespace albatross_light.cli
 
-/// Look at blocks and chains of Nimiq's Albatross protocol the way a light client does.
+/// Follow the chain of Nimiq's Albatross protocol the way a light client does.
 @derive(cli.Command)
 @cli.Command(name: "albatross-light", after_help: """
 In the output of replay, a macro step jumps ahead to a macro block and a pico step to a trusted
 election block. A step is the same as upstream if the result, the events and the heads are.
 
-Exit status: 0 if all went well, 1 if a file is no good or a replay differs, 2 for wrong arguments.
+sync runs until it is ended with Ctrl-C. Its times are in UTC. Blocks up to the last final one can't be
+replaced any more, later ones can.
+
+Exit status: 0 if all went well, 1 if a file is no good, a replay differs, a chain can't be followed or
+sync --once is ended too early, 2 for wrong arguments.
 """)
 priv enum Args {
+    /// Connect to a network and follow its chain
+    Sync(Follow)
     /// Show the genesis block that a client of a network starts from
     Genesis {
         @cli.Command(positional: true, default: "main", help: "The network")
@@ -33,15 +39,25 @@ priv enum Args {
 @derive(Copy, cli.Value)
 priv enum Network { Main, Test, Unit }
 
-/// The program.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    cli.run_as<Args>("", "") { args => perform(args) }
+priv fn network_id(network: Network) -> albatross_light.block.NetworkId {
+    match network { .Main => .MainAlbatross, .Test => .TestAlbatross, .Unit => .UnitAlbatross }
 }
 
+/// The program.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, albatross_light.transport.Names.Threaded } {
+        cli.run_as<Args>("", "") { args => perform(args) }
+    }
+}
+
+/// What the commands need from the system.
+priv bundle System = { std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Process, albatross_light.transport.Services }
+
 /// Does what the arguments say. Returns the exit status.
-priv fn perform(args: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+priv fn perform(args: Args) -> u8 needs { System } {
     try {
         match args {
+            .Sync(plan) => follow(plan)?,
             .Genesis(network) => show_genesis(network)?,
             .Block(file) => show_block(file)?,
             .Replay { first, more } => {
@@ -52,7 +68,7 @@ priv fn perform(args: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clo
         }
     } catch {
         std.sys.IoError { kind, .. } => {
-            complain("cannot write: ${kind.message()}")
+            complain("cannot go on: ${kind.message()}")
             1
         }
     }

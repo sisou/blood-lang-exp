@@ -1,0 +1,98 @@
+/// Helpers for the tests in this folder: a client among played nodes.
+namespace albatross_light.client
+
+/// Changes the node with this number.
+priv fn change_node(number: u8, change: (mut albatross_light.testkit.Host) -> ())
+    needs { albatross_light.testkit.Town }
+{
+    albatross_light.testkit.Town.change { mut w => change(mut w.hosts[number.to_u64() - 1]) }
+}
+
+/// The node with this number, after it has done all that is due.
+priv fn look_at(number: u8) -> albatross_light.testkit.Host needs { albatross_light.testkit.Town } {
+    let found: Vec<albatross_light.testkit.Host> = []
+    change_node(number) { mut host => found.push(host.clone()) }
+    found[0].clone()
+}
+
+/// The address of the node with this number.
+priv fn local(number: u8) -> albatross_light.transport.Address {
+    albatross_light.transport.Address { host: "127.0.0.1", port: 9000 + number.to_u16(), secure: false }
+}
+
+/// The block with this number.
+priv fn block_of(number: u32) -> albatross_light.block.Block needs { albatross_light.testkit.Town } {
+    let found: Vec<albatross_light.block.Block> = []
+    albatross_light.testkit.Town.change { mut w =>
+        found.push(w.blocks[(number - w.blocks[0].block_number()).to_u64()].clone())
+    }
+    found[0].clone()
+}
+
+/// A client that knows the first so many nodes, and the first block of the chain.
+priv fn client_of(nodes: u8) -> Client
+    needs { albatross_light.transport.Services, albatross_light.testkit.Town }
+    fails { std.sys.IoError, std.NotFound }
+{
+    client_from(.None, nodes)?
+}
+
+/// The same that starts from a later block.
+priv fn client_from(anchor: Option<albatross_light.block.Checkpoint>, nodes: u8) -> Client
+    needs { albatross_light.transport.Services, albatross_light.testkit.Town }
+    fails { std.sys.IoError, std.NotFound }
+{
+    let first: Vec<albatross_light.block.Block> = []
+    albatross_light.testkit.Town.change { mut w => first.push(w.blocks[0].clone()) }
+    let .Some(genesis) = first[0].as_macro() else { fail std.NotFound {} }
+    let chain = albatross_light.chain.Blockchain.with_genesis(
+        genesis.header().network, albatross_light.block.Policy.unit(), genesis.to_owned()) ?? fail std.NotFound {}
+    Client.open(chain, anchor, [local(n) for n in 1..nodes + 1], tls.TrustStore.new())?
+}
+
+/// Lets time pass, and returns what the client told, in words.
+priv fn run(mut c: Client, time: u64) -> Vec<str>
+    needs { albatross_light.transport.Services, std.test.Asserts }
+    fails { std.sys.IoError }
+{
+    let end = std.sys.Clock.now() + time
+    let told: Vec<str> = []
+    let news: Vec<News> = []
+    let (last, count): (u64, u64) = (0, 0)
+    while std.sys.Clock.now() < end || c.sync.busy() {
+        c.poll(mut news, .Some(end))?
+        for item in news { told.push(words(item, c.chain())) }
+        // A client that doesn't wait keeps a processor busy.
+        count = if std.sys.Clock.now() > last { 0 } else { count + 1 }
+        last = std.sys.Clock.now()
+        assert count < 1000
+    }
+    told
+}
+
+priv fn words(item: News, chain: albatross_light.chain.Blockchain) -> str {
+    match item {
+        .Connected { address, nodes, .. } => "connected to ${address.port}, $nodes ready",
+        .Lost { address, why, nodes } => "lost ${address.port}, $nodes ready: ${reason(why)}",
+        .Unreachable { address, why } => "no ${address.port}: ${reason(why)}",
+        .Chain(.Extended(hash)) => match chain.block(hash) {
+            .Some(b) => "head ${b.block_number()}",
+            .None => "head ?",
+        },
+        .Chain(.Finalized(_)) => "final",
+        .Chain(.EpochFinalized(_)) => "epoch final",
+        .Chain(.ProtocolUpgrade { version, .. }) => "version $version",
+        .Chain(_) => "something else",
+        .Doubt(doubt) => "$doubt",
+        .Interrupted => "interrupted",
+    }
+}
+
+/// What went wrong, without the names of types and without braces.
+priv fn reason(why: End) -> str {
+    let text = "$why"
+    for part in [" }", "End.", "Why.", "Stage.", "Fault.", "DiscoveryError.", "BlockError."] {
+        text = text.replace(part, "")
+    }
+    text.replace(" { 0:", ":").replace(" {", "")
+}

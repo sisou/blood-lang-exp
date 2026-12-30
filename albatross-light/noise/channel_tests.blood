@@ -1,0 +1,341 @@
+namespace albatross_light.noise
+
+/// The answers of a node that agrees to a protocol.
+priv const AGREES_TO_NOISE: str = "\x13/multistream/1.0.0\n\x07/noise\n"
+priv const AGREES_TO_YAMUX: str = "\x13/multistream/1.0.0\n\x0d/yamux/1.0.0\n"
+
+priv const EPHEMERAL: [u8; 32] = [0x11; 32]
+priv const NODE_EPHEMERAL: [u8; 32] = [0x22; 32]
+priv const NODE_STATIC: [u8; 32] = [0x33; 32]
+
+priv fn ours() -> Identity { Identity.from_seed([0x44; 32]) }
+
+priv fn node() -> Identity { Identity.from_seed([0x55; 32]) }
+
+priv fn node_payload() -> Vec<u8> { write_payload(node(), std.crypto.x25519_public(NODE_STATIC)) }
+
+/// A channel whose first bytes were taken.
+priv fn dialed() -> Channel {
+    let c = Channel.open(ours(), [0x66; 32], EPHEMERAL)
+    assert taken(mut c).len() == 62
+    c
+}
+
+priv fn taken(mut c: Channel) -> Vec<u8> {
+    let out: Vec<u8> = []
+    c.take_output(mut out)
+    out
+}
+
+/// What the channel makes of these bytes: the stream in them, or the failure.
+priv fn received(mut c: Channel, bytes: [u8]) -> Result<Vec<u8>, ChannelError> {
+    let plain = std.bytes.Bytes.new()
+    try {
+        c.receive(bytes, mut plain)?
+        .Ok(plain.into_vec())
+    } catch { error => .Err(error) }
+}
+
+/// The node's answer to `/noise` and to the first message, with this payload, and what the node knows then.
+priv fn answer(payload: [u8]) -> (Vec<u8>, Symmetric) fails { ChannelError } {
+    let s = Symmetric.new()
+    let dialer = std.crypto.x25519_public(EPHEMERAL)
+    s.mix_hash(dialer)
+    s.mix_hash("")
+    let out = std.bytes.of_str(AGREES_TO_NOISE)
+    out.push_u16_be((MIN_ANSWER + payload.len()).to_u16())
+    out.push_bytes(std.crypto.x25519_public(NODE_EPHEMERAL))
+    s.mix_hash(std.crypto.x25519_public(NODE_EPHEMERAL))
+    s.mix_key(NODE_EPHEMERAL, dialer)?
+    s.seal(std.crypto.x25519_public(NODE_STATIC), mut out)?
+    s.mix_key(NODE_STATIC, dialer)?
+    s.seal(payload, mut out)?
+    (out, s)
+}
+
+/// A frame with these bytes of the stream.
+priv fn framed(mut c: Cipher, plain: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be((plain.len() + TAG_LEN).to_u16())
+    assert c.seal("", plain, mut out)
+    out
+}
+
+/// The bytes of the stream in frames, and the lengths of the frames.
+priv fn unframed(mut c: Cipher, frames: [u8]) -> (Vec<u8>, Vec<u64>) {
+    let plain = std.bytes.Bytes.new()
+    let lens: Vec<u64> = []
+    let at: u64 = 0
+    while at < frames.len() {
+        let end = at + frame_len(frames[at..])
+        assert c.open("", frames[at + 2..end], mut plain)
+        lens.push(end - at)
+        at = end
+    }
+    (plain.into_vec(), lens)
+}
+
+/// A channel after the handshake, with the node's keys for what it receives and for what it sends. The node
+/// hasn't agreed to use Yamux yet.
+priv fn shaken() -> (Channel, Cipher, Cipher) fails { ChannelError } {
+    let c = dialed()
+    let (bytes, s) = answer(node_payload())?
+    assert received(mut c, bytes) == .Ok([])
+    // The node reads our last message.
+    let sent = taken(mut c)
+    let plain = std.bytes.Bytes.new()
+    s.open(sent.view_of()[2..50], mut plain)?
+    let static_public: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut static_public, plain)
+    s.mix_key(NODE_EPHEMERAL, static_public)?
+    plain.clear()
+    s.open(sent.view_of()[50..170], mut plain)?
+    assert read_payload(plain, static_public)? == ours().id()
+    let (receiving, sending) = s.split()
+    let (proposal, lens) = unframed(mut receiving, sent.view_of()[170..])
+    assert proposal == albatross_light.multistream.opening("/yamux/1.0.0")
+    assert lens.len() == 1
+    // The secrets of the handshake aren't kept.
+    assert c.handshake.is_empty()
+    (c, receiving, sending)
+}
+
+/// The same, after the node has agreed.
+priv fn standing() -> (Channel, Cipher, Cipher) fails { ChannelError } {
+    let (c, receiving, sending) = shaken()?
+    assert received(mut c, framed(mut sending, AGREES_TO_YAMUX)) == .Ok([])
+    assert c.remote() == .Some(node().id())
+    (c, receiving, sending)
+}
+
+test "a connection goes as recorded, however the node's bytes are cut" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("noise.json")?
+        let dialer = std.json.Cursor.new(raw).field("dialer")?
+        let identity = Identity.from_seed(albatross_light.testkit.unhex_32(dialer.field("identity_seed")?.as_str()?)?)
+        let static_secret = albatross_light.testkit.unhex_32(dialer.field("static_secret")?.as_str()?)?
+        let ephemeral_secret = albatross_light.testkit.unhex_32(dialer.field("ephemeral_secret")?.as_str()?)?
+        for name in ["recorded", "computed"] {
+            let v = std.json.Cursor.new(raw).field(name)?
+            let node = v.field("peer_id")?.as_str()?
+            let input = std.enc.hex_decode_vec(v.field("received")?.as_str()?)?
+            for step in 1..=input.len() {
+                let c = Channel.open(identity, static_secret, ephemeral_secret)
+                assert std.enc.hex_str(taken(mut c)) == v.field("first")?.as_str()?
+                let sent: Vec<u8> = []
+                let plain = std.bytes.Bytes.new()
+                let at: u64 = 0
+                while at < input.len() {
+                    let to = std.num.min(at + step, input.len())
+                    c.receive(input.view_of()[at..to], mut plain)?
+                    c.take_output(mut sent)
+                    // The answer to `/noise` takes 28 bytes, the handshake 202, the answer to Yamux 38 and 32.
+                    assert sent.len() == (if to < 230 { 0 } else { 170 + 52 })
+                    assert (if c.remote() is .Some(id) { "$id" } else { "" }) == (if to < 300 { "" } else { node })
+                    at = to
+                }
+                assert std.enc.hex_str(sent) == v.field("second")?.as_str()?
+                assert std.enc.hex_str(plain) == v.field("stream")?.as_str()?
+            }
+        }
+    }
+}
+
+test "bytes that are sent early go out behind the handshake" {
+    let c = dialed()
+    c.send("early ")
+    c.send("bird")
+    assert taken(mut c) == []
+    let (bytes, _) = answer(node_payload())?
+    assert received(mut c, bytes) == .Ok([])
+    let sent = taken(mut c)
+    // One frame for both, and for the proposal of Yamux.
+    assert sent.len() == 170 + 2 + 34 + 10 + 16
+    assert taken(mut c) == []
+}
+
+test "bytes for the node go into as few frames as possible" {
+    let (c, receiving, _) = standing()?
+    for (len, count) in [(1u64, 1u64), (MAX_PLAIN, 1), (MAX_PLAIN + 1, 2), (200_000, 4)] {
+        let bytes: Vec<u8> = []
+        for i in 0..len { bytes.push((i % 251).to_u8()) }
+        for part in 0..5u64 { c.send(bytes.view_of()[part * len / 5..(part + 1) * len / 5]) }
+        let out: Vec<u8> = [1, 2, 3]
+        c.take_output(mut out)
+        assert out.view_of()[..3] == [1u8, 2, 3][..]
+        let (plain, lens) = unframed(mut receiving, out.view_of()[3..])
+        assert plain == bytes
+        assert lens.len() == count
+        assert taken(mut c) == []
+    }
+    c.send("")
+    assert taken(mut c) == []
+}
+
+test "frames of all sizes arrive" {
+    let (c, _, sending) = standing()?
+    let input: Vec<u8> = []
+    let expected: Vec<u8> = []
+    for len in [0u64, 1, 0, 0, 17, 300, MAX_PLAIN, 0, 5] {
+        let bytes = Vec.filled<u8>(len, len.to_u8())
+        input.push_bytes(framed(mut sending, bytes))
+        expected.push_bytes(bytes)
+    }
+    let whole = c.clone()
+    assert received(mut whole, input) == .Ok(expected.clone())
+    let plain = std.bytes.Bytes.new()
+    for i in 0..input.len() { c.receive([input[i]], mut plain)? }
+    assert std.bytes.eq(plain, expected)
+    assert c.held.is_empty()
+}
+
+test "the first bytes of Yamux can be in the frame with the answer" {
+    let (c, _, sending) = shaken()?
+    let first = framed(mut sending, "$AGREES_TO_YAMUX\0\x01")
+    first.push_bytes(framed(mut sending, "\x02"))
+    assert received(mut c, first) == .Ok([0, 1, 2])
+}
+
+test "a node that doesn't agree to a protocol is left" {
+    for text in ["\x13/multistream/1.0.0\n\x03na\n", "\x13/multistream/1.0.0\n\x05/tls\n", "\x07/noise\n"] {
+        let c = dialed()
+        assert received(mut c, text) == .Err(.NoNoise)
+        let (d, _, sending) = shaken()?
+        assert received(mut d, framed(mut sending, text)) == .Err(.NoYamux)
+        assert d.remote() == .None
+    }
+}
+
+test "a node that doesn't prove its identity learns nothing about ours" {
+    let stolen = write_payload(node(), std.crypto.x25519_public([0x34; 32]))
+    for payload in [stolen, [], node_payload().slice(0, 38)] {
+        let c = dialed()
+        let (bytes, _) = answer(payload)?
+        assert received(mut c, bytes) == .Err(.BadIdentity)
+        assert taken(mut c) == []
+    }
+}
+
+test "a node with our own identity is ourselves" {
+    let c = dialed()
+    let (bytes, _) = answer(write_payload(ours(), std.crypto.x25519_public(NODE_STATIC)))?
+    assert received(mut c, bytes) == .Err(.OwnPeer)
+    assert taken(mut c) == []
+}
+
+test "a wrong bit anywhere in the handshake ends it" {
+    let (bytes, _) = answer(node_payload())?
+    for i in 28..bytes.len() {
+        let other = bytes.clone()
+        other[i] ^= 1
+        let c = dialed()
+        // The first two bytes are the length. A larger one makes the channel wait for more.
+        assert received(mut c, other) == (if i < 30 { .Ok([]) } else { .Err(.BadHandshake) })
+        assert taken(mut c) == []
+    }
+}
+
+test "a handshake may have a long payload" {
+    let payload = node_payload()
+    // An unknown field that fills the frame.
+    payload.push_bytes(b"\x22\xe9\xfe\x03")
+    payload.resize_u8(65535 - MIN_ANSWER, 'x')
+    payload[104 + 1] = 0x80 | ((65535 - MIN_ANSWER - 108) & 127).to_u8()
+    payload[104 + 2] = 0x80 | ((65535 - MIN_ANSWER - 108) >> 7 & 127).to_u8()
+    payload[104 + 3] = ((65535 - MIN_ANSWER - 108) >> 14).to_u8()
+    let (bytes, _) = answer(payload)?
+    assert bytes.len() == 28 + 2 + 65535
+    let c = dialed()
+    assert received(mut c, bytes) == .Ok([])
+    assert taken(mut c).len() == 222
+}
+
+test "a frame that isn't the next one ends the channel" {
+    let (c, _, sending) = standing()?
+    let first = framed(mut sending, "first")
+    let second = framed(mut sending, "second")
+    let forged = second.clone()
+    forged[10] ^= 1
+    for bad in [first.clone(), forged, [0, 0], [0, 15], b"\0\x10aaaaaaaaaaaaaaaa"] {
+        let d = c.clone()
+        d.send("unsent")
+        let input = first.clone()
+        input.push_bytes(bad)
+        // The content of a frame that is too short for a tag.
+        if bad.len() == 2 { input.push_bytes(Vec.filled<u8>(bad[1].to_u64(), 0)) }
+        input.push_bytes(second)
+        let plain = std.bytes.Bytes.new()
+        assert (try d.receive(input, mut plain)) == .Err(.BadFrame)
+        // What came before is genuine.
+        assert plain.to_str()? == "first"
+        assert (try d.receive(second, mut plain)) == .Err(.BadFrame)
+        assert (try d.receive("", mut plain)) == .Err(.BadFrame)
+        assert plain.to_str()? == "first"
+        d.send("more")
+        assert taken(mut d) == []
+        assert d.ciphers.is_empty()
+    }
+    let skipped = c.clone()
+    assert received(mut skipped, second) == .Err(.BadFrame)
+    assert skipped.remote() == .Some(node().id())
+}
+
+test "a key that is used up ends the channel" {
+    let (c, _, sending) = standing()?
+    let d = c.clone()
+    c.ciphers[0].used = std.u64.MAX - 1
+    c.send("last")
+    assert taken(mut c).len() == 2 + 4 + 16
+    c.send("one more")
+    assert taken(mut c) == []
+    assert received(mut c, framed(mut sending, "x")) == .Err(.BadFrame)
+    d.ciphers[1].used = std.u64.MAX
+    assert received(mut d, framed(mut sending, "x")) == .Err(.BadFrame)
+}
+
+test "a wiped channel is deaf and mute" {
+    let (c, _, sending) = standing()?
+    c.send("unsent")
+    c.wipe()
+    assert received(mut c, framed(mut sending, "x")) == .Ok([])
+    c.send("more")
+    assert taken(mut c) == []
+    assert c.ciphers.is_empty()
+    let d = Channel.open(ours(), [0x66; 32], EPHEMERAL)
+    d.wipe()
+    assert taken(mut d) == []
+}
+
+/// Up to 300 bytes, half of them small.
+priv fn random_bytes(mut r: std.rand.Rng) -> Vec<u8> {
+    [(if r.below(2) == 0 { r.below(4) } else { r.below(256) }).to_u8() for _ in 0..r.below(301)]
+}
+
+test "whatever a node sends, it can only end the channel" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..10 {
+        // Garbage at every stage, and garbage that is encrypted as it should be.
+        let start = dialed()
+        let greeted = dialed()
+        assert received(mut greeted, AGREES_TO_NOISE) == .Ok([])
+        let (bytes, _) = answer(random_bytes(mut r))?
+        let (shaken, _, sending) = shaken()?
+        let _ = received(mut shaken, framed(mut sending, random_bytes(mut r)))
+        let (standing, _, _) = standing()?
+        let channels: Vec<Channel> = [start, greeted, shaken, standing]
+        for c in mut channels {
+            let _ = received(mut c, random_bytes(mut r))
+            let _ = received(mut c, random_bytes(mut r))
+            assert c.held.len() < 2 + 65535
+        }
+        let c = dialed()
+        assert received(mut c, bytes) == .Err(.BadIdentity)
+    }
+}
+
+test "many small frames are little work" {
+    let (c, _, sending) = standing()?
+    let input: Vec<u8> = []
+    for _ in 0..50_000 { input.push_bytes(framed(mut sending, "x")) }
+    assert received(mut c, input) == .Ok(Vec.filled<u8>(50_000, 'x'))
+}

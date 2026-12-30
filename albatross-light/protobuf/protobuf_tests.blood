@@ -1,0 +1,100 @@
+namespace albatross_light.protobuf
+
+/// The keys and values of a message's fields, or why it's none.
+priv fn walk(message: [u8]) -> Result<str, Malformed> {
+    let r = std.bytes.Reader.new(message)
+    let out = ""
+    try {
+        while next_field(mut r)? is .Some(field) {
+            out.push("${field.key}:${field.number}:${std.enc.hex_str(field.bytes)} ")
+        }
+        .Ok(out)
+    } catch { error => .Err(error) }
+}
+
+test "fields of all types are walked through" {
+    assert walk(b"") == .Ok("")
+    // A varint, 8 bytes, a string, 4 bytes, a varint with a key of two bytes.
+    let message = b"\x08\x96\x01\x11abcdefgh\x1a\x02hi\x25wxyz\x80\x01\x05"
+    assert walk(message) == .Ok("8:150: 17:0: 26:0:6869 37:0: 128:5: ")
+    // The highest number that a field can have.
+    assert walk(b"\xf8\xff\xff\xff\x0f\x07") == .Ok("4294967288:7: ")
+    // A string may be empty.
+    assert walk(b"\x1a\x00") == .Ok("26:0: ")
+}
+
+test "a message that is cut inside of a field is refused" {
+    let message = b"\x08\x96\x01\x11abcdefgh\x1a\x02hi\x25wxyz\x80\x01\x05\x0b\x08\x01\x13\x14\x0c"
+    // Where a field ends.
+    let ends: Vec<u64> = [0, 3, 12, 16, 21, 24, 30]
+    for to in 0..=message.len() {
+        assert walk(message[..to]).is_ok() == ends.contains(to)
+    }
+}
+
+test "varints have at most 64 bits in at most ten bytes" {
+    for (bytes, value) in [
+        (b"\x00".to_vec(), 0u64),
+        (b"\x7f".to_vec(), 127),
+        (b"\x80\x01".to_vec(), 128),
+        (b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01".to_vec(), std.u64.MAX),
+        // More bytes than needed.
+        (b"\x81\x00".to_vec(), 1),
+        (b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00".to_vec(), 0),
+    ] {
+        let r = std.bytes.Reader.new(bytes)
+        assert read_varint(mut r)? == value
+        assert r.is_empty()
+    }
+    for bytes in [
+        Vec.new<u8>(),
+        b"\x80".to_vec(),
+        b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02".to_vec(),
+        b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00".to_vec(),
+    ] {
+        let r = std.bytes.Reader.new(bytes)
+        assert (try read_varint(mut r)) == .Err(Malformed {})
+    }
+    for shift in 0..64u32 {
+        for value in [std.u64.MAX >> shift, 1u64 << shift] {
+            let out: Vec<u8> = []
+            albatross_light.block.push_varint(mut out, value)
+            let r = std.bytes.Reader.new(out)
+            assert read_varint(mut r)? == value
+            assert r.is_empty()
+        }
+    }
+}
+
+test "keys without a number or type are refused" {
+    // Number 0, the types 6 and 7, and a number of 30 bits.
+    for message in ["0000", "0200", "0e00", "0f00", "808080801000"] {
+        assert walk(std.enc.hex_decode_vec(message)?) == .Err(Malformed {})
+    }
+}
+
+test "a length beyond the end is refused" {
+    assert walk(b"\x0a\x03ab") == .Err(Malformed {})
+    assert walk(b"\x0a\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01ab") == .Err(Malformed {})
+}
+
+test "groups are passed over as one field" {
+    // Group 1 holds one value of each type and group 2, which holds an empty group 1.
+    let group = b"\x0b\x08\x85\x01\x12\x01\x0c\x19abcdefgh\x25wxyz\x13\x0b\x0c\x14\x0c"
+    let message = group.to_vec()
+    message.push_bytes(b"\x08\x07")
+    assert walk(message) == .Ok("11:0: 8:7: ")
+    // An end without a start, a start without an end, and the end of another group.
+    // The last has the type 7 inside.
+    for message in ["0c", "0b", "0b14", "0b130c14", "0b0f0c"] {
+        assert walk(std.enc.hex_decode_vec(message)?) == .Err(Malformed {})
+    }
+}
+
+test "groups can't be nested without end" {
+    for (depth, is_fine) in [(MAX_GROUPS, true), (MAX_GROUPS + 1, false)] {
+        let message = Vec.filled<u8>(depth, 0x0b)
+        message.push_bytes(Vec.filled<u8>(depth, 0x0c))
+        assert walk(message).is_ok() == is_fine
+    }
+}

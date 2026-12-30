@@ -1,0 +1,693 @@
+namespace albatross_light.yamux
+
+priv fn frame(kind: u8, flags: u16, id: u32, length: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_header(mut out, kind, flags, id, length)
+    out
+}
+
+priv fn data(flags: u16, id: u32, body: [u8]) -> Vec<u8> {
+    let out = frame(DATA, flags, id, body.len().to_u32())
+    out.push_bytes(body)
+    out
+}
+
+/// These bytes one after the other.
+priv fn all(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+priv fn zeros(len: u64) -> Vec<u8> { Vec.filled(len, 0) }
+
+/// What the session makes of these bytes, or the violation.
+priv fn give(mut s: Session, bytes: [u8]) -> Result<Vec<Event>, Violation> {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(bytes)
+    let events: Vec<Event> = []
+    try {
+        s.receive(mut input, mut events)?
+        .Ok(events)
+    } catch { why => .Err(why) }
+}
+
+priv fn output(mut s: Session) -> Vec<u8> {
+    let out: Vec<u8> = []
+    s.take_output(mut out)
+    out
+}
+
+/// A session on which the node opened stream 2, with nothing left to write.
+priv fn with_inbound() -> Session {
+    let s = Session.new(8)
+    let _ = give(mut s, data(SYN, 2, ""))
+    s
+}
+
+/// The events with successive data of a stream in one.
+priv fn joined(events: Vec<Event>) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for e in events {
+        let n = out.len()
+        if n > 0 && out[n - 1] is .Data { stream, bytes } && e is .Data { stream: id, bytes: more } && id == stream {
+            out[n - 1] = .Data { stream, bytes: all([bytes.clone(), more.clone()]) }
+        } else {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// `fixtures/yamux.json` has the first frames that a node of upstream's and a client exchanged.
+test "a recorded connection can be repeated byte by byte" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("yamux.json")?
+        let frames = std.json.Cursor.new(raw).field("frames")?
+        let s = Session.new(8)
+        let data_events: u64 = 0
+        let opened: Vec<u32> = []
+        let finished: Vec<u32> = []
+        let reset: Vec<u32> = []
+        while frames.next_elem()? is .Some(recorded) {
+            let bytes = std.enc.hex_decode_vec(recorded.field("header")?.as_str()?)?
+            let body = std.enc.hex_decode_vec(recorded.field("body")?.as_str()?)?
+            let flags = std.bytes.load_u16_be(bytes, 2)
+            let id = std.bytes.load_u32_be(bytes, 4)
+            bytes.push_bytes(body)
+            if recorded.field("by")?.as_str()? == "node" {
+                for event in give(mut s, bytes)? {
+                    match event {
+                        .Opened(stream) => opened.push(stream)
+                        .Data { stream, bytes: got } => {
+                            assert stream == id && got == body
+                            data_events += 1
+                        }
+                        .Finished(stream) => finished.push(stream)
+                        .Reset(stream) => reset.push(stream)
+                    }
+                }
+            } else {
+                if flags == SYN { assert s.open(0) == id }
+                s.send(id, body)
+                if flags == FIN { s.finish(id) }
+                assert output(mut s) == bytes
+            }
+        }
+        assert opened == [2, 4, 6, 8]
+        assert finished == [8, 3]
+        assert reset == [4]
+        assert data_events == 18
+        assert [stream.id for stream in s.streams] == [2, 6, 1]
+    }
+}
+
+test "what matters most is written first" {
+    let s = with_inbound()
+    let asked = s.open(1_000_000)
+    s.send(asked, "question")
+    s.send(2, "answer")
+    let input = all([data(0, 2, zeros(150_000)), data(SYN, 4, ""), frame(PING, SYN, 0, 1)])
+    assert give(mut s, input).is_ok()
+    s.consumed(2, 150_000)
+    s.reset(4)
+    assert output(mut s) == all([
+        frame(PING, ACK, 0, 1)
+        data(RST, 4, "")
+        frame(WINDOW_UPDATE, ACK, 2, 150_000)
+        frame(WINDOW_UPDATE, SYN, asked, 737_856)
+        data(0, 2, "answer")
+        data(0, asked, "question")
+    ])
+}
+
+test "frames are written like in the specification" {
+    let s = with_inbound()
+    let _ = give(mut s, frame(PING, SYN, 0, 7))
+    assert output(mut s) == b"\x00\x02\x00\x02\x00\x00\x00\x00\x00\x00\x00\x07"
+    let id = s.open(262_144 + 4_194_304)
+    assert output(mut s) == b"\x00\x01\x00\x01\x00\x00\x00\x01\x00\x40\x00\x00"
+    s.finish(id)
+    assert output(mut s) == b"\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x00"
+    s.finish(2)
+    assert output(mut s) == b"\x00\x00\x00\x06\x00\x00\x00\x02\x00\x00\x00\x00"
+    s.reset(id)
+    assert output(mut s) == b"\x00\x00\x00\x08\x00\x00\x00\x01\x00\x00\x00\x00"
+}
+
+test "it doesn't matter how the input is cut" {
+    let input: Vec<u8> = []
+    input.push_bytes(frame(PING, SYN, 0, 1))
+    input.push_bytes(data(SYN, 2, "hello"))
+    input.push_bytes(data(0, 9, "for nobody"))
+    input.push_bytes(frame(WINDOW_UPDATE, SYN, 4, 5))
+    input.push_bytes(data(0, 2, ""))
+    input.push_bytes(data(FIN, 2, "world"))
+    input.push_bytes(data(SYN | FIN, 6, "all"))
+    input.push_bytes(data(RST, 4, "lost"))
+    input.push_bytes(data(ACK | FIN, 1, ""))
+    input.push_bytes(frame(PING, SYN, 0, 2))
+    let expected: Vec<Event> = [
+        .Opened(2)
+        .Data { stream: 2, bytes: b"hello" }
+        .Opened(4)
+        .Data { stream: 2, bytes: b"world" }
+        .Finished(2)
+        .Opened(6)
+        .Data { stream: 6, bytes: b"all" }
+        .Finished(6)
+        .Reset(4)
+        .Finished(1)
+    ]
+    for step in 1..=input.len() {
+        let s = Session.new(8)
+        let _ = s.open(0)
+        let buffer = std.bytes.Bytes.new()
+        let events: Vec<Event> = []
+        let at: u64 = 0
+        while at < input.len() {
+            let to = std.num.min(at + step, input.len())
+            buffer.push_bytes(input.view_of()[at..to])
+            s.receive(mut buffer, mut events)?
+            assert buffer.len() < HEADER
+            at = to
+        }
+        assert buffer.is_empty()
+        assert joined(events) == expected
+        assert output(mut s) == frame(PING, ACK, 0, 2)
+    }
+}
+
+test "a violation ends the session" {
+    let cases: Vec<(Vec<u8>, Violation)> = [
+        (b"\x01\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00", .BadHeader)
+        (frame(4, 0, 0, 0), .BadHeader)
+        (b"HTTP/1.1 400 ", .BadHeader)
+        (frame(DATA, 0, 2, 1_048_577), .TooLong)
+        (frame(DATA, 0, 100, 1_048_577), .TooLong)
+        (frame(DATA, RST, 2, std.u32.MAX), .TooLong)
+        (frame(DATA, SYN, 0, 0), .BadStream)
+        (frame(DATA, SYN, 3, 0), .BadStream)
+        (frame(DATA, SYN, 2, 0), .BadStream)
+        (frame(WINDOW_UPDATE, SYN, 5, 0), .BadStream)
+        (frame(DATA, 0, 2, 262_145), .OverWindow)
+        (frame(DATA, SYN, 4, 262_145), .OverWindow)
+        (all([data(FIN, 2, "end"), data(0, 2, "x")]), .AfterEnd)
+        (frame(WINDOW_UPDATE, 0, 2, std.u32.MAX - 262_143), .BadCredit)
+        (frame(WINDOW_UPDATE, SYN, 4, std.u32.MAX - 262_143), .BadCredit)
+        (frame(GO_AWAY, 0, 0, 0), .GoAway(0))
+        (frame(GO_AWAY, 0, 0, 2), .GoAway(2))
+    ]
+    for (bytes, why) in cases {
+        let s = with_inbound()
+        assert give(mut s, bytes) == .Err(why)
+    }
+}
+
+test "what is just allowed isn't a violation" {
+    for bytes in [
+        frame(DATA, 0, 2, 262_144)
+        frame(DATA, SYN, 4, 262_144)
+        frame(DATA, 0, 100, 1_048_576)
+        frame(DATA, RST, 2, 1_048_576)
+        frame(WINDOW_UPDATE, 0, 2, std.u32.MAX - 262_144)
+        frame(WINDOW_UPDATE, SYN, 4, std.u32.MAX - 262_144)
+        all([data(FIN, 2, ""), frame(WINDOW_UPDATE, 0, 2, 9), data(FIN, 2, "")])
+        // Unknown flags, an answer to no ping, and a ping on a stream.
+        frame(DATA, 0xfff0, 2, 0)
+        frame(PING, ACK, 0, 5)
+        frame(PING, 0, 2, 5)
+    ] {
+        let s = with_inbound()
+        assert give(mut s, bytes).is_ok()
+    }
+}
+
+test "events before a violation are kept" {
+    let s = with_inbound()
+    let input = std.bytes.Bytes.from_vec(all([data(0, 2, "ok"), frame(GO_AWAY, 0, 0, 1)]))
+    let events: Vec<Event> = []
+    assert (try s.receive(mut input, mut events)) == .Err(.GoAway(1))
+    assert events == [.Data { stream: 2, bytes: b"ok" }]
+}
+
+test "no more is sent than the node allows" {
+    let s = with_inbound()
+    let sent = Vec.from_fn(1_500_000, { i => (i % 251).to_u8() })
+    s.send(2, sent)
+    let received: Vec<u8> = []
+    let credit: u64 = 262_144
+    // The first byte of these 262,144 has the flag that accepts the stream.
+    let flags = ACK
+    for more in [0u64, 1, 1000, 16_384, 16_385, 1_000_000, 500_000] {
+        if more > 0 { assert give(mut s, frame(WINDOW_UPDATE, 0, 2, more.to_u32())) == .Ok([]) }
+        credit += more
+        let out = output(mut s)
+        let at: u64 = 0
+        while at < out.len() {
+            let n = std.bytes.load_u32_be(out, at + 8).to_u64()
+            assert n > 0 && n <= 16_384
+            assert out[at..at + 8] == frame(DATA, flags, 2, 0)[..8]
+            flags = 0
+            received.push_bytes(out[at + 12..at + 12 + n])
+            at += 12 + n
+        }
+        assert received.len() == std.num.min(credit, sent.len())
+        assert s.unsent(2) == sent.len() - received.len()
+    }
+    assert received == sent
+}
+
+test "only the latest question is answered, and no answer" {
+    let s = Session.new(8)
+    let pings = all([frame(PING, SYN, 0, 1), frame(PING, 0, 0, 2), frame(PING, ACK, 0, 3)])
+    assert give(mut s, pings) == .Ok([])
+    assert output(mut s) == frame(PING, ACK, 0, 2)
+    assert output(mut s).is_empty()
+    assert give(mut s, frame(PING, ACK, 0, 4)) == .Ok([])
+    assert output(mut s).is_empty()
+}
+
+test "credit that comes with a new stream counts" {
+    let s = Session.new(8)
+    assert give(mut s, frame(WINDOW_UPDATE, SYN, 2, 1_048_576)) == .Ok([.Opened(2)])
+    s.send(2, zeros(2_000_000))
+    let _ = output(mut s)
+    assert s.unsent(2) == 2_000_000 - 1_310_720
+}
+
+test "credit is returned in large steps" {
+    let s = with_inbound()
+    assert give(mut s, data(0, 2, zeros(200_000))).is_ok()
+    s.consumed(2, 131_071)
+    assert output(mut s).is_empty()
+    s.consumed(2, 1)
+    assert output(mut s) == frame(WINDOW_UPDATE, ACK, 2, 131_072)
+    // The node has sent 200,000 bytes and may send 193,216 more.
+    let again = s.clone()
+    assert give(mut again, frame(DATA, 0, 2, 193_217)) == .Err(.OverWindow)
+    assert give(mut s, data(0, 2, zeros(193_216))).is_ok()
+    assert give(mut s, frame(DATA, 0, 2, 1)) == .Err(.OverWindow)
+}
+
+test "no more credit is returned than was used" {
+    let s = with_inbound()
+    s.consumed(2, 500_000)
+    assert output(mut s).is_empty()
+    // Not even for the part of a frame that hasn't arrived.
+    assert give(mut s, data(0, 2, zeros(200_000))[..HEADER + 140_000]).is_ok()
+    s.consumed(2, std.u64.MAX)
+    s.consumed(2, std.u64.MAX)
+    assert output(mut s) == frame(WINDOW_UPDATE, ACK, 2, 140_000)
+}
+
+test "no credit is returned once the node has finished" {
+    let s = with_inbound()
+    assert give(mut s, data(FIN, 2, zeros(200_000))).is_ok()
+    s.consumed(2, 200_000)
+    assert output(mut s).is_empty()
+}
+
+test "a large window is granted when the stream opens" {
+    let s = Session.new(8)
+    let id = s.open(4_194_304)
+    s.send(id, "ask")
+    assert output(mut s) == all([frame(WINDOW_UPDATE, SYN, 1, 3_932_160), data(0, 1, "ask")])
+    for _ in 0..4 { assert give(mut s, data(0, id, zeros(1_048_576))).is_ok() }
+    assert give(mut s, frame(DATA, 0, id, 1)) == .Err(.OverWindow)
+    s.consumed(id, 2_097_151)
+    assert output(mut s).is_empty()
+    s.consumed(id, 1)
+    assert output(mut s) == frame(WINDOW_UPDATE, 0, id, 2_097_152)
+}
+
+test "the largest window fits into a frame" {
+    let s = Session.new(8)
+    let _ = s.open(std.u32.MAX)
+    assert output(mut s) == frame(WINDOW_UPDATE, SYN, 1, std.u32.MAX - 262_144)
+}
+
+test "a stream of ours starts with SYN, whatever comes first" {
+    let s = Session.new(8)
+    assert s.open(0) == 1
+    assert s.open(262_145) == 3
+    assert s.open(262_144) == 5
+    assert s.open(0) == 7
+    assert output(mut s) == frame(WINDOW_UPDATE, SYN, 3, 1)
+    s.finish(5)
+    s.send(7, "a")
+    s.finish(7)
+    s.send(1, "b")
+    assert output(mut s) == all([data(SYN, 1, "b"), data(SYN | FIN, 5, ""), data(SYN | FIN, 7, "a")])
+}
+
+test "a stream is forgotten once both sides have finished" {
+    // The node first.
+    let s = with_inbound()
+    assert give(mut s, data(FIN, 2, "?")) == .Ok([.Data { stream: 2, bytes: b"?" }, .Finished(2)])
+    s.send(2, "!")
+    s.finish(2)
+    s.send(2, "ignored")
+    assert s.streams.len() == 1
+    assert output(mut s) == data(ACK | FIN, 2, "!")
+    assert s.streams.is_empty()
+    // We first, and only once.
+    let id = s.open(0)
+    s.finish(id)
+    assert output(mut s) == data(SYN | FIN, id, "")
+    s.finish(id)
+    assert output(mut s).is_empty()
+    assert give(mut s, data(0, id, "still")) == .Ok([.Data { stream: id, bytes: b"still" }])
+    assert give(mut s, data(FIN, id, "")) == .Ok([.Finished(id)])
+    assert s.streams.is_empty()
+}
+
+test "the end waits for credit" {
+    let s = with_inbound()
+    s.send(2, zeros(262_145))
+    s.finish(2)
+    assert give(mut s, data(FIN, 2, "")).is_ok()
+    let _ = output(mut s)
+    assert output(mut s).is_empty()
+    assert s.unsent(2) == 1
+    assert give(mut s, frame(WINDOW_UPDATE, 0, 2, 100)).is_ok()
+    assert output(mut s) == data(FIN, 2, "\0")
+    assert s.streams.is_empty()
+}
+
+test "calls and frames for a stream that is gone do nothing" {
+    let s = with_inbound()
+    let id = s.open(0)
+    s.send(id, "x")
+    let _ = output(mut s)
+    s.reset(id)
+    assert give(mut s, data(RST, 2, "")) == .Ok([.Reset(2)])
+    assert output(mut s) == data(RST, id, "")
+    for gone in [id, 2, 77] {
+        s.send(gone, "lost")
+        s.finish(gone)
+        s.consumed(gone, 1_000_000)
+        s.reset(gone)
+        assert s.unsent(gone) == 0
+        for flags in [0u16, FIN, RST] { assert give(mut s, data(flags, gone, "late")) == .Ok([]) }
+        assert give(mut s, frame(WINDOW_UPDATE, 0, gone, std.u32.MAX)) == .Ok([])
+    }
+    assert output(mut s).is_empty()
+    assert s.streams.is_empty()
+}
+
+test "a stream can be reset in the middle of a frame" {
+    let s = with_inbound()
+    let bytes = all([data(FIN, 2, "one two"), data(SYN, 4, "next")])
+    assert give(mut s, bytes[..16]) == .Ok([.Data { stream: 2, bytes: b"one " }])
+    s.reset(2)
+    assert give(mut s, bytes[16..]) == .Ok([.Opened(4), .Data { stream: 4, bytes: b"next" }])
+    assert output(mut s) == data(RST, 2, "")
+}
+
+test "data for a stream that opens before it ends isn't for that stream" {
+    let s = Session.new(8)
+    let bytes = data(FIN, 1, zeros(300_000))
+    assert give(mut s, bytes[..100]) == .Ok([])
+    assert s.open(0) == 1
+    assert give(mut s, bytes[100..]) == .Ok([])
+}
+
+test "the node doesn't hear of a stream that is reset before it is used" {
+    let s = Session.new(8)
+    let id = s.open(1_000_000)
+    s.send(id, "never mind")
+    s.reset(id)
+    assert output(mut s).is_empty()
+    assert s.open(0) == id + 2
+}
+
+test "streams beyond the limit are refused" {
+    let s = Session.new(2)
+    // Ours don't count.
+    for _ in 0..5 { let _ = s.open(0) }
+    let bytes = all([data(SYN, 2, "a"), data(SYN, 4, ""), data(SYN, 6, "b"), frame(WINDOW_UPDATE, SYN | FIN, 8, 1)])
+    assert give(mut s, bytes) == .Ok([.Opened(2), .Data { stream: 2, bytes: b"a" }, .Opened(4)])
+    assert output(mut s) == all([data(RST, 6, ""), data(RST, 8, "")])
+    s.reset(4)
+    assert give(mut s, data(SYN, 10, "")) == .Ok([.Opened(10)])
+}
+
+test "the node can't make the session queue without end" {
+    let s = Session.new(1)
+    let pings: Vec<u8> = []
+    for i in 0..10_000u32 { pings.push_bytes(frame(PING, SYN, 0, i)) }
+    assert give(mut s, pings) == .Ok([])
+    assert output(mut s) == frame(PING, ACK, 0, 9_999)
+
+    // Opened and reset again and again, but never more than one at a time.
+    let cycles: Vec<u8> = []
+    for i in 1..=1_000u32 { cycles.push_bytes(all([data(SYN, 2 * i, ""), data(RST, 2 * i, "")])) }
+    assert give(mut s, cycles)?.len() == 2_000
+    assert s.streams.is_empty()
+    assert output(mut s).is_empty()
+
+    let openings: Vec<u8> = []
+    for i in 1..=257u32 { openings.push_bytes(data(SYN, 2 * i, "")) }
+    assert give(mut s, openings) == .Ok([.Opened(2)])
+    assert output(mut s).len() == 256 * HEADER
+    assert give(mut s, all([data(RST, 2, ""), openings.clone()])) == .Ok([.Reset(2), .Opened(2)])
+    assert give(mut s, data(SYN, 600, "")) == .Err(.TooManyStreams)
+
+    // The caller doesn't want them either.
+    let t = Session.new(1)
+    for i in 1..=256u32 {
+        assert give(mut t, data(SYN, 2 * i, "")) == .Ok([.Opened(2 * i)])
+        t.reset(2 * i)
+    }
+    assert give(mut t, data(SYN, 600, "")) == .Err(.TooManyStreams)
+    assert output(mut t).len() == 256 * HEADER
+    assert give(mut t, data(SYN, 600, "")) == .Ok([.Opened(600)])
+}
+
+test "credit in tiny steps doesn't move the whole queue each time" {
+    let s = with_inbound()
+    s.send(2, zeros(262_144 + 1_000_000))
+    let _ = output(mut s)
+    for _ in 0..1_000 {
+        let _ = give(mut s, frame(WINDOW_UPDATE, 0, 2, 1))
+        assert output(mut s).len() == HEADER + 1
+    }
+    // Nothing was moved so far.
+    assert s.streams[0].sent == 262_144 + 1_000
+    // The written part goes once it is the larger one.
+    let _ = give(mut s, frame(WINDOW_UPDATE, 0, 2, 500_000))
+    let _ = output(mut s)
+    assert s.streams[0].sent == 0
+    assert s.streams[0].queue.len() == 499_000
+    assert s.unsent(2) == 499_000
+}
+
+/// Checks what has to hold for each stream at any time.
+priv fn check(s: Session) {
+    assert s.streams.count({ stream => stream.id % 2 == 0 }) <= s.max_inbound
+    assert s.resets.len() <= MAX_RESETS + s.streams.len()
+    for stream in s.streams {
+        assert stream.node_credit + stream.due <= stream.window
+        assert stream.window <= std.u32.MAX.to_u64()
+        assert stream.credit <= std.u32.MAX.to_u64()
+        assert stream.sent <= stream.queue.len()
+    }
+}
+
+/// What the caller may believe about a stream that isn't gone.
+@derive(Copy, Eq)
+priv enum Belief { Open, Ended }
+
+/// Checks that an event fits to those before it.
+priv fn follow(mut beliefs: Map<u32, Belief>, event: Event) {
+    match event {
+        .Opened(stream) => {
+            assert beliefs.get_cloned(stream) != .Some(.Open)
+            beliefs.insert(stream, .Open)
+        }
+        .Data { stream, bytes } => assert bytes.len() > 0 && beliefs.get_cloned(stream) == .Some(.Open)
+        .Finished(stream) => {
+            assert beliefs.get_cloned(stream) == .Some(.Open)
+            beliefs.insert(stream, .Ended)
+        }
+        .Reset(stream) => assert beliefs.remove(stream) != .None
+    }
+}
+
+test "no input and no calls bring the session down" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let s = Session.new(3)
+    let input = std.bytes.Bytes.new()
+    let beliefs: Map<u32, Belief> = Map.new()
+    let violations: Vec<Violation> = []
+    for _ in 0..6_000 {
+        let id = random.below(12).to_u32()
+        match random.below(12) {
+            0 => beliefs.insert(s.open(random.below(600_000).to_u32()), .Open)
+            1 => s.send(id, zeros(random.below(100_000)))
+            2 => s.finish(id)
+            3 => {
+                s.reset(id)
+                let _ = beliefs.remove(id)
+            }
+            4 => s.consumed(id, random.below(300_000))
+            5 => { let _ = output(mut s) }
+            _ => {
+                let kind = if random.below(300) == 0 { random.next().to_u8() } else { random.below(3).to_u8() }
+                let flags = match random.below(100) {
+                    0 => random.next().to_u16()
+                    1 | 2 => FIN
+                    3 => RST
+                    x if x < 10 => if id % 2 == 0 { SYN } else { ACK }
+                    _ => 0
+                }
+                let length = (if random.below(300) == 0 { random.next() } else { random.below(150_000) }).to_u32()
+                input.push_bytes(frame(kind, flags, id, length))
+                // Now and then the body has another length than announced, and what follows is garbage.
+                let body = if random.below(300) == 0 { random.below(100) } else { length.to_u64() }
+                if kind == DATA { input.push_bytes(zeros(std.num.min(body, 2_000_000))) }
+            }
+        }
+        let events: Vec<Event> = []
+        let result = try s.receive(mut input, mut events)
+        for event in events { follow(mut beliefs, event) }
+        check(s)
+        if result is .Err(why) {
+            if !violations.contains(why) { violations.push(why) }
+            s = Session.new(3)
+            input.clear()
+            beliefs = Map.new()
+        }
+    }
+    assert violations.len() >= 4
+}
+
+/// One of two sessions that talk to each other. Lists are by number of the stream.
+priv struct Side {
+    session: Session
+    /// What the other one wrote and this one hasn't got.
+    incoming: std.bytes.Bytes
+    /// What this one has got.
+    input: std.bytes.Bytes
+    sent: Vec<u64>
+    received: Vec<u64>
+    /// How much of what was received wasn't consumed yet.
+    held: Vec<u64>
+    finished: Vec<bool>
+}
+
+priv fn new_side() -> Side {
+    Side {
+        session: Session.new(8)
+        incoming: std.bytes.Bytes.new()
+        input: std.bytes.Bytes.new()
+        sent: Vec.filled(16, 0)
+        received: Vec.filled(16, 0)
+        held: Vec.filled(16, 0)
+        finished: Vec.filled(16, false)
+    }
+}
+
+/// The number that the other side has for a stream. Both are clients, so each sees its own as odd.
+priv fn other(id: u32) -> u32 { if id == 0 { 0 } else if id % 2 == 1 { id + 1 } else { id - 1 } }
+
+/// The byte at a place in what a side sends on a stream.
+priv fn content(id: u32, at: u64) -> u8 { ((at * 7 + at / 256 + id.to_u64() * 31) % 256).to_u8() }
+
+priv fn Side.send(mut side: Side, id: u32, count: u64) {
+    let from = side.sent[id.to_u64()]
+    let before = side.session.unsent(id)
+    side.session.send(id, Vec.from_fn(count, { i => content(id, from + i) }))
+    // Nothing is taken for a stream that isn't open or was finished.
+    side.sent[id.to_u64()] += side.session.unsent(id) - before
+}
+
+/// Moves what a side wrote to the other one, with the numbers that it has for the streams.
+priv fn carry(mut from: Side, mut to: Side) {
+    let out = output(mut from.session)
+    let at: u64 = 0
+    while at < out.len() {
+        out.put_u32_be(at + 4, other(std.bytes.load_u32_be(out, at + 4)))
+        at += HEADER + (if out[at + 1] == DATA { std.bytes.load_u32_be(out, at + 8).to_u64() } else { 0 })
+    }
+    to.incoming.push_bytes(out)
+}
+
+/// Reads up to `limit` bytes and checks what comes out of them.
+priv fn Side.read(mut side: Side, limit: u64) fails { Violation } {
+    let n = std.num.min(limit, side.incoming.len())
+    side.input.push_bytes(side.incoming.view_range(0, n))
+    side.incoming.consume(n)
+    let events: Vec<Event> = []
+    side.session.receive(mut side.input, mut events)?
+    for event in events {
+        match event {
+            .Opened(_) => {}
+            .Data { stream, bytes } => {
+                let i = stream.to_u64()
+                for k in 0..bytes.len() { assert bytes[k] == content(other(stream), side.received[i] + k) }
+                side.received[i] += bytes.len()
+                side.held[i] += bytes.len()
+            }
+            .Finished(stream) => side.finished[stream.to_u64()] = true
+            .Reset(_) => assert false
+        }
+    }
+}
+
+priv fn Side.consume(mut side: Side) {
+    for id in 0..16u32 {
+        side.session.consumed(id, side.held[id.to_u64()])
+        side.held[id.to_u64()] = 0
+    }
+}
+
+/// Does something at random.
+priv fn Side.act(mut side: Side, mut random: std.rand.Rng) fails { Violation } {
+    let id = random.below(16).to_u32()
+    match random.below(8) {
+        0 => { if side.session.next_id < 13 { let _ = side.session.open(random.below(600_000).to_u32()) } }
+        1 | 2 => side.send(id, random.below(200_000))
+        3 => { if random.below(8) == 0 { side.session.finish(id) } }
+        4 => side.consume()
+        5 => side.read(random.below(20))?
+        _ => side.read(random.below(100_000))?
+    }
+    check(side.session)
+}
+
+test "two sessions understand each other" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let a = new_side()
+    let b = new_side()
+    for _ in 0..600 {
+        a.act(mut random)?
+        carry(mut a, mut b)
+        b.act(mut random)?
+        carry(mut b, mut a)
+    }
+    // Now they send what is left, and finish every stream.
+    for _ in 0..60 {
+        for id in 0..16u32 {
+            a.session.finish(id)
+            b.session.finish(id)
+        }
+        a.read(std.u64.MAX)?
+        a.consume()
+        carry(mut a, mut b)
+        b.read(std.u64.MAX)?
+        b.consume()
+        carry(mut b, mut a)
+    }
+    assert a.session.streams.is_empty()
+    assert b.session.streams.is_empty()
+    let total: u64 = 0
+    for id in 1..13u32 {
+        assert b.received[other(id).to_u64()] == a.sent[id.to_u64()]
+        assert a.received[other(id).to_u64()] == b.sent[id.to_u64()]
+        assert a.finished[id.to_u64()] == b.finished[other(id).to_u64()]
+        total += a.sent[id.to_u64()] + b.sent[id.to_u64()]
+    }
+    assert total > 5_000_000
+}

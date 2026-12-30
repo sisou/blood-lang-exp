@@ -1,0 +1,203 @@
+namespace albatross_light.cli
+
+test "sync names what is wrong with its arguments" {
+    provide { Sandbox } {
+        for (args, complaint) in [
+            ("sync moon", "expected one of: main, test, unit"),
+            ("sync test unit", "unexpected argument 'unit'"),
+            ("sync test --node", "a value is required for '--node <ADDRESS>'"),
+            ("sync test --twice", "unexpected argument '--twice'"),
+        ] {
+            let ran = run(args.split(" "))?
+            assert ran.status == 2 && ran.out == "" && ran.err.contains(complaint)
+            assert ran.err.contains("Usage: albatross-light sync [OPTIONS] [NETWORK]\n")
+        }
+    }
+}
+
+test "sync names what is wrong with addresses and files" {
+    let (micro, checkpoint) = provide { std.sys.SystemFs } {
+        let blocks = albatross_light.testkit.load_blocks("long_chain", 455)?
+        (blocks[0].encode(), blocks[33].encode())
+    }
+    provide { Sandbox } {
+        std.sys.Fs.write("micro.dat", micro)?
+        std.sys.Fs.write("checkpoint.dat", checkpoint)?
+        std.sys.write_text("text.txt", "text")?
+        std.sys.write_text("cut.pem", "-----BEGIN CERTIFICATE-----\nMII")?
+        for (args, complaint) in [
+            ("unit", "no nodes of UnitAlbatross are known: name some with --node"),
+            ("test --node localhost:8443", "localhost:8443: not an address like /dns4/seed.example.com/tcp/443/wss"),
+            ("test --genesis nowhere.dat", "nowhere.dat: No such file or directory"),
+            ("test --genesis text.txt", "text.txt: not a block: it is neither the bytes of one nor whole bytes in hex"),
+            ("unit --genesis micro.dat", "micro.dat: not an election block"),
+            ("unit --genesis checkpoint.dat", "no chain of UnitAlbatross can start from this block"),
+            ("test --roots nowhere.pem", "nowhere.pem: No such file or directory"),
+            ("test --roots text.txt", "text.txt: no certificates"),
+            ("test --roots cut.pem", "cut.pem: no certificates: the certificate isn't valid"),
+        ] {
+            albatross_light.testkit.Town.change { mut w => w.interrupt_at = .Some(SECOND) }
+            let ran = run("sync $args".split(" "))?
+            assert ran.err == "albatross-light: $complaint\n"
+            assert ran.status == 1 && ran.out == ""
+        }
+    }
+}
+
+test "sync follows the chain until Ctrl-C" {
+    provide { Sandbox } {
+        found_network(1, 484, 489, 20 * SECOND)?
+        let ran = run("$PLAYED $NODE_1".split(" "))?
+        assert ran.status == 0 && ran.err == ""
+        assert ran.out == """
+            08:07:16 UnitAlbatross from block 456, 1 known node
+            08:07:16 connected to 127.0.0.1:9001, 1 node
+            08:07:16 catching up: block 456 in epoch 2
+            08:07:16 synced: block 484 in epoch 3
+            08:07:18 block 485 323ffc8e708e770f9d4f42fa26f9a8eeebca132df45e6aa78ae708f092e85720
+            08:07:22 block 486 6a3e680b87306e3429529d7297a3e8822b98660e0aba6d86b81df89725a3a3e2
+            08:07:23 block 487 635ddd9c66ede34ff96c0e7392fe2d64dc2c21bc69f2b15d7b45b00502c83e82
+            08:07:24 block 488 81f2febce5ca26f6b8d20505b278ec11aea11c0fbeb21b9b1e6ba2425d7a26d1 final
+            08:07:25 block 489 d6d5c9dc420d5bd8170be18ee935f70024a6a8b3e53d382f7f2688bb0c7155d3
+            08:07:36 stopped at block 489 in epoch 3
+
+            """
+    }
+}
+
+test "sync can leave out blocks that aren't final" {
+    provide { Sandbox } {
+        found_network(1, 456, 458, 90 * SECOND)?
+        let ran = run("$PLAYED $NODE_1 --quiet".split(" "))?
+        assert ran.status == 0 && ran.err == ""
+        assert ran.out == """
+            08:06:28 UnitAlbatross from block 456, 1 known node
+            08:06:28 connected to 127.0.0.1:9001, 1 node
+            08:06:28 synced: block 456 in epoch 2
+            08:07:31 the latest block is more than a minute old by the clock of this computer: block 458 in epoch 3
+            08:07:58 stopped at block 458 in epoch 3
+
+            """
+    }
+}
+
+test "sync can stop as soon as it is up to date" {
+    provide { Sandbox } {
+        found_network(2, 458, 458, 90 * SECOND)?
+        let ran = run("$PLAYED $NODE_1 $NODE_2 --once".split(" "))?
+        assert ran.status == 0 && ran.err == ""
+        assert ran.out.starts_with("08:06:30 UnitAlbatross from block 456, 2 known nodes\n")
+        assert ran.out.ends_with(
+            ", 2 nodes\n08:06:30 catching up: block 456 in epoch 2\n08:06:30 synced: block 458 in epoch 3\n")
+
+        // Before that, Ctrl-C is a failure.
+        found_network(0, 458, 458, 9 * SECOND)?
+        let ran = run("$PLAYED $NODE_1 --once".split(" "))?
+        assert ran.status == 1 && ran.err == ""
+        assert ran.out.ends_with(" waiting for nodes\n08:06:39 stopped at block 456 in epoch 2\n")
+    }
+}
+
+test "sync calls the built-in nodes if there are no others" {
+    provide { Sandbox } {
+        for (args, line) in [
+            ("sync", "MainAlbatross from block 67953600, 14 known nodes")
+            ("sync test", "TestAlbatross from block 3032010, 4 known nodes")
+        ] {
+            albatross_light.testkit.Town.change { mut w => w.interrupt_at = .Some(0) }
+            let ran = run(args.split(" "))?
+            assert ran.status == 0 && ran.out.starts_with("00:00:00 $line\n")
+            // It calls eight at once.
+            let nodes = albatross_light.client.seeds(if args == "sync" { .MainAlbatross } else { .TestAlbatross })
+            let called = nodes.count { node =>
+                ran.out.contains("00:00:00 no connection to ${node.host}:${node.port}: its address can't be found\n")
+            }
+            assert called == std.num.min(nodes.len(), 8)
+        }
+    }
+}
+
+test "sync can't go on if nobody can read what it says" {
+    provide { std.sys.Stdio.Full, std.sys.MemFs, Offline } {
+        assert perform(cli.parse<Args>(["sync", "test"])?) == 1
+    }
+}
+
+test "news are told in a line each" {
+    let blocks = provide { std.sys.SystemFs } { albatross_light.testkit.load_blocks("long_chain", 456)? }
+    provide { std.sys.Clock.Test } {
+        let chain = chain_of(blocks[..2])?
+        let (election, micro) = (blocks[0].hash(), blocks[1].hash())
+        let address = albatross_light.transport.Address { host: "::1", port: 8443, secure: false }
+        let id = albatross_light.testkit.identity(1).id()
+        let .Micro(one) = blocks[1] else { fail std.NotFound {} }
+        let header = one.header()
+        let fork = albatross_light.block.ForkProof.new([0; 20], header.to_owned(), [1; 64], header.to_owned(), [2; 64])
+        let cases: Vec<(albatross_light.client.News, str)> = [
+            (.Connected { address: address.clone(), id, nodes: 1 }, "connected to [::1]:8443, 1 node")
+            (.Connected { address: address.clone(), id, nodes: 2 }, "connected to [::1]:8443, 2 nodes")
+            (.Lost { address: address.clone(), why: .Duplicate, nodes: 0 },
+                "lost [::1]:8443, 0 nodes left: it is connected under another address")
+            (.Unreachable { address: address.clone(), why: .Banned },
+                "no connection to [::1]:8443: it sent false blocks a while ago")
+            (.Doubt(.Version),
+                "warning: the blocks of several nodes have a version that this program doesn't know: it may be too old")
+            (.Interrupted, "")
+            (.Chain(.Fork(fork)),
+                "the validator NQ07 0000 0000 0000 0000 0000 0000 0000 0000 made two blocks for one slot")
+            (.Chain(.ProtocolUpgrade { hash: election, version: 3 }),
+                "the chain uses version 3 of the protocol from now on")
+            (.Chain(.Extended(micro)), "block 457 $micro")
+            (.Chain(.Extended(election)), "block 456 $election final, elects the validators of epoch 3")
+            (.Chain(.Rebranched { reverted: [election], adopted: [election, micro] }),
+                "block 457 $micro, replaces 1 block")
+            (.Chain(.Rebranched { reverted: [micro, micro], adopted: [micro] }), "block 457 $micro, replaces 2 blocks")
+            (.Chain(.Finalized(election)), "")
+            (.Chain(.EpochFinalized(election)), "")
+            (.Chain(.Stored(micro)), "")
+        ]
+        for (item, line) in cases {
+            assert std.text.join(news_lines(Log { quiet: false, last: .Synced }, item, chain), "\n") == line
+            // While the client catches up, blocks are no news.
+            let is_block = line.starts_with("block ")
+            assert news_lines(Log { quiet: false, last: .Syncing }, item, chain).is_empty() == (is_block || line == "")
+            let is_left_out = line == "" || is_block && !line.contains("final")
+            // It doesn't matter whether the client is sure that it is up to date.
+            for last in [albatross_light.sync.Status.Waiting, .Stalled] {
+                assert news_lines(Log { quiet: false, last }, item, chain).is_empty() == (line == "")
+            }
+            // Once it has caught up, no final block is missed.
+            let again = Log { quiet: false, last: .Syncing, has_followed: true }
+            assert news_lines(again, item, chain).is_empty() == is_left_out
+            assert news_lines(Log { quiet: true, last: .Synced }, item, chain).is_empty() == is_left_out
+        }
+    }
+}
+
+test "a new status is told at once, and the progress once in a second" {
+    let blocks = provide { std.sys.SystemFs } { albatross_light.testkit.load_blocks("long_chain", 456)? }
+    provide { std.sys.Clock.Test } {
+        let (before, after) = (chain_of(blocks[..1])?, chain_of(blocks[..2])?)
+        let log = Log { quiet: false }
+        let told: Vec<str> = []
+        for (tenths, status, is_after) in [
+            (0u64, albatross_light.sync.Status.Connecting, false), (9, .Connecting, false), (10, .Connecting, false)
+            (11, .Syncing, false), (12, .Syncing, true), (20, .Syncing, true), (21, .Syncing, true), (50, .Syncing, true)
+            (51, .Waiting, true), (90, .Waiting, true), (91, .Synced, true), (100, .Synced, true), (101, .Stalled, true)
+            (120, .Stalled, true), (121, .Connecting, true),
+        ] {
+            for line in status_lines(mut log, status, if is_after { after } else { before }, tenths * (SECOND / 10)) {
+                told.push("$tenths: $line")
+            }
+        }
+        assert told == [
+            "10: waiting for nodes"
+            "11: catching up: block 456 in epoch 2"
+            "21: catching up: block 457 in epoch 3"
+            "51: agrees with too few nodes to be sure: block 457 in epoch 3"
+            "91: synced: block 457 in epoch 3"
+            "101: the latest block is more than a minute old by the clock of this computer: block 457 in epoch 3"
+            "121: waiting for nodes"
+        ]
+    }
+}

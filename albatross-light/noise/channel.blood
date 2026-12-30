@@ -1,0 +1,215 @@
+/// The way from a connection that carries bytes to one that carries those of Yamux, encrypted, between two
+/// nodes that know each other's identity. A state machine without input or output. See `src/io.rs` and
+/// `src/io/framed.rs` of the crate `libp2p-noise`.
+///
+/// Both sides agree on `/noise`, do the handshake, and then agree on Yamux inside of the encrypted stream.
+/// There is no second choice for either protocol, so everything goes out without waiting for the node to agree.
+namespace albatross_light.noise
+
+/// Why the connection has to end.
+@derive(Copy, Eq, Show)
+pub enum ChannelError {
+    /// The node didn't agree to use Noise.
+    NoNoise
+    /// The node's part of the handshake is no valid answer to ours.
+    BadHandshake
+    /// The node didn't prove who it is.
+    BadIdentity
+    /// It has our own identity: we dialed ourselves.
+    OwnPeer
+    /// A frame after the handshake was forged or damaged, or isn't the next one. Also if there were so many
+    /// that a key is used up.
+    BadFrame
+    /// The node didn't agree to use Yamux.
+    NoYamux
+}
+
+priv const NOISE: str = "/noise"
+priv const YAMUX: str = "/yamux/1.0.0"
+
+/// The most bytes of the stream in one frame. Its length has 16 bits and counts the tag.
+priv const MAX_PLAIN: u64 = 65535 - TAG_LEN
+
+/// What the next bytes from the node are.
+@derive(Copy, Eq)
+priv enum Phase {
+    /// The answer to `/noise`.
+    Noise
+    /// Its message of the handshake.
+    Handshake
+    /// The answer to Yamux, from the node with this id.
+    Yamux(PeerId)
+    /// The stream of Yamux.
+    Open
+    /// Of no interest, after a failure.
+    Failed(ChannelError)
+    /// Of no interest, after `wipe`.
+    Wiped
+}
+
+/// One connection. Of what the node sends it keeps no more than a single incomplete frame, at most 64 KiB.
+pub struct Channel {
+    priv phase: Phase
+    priv own: PeerId
+    priv remote: Option<PeerId>
+    /// Reads the node's answer to the latest proposal.
+    priv dialer: albatross_light.multistream.Dialer
+    /// The handshake, as long as it lasts: none or one. The secrets are in a `Vec` so that moving the channel
+    /// doesn't leave copies of them behind.
+    priv handshake: Vec<Handshake>
+    /// After the handshake: the key for what we send, and the one for what the node sends.
+    priv ciphers: Vec<Cipher>
+    /// The start of a frame, or of the answer to `/noise`.
+    priv held: std.bytes.Bytes
+    /// The start of the answer to Yamux, decrypted.
+    priv answer: std.bytes.Bytes
+    /// Bytes for the node that will be encrypted.
+    priv waiting: Vec<u8>
+    /// Bytes for the node as they are.
+    priv output: Vec<u8>
+}
+
+/// The channel of a connection that was just made. The secrets have to be random. The static one may be the same
+/// for all connections, the ephemeral one is for this one only.
+pub fn Channel.open(identity: Identity, static_secret: [u8; 32], ephemeral_secret: [u8; 32]) -> Channel {
+    let output = albatross_light.multistream.opening(NOISE)
+    let handshake = Handshake.start(identity, static_secret, ephemeral_secret, mut output)
+    Channel {
+        phase: .Noise
+        own: identity.id()
+        remote: .None
+        dialer: albatross_light.multistream.Dialer.new(NOISE)
+        handshake: [handshake]
+        ciphers: []
+        held: std.bytes.Bytes.new()
+        answer: std.bytes.Bytes.new()
+        waiting: albatross_light.multistream.opening(YAMUX)
+        output
+    }
+}
+
+/// Takes bytes from the node, cut anywhere, and appends to `plain` what they hold of the stream of Yamux, also
+/// if they lead to a failure later on. After one, the channel sends nothing more and only fails again.
+pub fn Channel.receive(mut c: Channel, bytes: [u8], mut plain: std.bytes.Bytes) fails { ChannelError } {
+    c.advance(bytes, mut plain) catch {
+        error => {
+            c.end(.Failed(error))
+            fail error
+        }
+    }
+}
+
+priv fn Channel.advance(mut c: Channel, bytes: [u8], mut plain: std.bytes.Bytes) fails { ChannelError } {
+    match c.phase {
+        .Noise => {
+            c.held.push_bytes(bytes)
+            let agreed = c.dialer.receive(mut c.held) catch { _ => fail .NoNoise }
+            if agreed {
+                c.phase = .Handshake
+                let rest = std.mem.take(mut c.held)
+                c.read_frames(rest.view_of(), mut plain)?
+            }
+        }
+        .Handshake | .Yamux(_) | .Open => c.read_frames(bytes, mut plain)?,
+        .Failed(error) => fail error,
+        .Wiped => {}
+    }
+}
+
+/// How long the frame is that starts like this, as far as one can tell: at least its two bytes of length.
+priv fn frame_len(start: [u8]) -> u64 {
+    if start.len() < 2 { 2 } else { 2 + (start[0].to_u64() << 8 | start[1].to_u64()) }
+}
+
+/// Takes frames apart and acts on those that are complete.
+priv fn Channel.read_frames(mut c: Channel, bytes: [u8], mut plain: std.bytes.Bytes) fails { ChannelError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let missing = frame_len(c.held) - c.held.len()
+        let to = std.num.min(at + missing, bytes.len())
+        c.held.push_bytes(bytes[at..to])
+        at = to
+        // With only the length there, this is true for an empty frame.
+        if c.held.len() == frame_len(c.held) {
+            let frame = std.mem.take(mut c.held)
+            c.read_frame(frame.view_range(2, frame.len()), mut plain)?
+        }
+    }
+}
+
+/// Acts on the content of a frame.
+priv fn Channel.read_frame(mut c: Channel, frame: [u8], mut plain: std.bytes.Bytes) fails { ChannelError } {
+    match c.phase {
+        .Handshake => c.end_handshake(frame)?,
+        .Yamux(id) => {
+            if !c.ciphers[1].open("", frame, mut c.answer) { fail .BadFrame }
+            let agreed = c.dialer.receive(mut c.answer) catch { _ => fail .NoYamux }
+            if agreed {
+                c.remote = .Some(id)
+                c.phase = .Open
+                let rest = std.mem.take(mut c.answer)
+                plain.push_bytes(rest)
+            }
+        }
+        .Open => if !c.ciphers[1].open("", frame, mut plain) { fail .BadFrame }
+        .Noise | .Failed(_) | .Wiped => {}
+    }
+}
+
+/// Reads the node's message of the handshake and answers it, unless we dialed ourselves. The answer tells the
+/// node who we are.
+priv fn Channel.end_handshake(mut c: Channel, message: [u8]) fails { ChannelError } {
+    let id = c.handshake[0].read_answer(message)?
+    if id == c.own { fail .OwnPeer }
+    let (sending, receiving) = c.handshake[0].finish(mut c.output)?
+    c.ciphers = [sending, receiving]
+    c.handshake[0].wipe()
+    c.handshake.clear()
+    c.dialer = albatross_light.multistream.Dialer.new(YAMUX)
+    c.phase = .Yamux(id)
+}
+
+/// Queues bytes of the stream of Yamux for the node. They go out as soon as the handshake allows it.
+pub fn Channel.send(mut c: Channel, plain: [u8]) {
+    if !(c.phase is .Failed(_) | .Wiped) { c.waiting.push_bytes(plain) }
+}
+
+/// Appends everything that can go to the node to `out`. The first bytes are there from the beginning. What was
+/// sent since the last time goes into as few frames as possible.
+pub fn Channel.take_output(mut c: Channel, mut out: Vec<u8>) {
+    out.push_bytes(c.output)
+    c.output.clear()
+    if c.ciphers.is_empty() { return }
+    let at: u64 = 0
+    while at < c.waiting.len() {
+        let to = std.num.min(at + MAX_PLAIN, c.waiting.len())
+        let start = out.len()
+        out.push_u16_be((to - at + TAG_LEN).to_u16())
+        if !c.ciphers[0].seal("", c.waiting.view_of()[at..to], mut out) {
+            out.truncate(start)
+            c.end(.Failed(.BadFrame))
+            return
+        }
+        at = to
+    }
+    c.waiting.clear()
+}
+
+/// The node, from the moment when it has proved who it is and both sides agreed to use Yamux.
+pub fn Channel.remote(c: Channel) -> Option<PeerId> { c.remote }
+
+/// Overwrites the keys, for the end of the connection. The channel ignores everything after that.
+pub fn Channel.wipe(mut c: Channel) { c.end(.Wiped) }
+
+/// Overwrites the keys and forgets all bytes.
+priv fn Channel.end(mut c: Channel, phase: Phase) {
+    for handshake in mut c.handshake { handshake.wipe() }
+    for cipher in mut c.ciphers { cipher.wipe() }
+    c.handshake = []
+    c.ciphers = []
+    c.held = std.bytes.Bytes.new()
+    c.answer = std.bytes.Bytes.new()
+    c.waiting = []
+    c.output = []
+    c.phase = phase
+}

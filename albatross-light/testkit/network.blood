@@ -1,0 +1,141 @@
+/// A simulated network for tests of the whole client. Its clock jumps to the next moment at which something happens.
+namespace albatross_light.testkit
+
+/// All that the client needs from the system. The nodes are in `Town`. They do their part whenever the client
+/// waits for something.
+pub bundle Network = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom
+    std.sys.Dns.Memory, albatross_light.transport.Names.Blocking, std.sys.Signals.Test, std.sys.Process.Test
+    Town.Memory, Town.Net, Town.Poll, Town.Signals
+}
+
+/// The nodes and their chain.
+pub struct World {
+    /// The chain, beginning with the block that the client starts from. Each other block comes at its own time.
+    pub blocks: Vec<albatross_light.block.Block> = []
+    /// The place of the last block that has come.
+    pub height: u64 = 0
+    /// The number of the last block that will ever come.
+    pub last: u32 = std.u32.MAX
+    pub hosts: Vec<Host> = []
+    /// When the user presses Ctrl-C.
+    pub interrupt_at: Option<u64> = .None
+    /// Whether the client's sockets take no bytes.
+    pub is_clogged: bool = false
+}
+
+/// Holds the world.
+pub shareable service Town {
+    /// Changes something, which may be nothing, and lets everybody do what is due.
+    fn change(f: (mut World) -> ())
+}
+
+pub layer Town.Memory(): Town needs { std.sim.ClockCtrl, std.sim.NetCtrl } {
+    let world: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    fn change(f: (mut World) -> ()) {
+        let (now, wall) = (std.sim.ClockCtrl.peek_ns(), std.sim.ClockCtrl.wall_now())
+        std.sync.Shared.with_mutex(world) { mut w =>
+            f(mut w)
+            act(mut w, now, wall)
+        }
+    }
+}
+
+/// Founds a network of so many honest nodes, whose numbers begin with 1. The chain is `fixtures/chain_long_chain.json`
+/// from the election block `first` on. It ends with block `head` for now, and one day with block `last`.
+pub fn found_network(first: u32, head: u32, last: u32, nodes: u8)
+    needs { std.sys.Fs, Town, std.sim.ClockCtrl }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
+{
+    let blocks = load_blocks("long_chain", first)?
+    let height = (head - first).to_u64()
+    std.sim.ClockCtrl.set_wall_base(blocks[height].timestamp().to_i64() * 1_000_000)
+    Town.change { mut w =>
+        w.hosts = [Host.new(n, blocks[0].hash()) for n in 1..nodes + 1]
+        w.blocks = std.mem.take(mut blocks)
+        w.height = height
+        w.last = last
+    }
+}
+
+/// Takes nothing from the client while the world is clogged. The nodes don't use this.
+pub layer Town.Net: std.sys.Net needs { std.sys.Net, Town } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let is_clogged = false
+        Town.change { mut w => is_clogged = w.is_clogged }
+        if is_clogged { fail std.sys.io(.WouldBlock, "") }
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+/// Lets the nodes act while the client waits.
+pub layer Town.Poll: std.sys.Poll needs { std.sys.Poll, Town, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64
+        fails { std.sys.IoError }
+    {
+        let start = std.sim.ClockCtrl.peek_ns()
+        let end = start.saturating_add(timeout_ns ?? std.u64.MAX)
+        while true {
+            let now = std.sim.ClockCtrl.peek_ns()
+            let wall = std.sim.ClockCtrl.wall_now()
+            let next = end
+            let is_interrupted = false
+            let is_clogged = false
+            // Lets everybody do what is due first, so that the next event is a later one.
+            Town.change { mut _w => }
+            Town.change { mut w =>
+                next = std.num.min(next, next_event(w, now, wall))
+                is_interrupted = w.interrupt_at is .Some(at) && at <= now
+                is_clogged = w.is_clogged
+            }
+            let _ = std.sys.Poll.wait(mut p, mut out, .Some(0))?
+            if is_clogged { out.retain { event => event.readable || event.hangup || event.error } }
+            if !out.is_empty() || is_interrupted || now >= end { return out.len() }
+            if std.sim.NetCtrl.next_delivery_ns() is .Some(at) { next = std.num.min(next, at) }
+            // Otherwise the test would never end.
+            assert next > now && next < std.u64.MAX
+            std.sim.ClockCtrl.set_mono(next)
+        }
+        0
+    }
+    ..
+}
+
+/// Has the signal of Ctrl-C arrive when its time has come.
+pub layer Town.Signals: std.sys.Signals needs { std.sys.Signals, Town, std.sim.ClockCtrl } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let now = std.sim.ClockCtrl.peek_ns()
+        let is_interrupted = false
+        Town.change { mut world =>
+            is_interrupted = world.interrupt_at is .Some(at) && at <= now
+            if is_interrupted { world.interrupt_at = .None }
+        }
+        if is_interrupted { .Some(.Int) } else { std.sys.Signals.try_recv(w)? }
+    }
+    ..
+}
+
+/// Lets new blocks come and all nodes act.
+priv fn act(mut w: World, now: u64, wall: std.time.Timestamp) needs { std.sim.NetCtrl } {
+    while next_block(w, now, wall) is .Some(at) && at <= now {
+        w.height += 1
+        for host in mut w.hosts { announce(mut host, w.blocks[w.height]) }
+    }
+    for host in mut w.hosts { act_as(mut host, w.blocks, w.height, now) }
+}
+
+/// When the next block comes.
+priv fn next_block(w: World, now: u64, wall: std.time.Timestamp) -> Option<u64> {
+    let .Some(block) = w.blocks.get_view(w.height + 1) else { return .None }
+    if block.block_number() > w.last { return .None }
+    let ns = block.timestamp() * 1_000_000
+    .Some(now + ns.saturating_sub(wall.ns.to_u64()))
+}
+
+/// When something happens next, if the client does nothing.
+priv fn next_event(w: World, now: u64, wall: std.time.Timestamp) -> u64 {
+    let at = std.num.min(next_block(w, now, wall) ?? std.u64.MAX, w.interrupt_at ?? std.u64.MAX)
+    for host in w.hosts { at = std.num.min(at, next_act(host, now)) }
+    at
+}

@@ -1,0 +1,83 @@
+/// Who a node is: the Ed25519 key that it proves to have, and the names that libp2p derives from it. See
+/// `peer_id.rs` and `keypair.rs` of the crate `libp2p-identity`. Nimiq's nodes have no other kinds of keys.
+namespace albatross_light.noise
+
+/// The Ed25519 key of a node, which is its identity.
+@derive(Copy, Eq, Hash)
+pub struct PeerId { pub key: [u8; 32] }
+
+impl std.Show for PeerId {
+    fn show(x: Self, mut s: str) { s.push(x.to_text()) }
+}
+
+/// What precedes the key in a public key's encoding: the type Ed25519, and the length.
+priv const KEY_PREFIX: [u8; 4] = [8, 1, 18, 32]
+/// What precedes the public key's encoding in a peer id: it isn't hashed, and its length.
+priv const ID_PREFIX: [u8; 2] = [0, 36]
+priv const ID_LEN: u64 = 38
+
+/// How long every peer id is as text: the number has 51 digits, and `1` stands for the leading zero byte.
+priv const TEXT_LEN: u64 = 52
+priv const DIGITS: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+/// The encoding of a public key, 36 bytes.
+priv fn push_public_key(mut out: Vec<u8>, id: PeerId) {
+    out.push_bytes(KEY_PREFIX)
+    out.push_bytes(id.key)
+}
+
+/// Reads the encoding of a public key. There is only one for each key.
+priv fn read_public_key(bytes: [u8]) -> Option<PeerId> {
+    if bytes.len() != 36 || !bytes.starts_with(KEY_PREFIX) { return .None }
+    let key: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut key, bytes[4..])
+    .Some(PeerId { key })
+}
+
+/// The 38 bytes that stand for the node in messages and addresses.
+pub fn PeerId.to_bytes(id: PeerId) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ID_LEN)
+    out.push_bytes(ID_PREFIX)
+    push_public_key(mut out, id)
+    out
+}
+
+/// The usual text form, Base58 of the bytes: 52 characters that start with `12D3KooW`.
+pub fn PeerId.to_text(id: PeerId) -> str {
+    let number = id.to_bytes()
+    let text = Vec.filled<u8>(TEXT_LEN, 0)
+    for i in 0..TEXT_LEN {
+        // Divides the number by 58. The remainder is the next digit from the right.
+        let rest: u32 = 0
+        for byte in mut number {
+            rest = rest << 8 | byte.to_u32()
+            byte = (rest / 58).to_u8()
+            rest %= 58
+        }
+        text[TEXT_LEN - 1 - i] = DIGITS.byte(rest.to_u64())
+    }
+    std.text.from_utf8_lossy(text)
+}
+
+/// Whether the node signed these bytes. False for keys of small order, for which signatures can be made up.
+pub fn PeerId.verifies(id: PeerId, bytes: [u8], signature: [u8; 64]) -> bool {
+    std.crypto.ed25519_verify_bytes(id.key, bytes, signature) is .Valid
+}
+
+/// Our own key. It can't be shown.
+pub struct Identity {
+    /// In a box, so that moving the identity leaves no copy of the secret behind.
+    priv seed: Box<[u8; 32]>
+    priv id: PeerId
+}
+
+/// The key that this secret stands for, which has to be random.
+pub fn Identity.from_seed(seed: [u8; 32]) -> Identity {
+    Identity { seed: Box.new(seed), id: PeerId { key: std.crypto.ed25519_public(seed) } }
+}
+
+/// How others know us.
+pub fn Identity.id(i: Identity) -> PeerId { i.id }
+
+/// Proves that the bytes are from us.
+pub fn Identity.sign(i: Identity, bytes: [u8]) -> [u8; 64] { std.crypto.ed25519_sign_bytes(i.seed.view(), bytes) }

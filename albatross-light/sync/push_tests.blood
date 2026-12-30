@@ -1,0 +1,257 @@
+namespace albatross_light.sync
+
+/// A client with one silent peer, and the recorded forks. They start with block 200, and then come the
+/// blocks in the order of the recording.
+priv fn forks() -> Net
+    needs { std.sys.Fs, std.sys.Clock, std.test.Asserts }
+    fails {
+        std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError, std.NotFound
+    }
+{
+    let net = network_of(recorded("forks", 200)?, 200)?
+    let _ = join(mut net, .Silent)
+    let _ = news(mut net)
+    net
+}
+
+/// Announces blocks of a recording by their places.
+priv fn announce_all(mut net: Net, places: [u64]) needs { std.sys.Clock, std.test.Asserts } {
+    for place in places {
+        let block = net.blocks[place].clone()
+        announce(mut net, 1, block)
+    }
+}
+
+test "a second block for the same slot is stored, and wins with the next one" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = forks()?
+        announce_all(mut net, [1, 2, 3, 6, 8])
+        expect_news(mut net, ["head 201", "head 202", "head 203", "fork", "stored 203", "1 back, head 204"])
+    }
+}
+
+test "a skip block can take the head back" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = forks()?
+        announce_all(mut net, [1, 2, 3, 10, 11, 12, 13, 17, 18])
+        assert net.sync.heads().number == 209
+        let _ = news(mut net)
+        announce_all(mut net, [19])
+        expect_news(mut net, ["2 back, head 208"])
+        assert net.sync.heads().number == 208
+    }
+}
+
+test "of a fork whose start is missing, the client gets the fork's blocks" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = forks()?
+        announce_all(mut net, [1, 2, 3, 8])
+        expect_news(mut net, ["head 201", "head 202", "head 203", "ask 1: blocks to 204"])
+        let (first, second) = (net.blocks[6].clone(), net.blocks[8].clone())
+        reply(mut net, 1, .MissingBlocks([first, second]))
+        expect_news(mut net, ["fork", "stored 203", "1 back, head 204"])
+    }
+}
+
+test "each step pushes one block, and the head can be told in between" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 459)?
+        net.pushes = false
+        let peer = join(mut net, .Honest)
+        pass(mut net, 0)
+        assert news(mut net).len() == 2 && peer == 1
+        for number in 456u32..459 {
+            assert net.sync.busy() && net.sync.heads().number == number
+            assert net.sync.heads().head == block_at(net, number).hash()
+            step(mut net)
+            expect_news(mut net, ["head ${number + 1}"])
+        }
+        assert !net.sync.busy()
+        step(mut net)
+        expect_news(mut net, [])
+        let heads = net.sync.heads()
+        assert heads.macro_head == net.blocks[0].hash() && heads.election_head == heads.macro_head
+    }
+}
+
+test "the blocks of a peer that has left are still pushed" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 459)?
+        net.pushes = false
+        let peer = join(mut net, .Honest)
+        pass(mut net, 0)
+        leave(mut net, peer)
+        let _ = news(mut net)
+        net.pushes = true
+        settle(mut net)
+        expect_news(mut net, ["head 457", "head 458", "head 459"])
+    }
+}
+
+test "the good blocks before a bad one are taken" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 460)?
+        let peer = join(mut net, .Silent)
+        let head = head_at(net, 460)
+        reply(mut net, peer, head)
+        let _ = news(mut net)
+        let blocks = [block_at(net, number) for number in 457u32..461]
+        blocks[2] = with_bad_votes(blocks[2])
+        reply(mut net, peer, .MissingBlocks(blocks))
+        expect_news(mut net, ["head 457", "head 458", "ban 1: InvalidJustification"])
+        assert !net.sync.busy()
+    }
+}
+
+test "of a chain that nobody has signed, nothing is taken" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 460)?
+        let peer = join(mut net, .Silent)
+        let parent = block_at(net, 456).hash()
+        let blocks: Vec<albatross_light.block.Block> = []
+        for number in 457u32..461 {
+            let .Micro(m) = block_at(net, number) else { fail std.NotFound {} }
+            let header = m.header().to_owned()
+            header.parent_hash = parent
+            header.state_root = [1; 32]
+            let block = albatross_light.block.MicroBlock.new(header, m.justification.clone())
+            parent = block.hash()
+            blocks.push(.Micro(block))
+        }
+        reply(mut net, peer, head_of(460, parent))
+        let _ = news(mut net)
+        reply(mut net, peer, .MissingBlocks(blocks))
+        expect_news(mut net, ["ban 1: InvalidJustification"])
+    }
+}
+
+test "wrong votes for an election block only harm the peer that sent them" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 585)?
+        let _ = join(mut net, .BadVotes)
+        for _ in 0..2 { let _ = join(mut net, .Honest) }
+        pass(mut net, 0)
+        let told = news(mut net).filter { line => !line.starts_with("ask") }
+        assert told == ["ban 1: InvalidJustification", "head 584", "other event", "final", "head 585"]
+        assert net.nodes.len() == 2
+    }
+}
+
+test "a good block after a refused one is fetched again" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 458)?
+        net.pushes = false
+        for _ in 0..2 { let _ = join(mut net, .Honest) }
+        let _ = news(mut net)
+        let (first, second) = (block_at(net, 457), block_at(net, 458))
+        announce(mut net, 1, with_bad_votes(first))
+        announce(mut net, 2, second)
+        assert net.sync.work.len() == 2
+        net.pushes = true
+        settle(mut net)
+        expect_news(mut net, ["ban 1: InvalidJustification", "ask 2: blocks to 458"])
+        pass(mut net, 0)
+        expect_news(mut net, ["head 457", "head 458"])
+    }
+}
+
+test "blocks that have become final in the meantime are skipped" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 488)?
+        for _ in 0..2 { let _ = join(mut net, .Silent) }
+        let head = head_at(net, 460)
+        reply(mut net, 1, head)
+        net.pushes = false
+        let checkpoint = block_at(net, 488)
+        announce(mut net, 2, checkpoint)
+        let blocks = [block_at(net, number) for number in 457u32..461]
+        reply(mut net, 1, .MissingBlocks(blocks))
+        assert net.sync.work.len() == 2
+        let _ = news(mut net)
+        net.pushes = true
+        settle(mut net)
+        expect_news(mut net, ["head 488", "final"])
+        assert net.sync.peers.all { p => p.strikes == 0 }
+    }
+}
+
+test "only so many blocks wait" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        net.pushes = false
+        let .Micro(m) = block_at(net, 457) else { fail std.NotFound {} }
+        for peer in 1u64..=5 {
+            let _ = join(mut net, .Silent)
+            for i in 0u8..20 {
+                let header = m.header().to_owned()
+                header.state_root[0] = i
+                header.state_root[1] = peer.to_u8()
+                announce(mut net, peer, .Micro(albatross_light.block.MicroBlock.new(header, m.justification.clone())))
+            }
+        }
+        assert net.sync.work.len() == MAX_WORK
+        // What was left out is a claim that has to wait as well.
+        assert net.sync.peers[4].tip.is_some() && net.asked.all { a => a.what is .Head }
+        let _ = news(mut net)
+        net.pushes = true
+        settle(mut net)
+        assert net.sync.work.is_empty() && news(mut net).contains("ban 1: InvalidJustification")
+        // The fifth one can now be asked.
+        assert net.nodes.len() == 1 && net.asked.any { a => a.peer == 5 && a.what is .MissingBlocks { .. } }
+    }
+}
+
+/// The same network, but the client has to start with this block.
+priv fn starting_with(net: Net, block: albatross_light.block.Block) -> Net {
+    let own = net.clone()
+    let anchor = albatross_light.block.Checkpoint { block_number: block.block_number(), hash: block.hash() }
+    own.sync = Sync.new(net.sync.chain.clone(), .Some(anchor), 0)
+    own
+}
+
+test "the first block to fetch is the one to start with" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let base = network(328, 585)?
+        let net = starting_with(base, block_at(base, 584))
+        let liar = join(mut net, .BadVotes)
+        assert net.sync.status(0, 1) == .Connecting && liar == 1
+        pass(mut net, 0)
+        // Its hash is trusted, so nobody has to sign it.
+        expect_news(mut net, [
+            "ask 1: head", "ask 1: block 584", "head 584", "other event", "final"
+            "ask 1: blocks to 585", "ban 1: InvalidJustification"
+        ])
+        // The chain has this one already.
+        let other = starting_with(base, block_at(base, 328))
+        assert other.sync.start is .Done
+    }
+}
+
+test "without the block to start with, the client gets no further" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let base = network(456, 456)?
+        let net = starting_with(base, block_at(base, 584))
+        start_ticks(mut net)
+        for _ in 0..2 { let _ = join(mut net, .Honest) }
+        pass(mut net, 2 * SECOND)
+        assert net.sync.status(0, 1) == .Syncing
+        pass(mut net, 28 * SECOND)
+        let told = news(mut net).filter { line => !line.starts_with("ask") }
+        assert told == ["drop 1: EmptyPromise", "drop 2: EmptyPromise"]
+        assert net.sync.status(0, 1) == .Connecting && net.sync.heads().number == 456
+    }
+}
+
+test "if the block to start with is refused, the client says so and goes on without it" {
+    provide { std.sys.SystemFs, SlowClock } {
+        let base = network(456, 585)?
+        for (number, why) in [(584u32, "Clock"), (488, "InvalidBlockType"), (457, "InvalidBlockType")] {
+            let net = starting_with(base, block_at(base, number))
+            let _ = join(mut net, .Honest)
+            pass(mut net, 0)
+            let told = news(mut net)
+            assert told[..4] == ["ask 1: head", "ask 1: block $number", "doubt: $why", "ask 1: epochs after 456"]
+            assert net.sync.start is .Done
+        }
+    }
+}

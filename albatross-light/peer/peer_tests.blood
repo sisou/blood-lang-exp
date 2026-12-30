@@ -1,0 +1,275 @@
+namespace albatross_light.peer
+
+test "a connection is set up, however the node's bytes are cut" {
+    for step in [1u64, 2, 3, 5, 11, 64, 1000, std.u64.MAX] {
+        let l = begun(step)?
+        assert l.peer.id() == .Some(theirs().id())
+        // The answer to a proposal is the same lines.
+        assert l.node.take(PINGS) == albatross_light.multistream.opening(PING)
+        assert l.node.take(NODE_GOSSIP) == albatross_light.multistream.opening("/meshsub/1.3.0")
+        assert l.node.take(NODE_DISCOVERY) == albatross_light.multistream.opening("/nimiq/discovery/0.0.1")
+        assert l.node.agree(OUR_DISCOVERY, "/nimiq/discovery/0.0.1") == unhex(albatross_light.testkit.OUR_HANDSHAKE)
+        l.node.send(NODE_DISCOVERY, unhex(albatross_light.testkit.HANDSHAKE))
+        l.run()?
+        assert l.events.is_empty()
+        l.node.send(NODE_DISCOVERY, unhex(ACKNOWLEDGEMENT_WITH_CONTACT))
+        l.run()?
+        assert l.events == ["joined", "1 contacts"]
+        assert l.node.take(OUR_DISCOVERY) == unhex(albatross_light.testkit.OUR_ACKNOWLEDGEMENT)
+        assert l.node.agree(OUR_GOSSIP, "/meshsub/1.3.0") == unhex(GREETING)
+        l.run()?
+        assert l.node.heard.len() == 5
+        assert !l.node.heard.any({ h => h.finished || h.reset })
+    }
+}
+
+/// Whether the connection has ended for this reason: whatever comes next fails like that, and nothing goes out.
+priv fn check_ended(mut l: Line, why: Why) {
+    let events: Vec<Event> = []
+    assert (try l.peer.receive("more", l.now, sample_heads(), mut events)) == .Err(why)
+    assert (try l.peer.tick(l.now)) == .Err(why)
+    l.peer.ask(1, .Head, l.now)
+    let out: Vec<u8> = []
+    l.peer.take_output(mut out)
+    assert out.is_empty() && events.is_empty()
+}
+
+test "a channel that breaks ends the connection" {
+    let start = Line {}
+    assert (try start.receive("\x13/multistream/1.0.0\n\x03na\n")) == .Err(.Channel(.NoNoise))
+    check_ended(mut start, .Channel(.NoNoise))
+
+    let own = Line { node: albatross_light.testkit.Node.new(ours()) }
+    assert (try own.run()) == .Err(.Channel(.OwnPeer))
+    check_ended(mut own, .Channel(.OwnPeer))
+
+    let later = joined(std.u64.MAX)?
+    assert (try later.receive(all([[0, 16], Vec.filled(16, 1)]))) == .Err(.Channel(.BadFrame))
+    check_ended(mut later, .Channel(.BadFrame))
+}
+
+test "a node that breaks the rules for streams or leaves is left" {
+    for (frame, why) in [
+        (b"\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", albatross_light.yamux.Violation.GoAway(0))
+        (b"\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", .BadHeader)
+        // Streams of the node have even numbers.
+        (b"\x00\x00\x00\x01\x00\x00\x00\x09\x00\x00\x00\x00", .BadStream)
+    ] {
+        let l = joined(std.u64.MAX)?
+        // What it did before counts.
+        l.peer.ask(7, .Head, l.now)
+        l.run()?
+        let _ = l.node.agree(5, "/nimiq/reqres/0.0.1")
+        l.node.send(5, framed([1, 4]))
+        let last = l.node.take_output()
+        l.node.seal(frame)
+        last.push_bytes(l.node.output)
+        assert (try l.receive(last)) == .Err(.Streams(why))
+        assert l.events == ["7: Failure.RateLimited"]
+        check_ended(mut l, .Streams(why))
+    }
+}
+
+test "what comes in one piece with a broken frame counts" {
+    let l = joined(std.u64.MAX)?
+    l.peer.ask(7, .Head, l.now)
+    l.run()?
+    let _ = l.node.agree(5, "/nimiq/reqres/0.0.1")
+    l.node.send(5, framed([1, 4]))
+    let bytes = l.node.take_output()
+    bytes.push_bytes([0, 0])
+    assert (try l.receive(bytes)) == .Err(.Channel(.BadFrame))
+    assert l.events == ["7: Failure.RateLimited"]
+}
+
+test "a node that fails the discovery handshake is left" {
+    let wrong_network = unhex(albatross_light.testkit.HANDSHAKE)
+    wrong_network[60] ^= 1
+    let wrong_nonce = unhex(albatross_light.testkit.ACKNOWLEDGEMENT)
+    wrong_nonce[wrong_nonce.len() - 4] ^= 1
+    let cases: Vec<(Vec<u8>, albatross_light.messages.DiscoveryError)> = [
+        (wrong_network, .WrongNetwork)
+        (unhex(albatross_light.testkit.ACKNOWLEDGEMENT), .WrongMessage)
+        (all([unhex(albatross_light.testkit.HANDSHAKE), wrong_nonce]), .BadSignature)
+        (std.bytes.of_str("GET / HTTP/1.1"), .Garbled)
+    ]
+    for (bytes, error) in cases {
+        let l = begun(std.u64.MAX)?
+        l.node.send(NODE_DISCOVERY, bytes)
+        assert (try l.run()) == .Err(.Discovery(error))
+        assert l.events.is_empty()
+        check_ended(mut l, .Discovery(error))
+    }
+}
+
+test "a node that refuses the discovery handshake or gives it up is left" {
+    for i in 0..5u64 {
+        let l = begun(std.u64.MAX)?
+        match i {
+            0 => l.node.send(OUR_DISCOVERY, "\x13/multistream/1.0.0\n\x03na\n")
+            1 => l.node.reset(OUR_DISCOVERY)
+            2 => l.node.finish(OUR_DISCOVERY)
+            3 => l.node.reset(NODE_DISCOVERY)
+            _ => l.node.finish(NODE_DISCOVERY)
+        }
+        assert (try l.run()) == .Err(.NoDiscovery)
+        check_ended(mut l, .NoDiscovery)
+    }
+}
+
+test "the streams for discovery don't matter after the handshake" {
+    let l = joined(std.u64.MAX)?
+    // Nor does what the node says on those of ours that it only has to listen to.
+    for stream in [NODE_DISCOVERY, OUR_DISCOVERY, OUR_GOSSIP] { l.node.send(stream, "of no interest") }
+    l.run()?
+    assert !l.node.heard.any({ h => h.finished || h.reset })
+    l.node.finish(NODE_DISCOVERY)
+    l.node.reset(OUR_DISCOVERY)
+    l.run()?
+    assert l.events.is_empty()
+    l.wait(START + 59 * SECOND)?
+}
+
+test "the handshakes have ten seconds" {
+    // The node says nothing at all, or stops at some point.
+    let mute = Line {}
+    assert mute.peer.deadline() == START + 10 * SECOND
+    assert (try mute.wait(START + 10 * SECOND - 1)).is_ok()
+    mute.now = START + 10 * SECOND
+    assert (try mute.tick()) == .Err(.SetupTooSlow)
+    check_ended(mut mute, .SetupTooSlow)
+
+    let l = begun(std.u64.MAX)?
+    l.wait(START + 9 * SECOND)?
+    l.node.send(NODE_DISCOVERY, unhex(albatross_light.testkit.HANDSHAKE))
+    l.run()?
+    assert (try l.wait(START + 10 * SECOND)) == .Err(.SetupTooSlow)
+
+    // This doesn't count any more once they are done.
+    let done = joined(std.u64.MAX)?
+    done.wait(START + 59 * SECOND)?
+}
+
+test "a node that says nothing for a minute is left" {
+    let l = joined(std.u64.MAX)?
+    assert l.peer.deadline() == START + 60 * SECOND
+    for i in 1..=10u64 {
+        l.wait(START + i * 55 * SECOND)?
+        l.node.send(PINGS, "a ping")
+        l.run()?
+        assert l.peer.deadline() == l.now + 60 * SECOND
+    }
+    let last = l.now
+    l.wait(last + 60 * SECOND - 1)?
+    assert (try l.wait(last + 60 * SECOND)) == .Err(.Silent)
+    check_ended(mut l, .Silent)
+}
+
+test "a node that owes an answer and says nothing at all is left soon" {
+    let l = joined(std.u64.MAX)?
+    l.wait(START + 5 * SECOND)?
+    l.peer.ask(1, .Head, l.now)
+    l.run()?
+    assert l.peer.deadline() == START + 13 * SECOND
+    // Whatever it says, it is there.
+    l.wait(START + 12 * SECOND)?
+    l.node.send(PINGS, "a ping")
+    l.run()?
+    assert l.peer.deadline() == START + 20 * SECOND
+    // Further questions give it no more time.
+    l.peer.ask(2, .Head, l.now)
+    l.wait(START + 19 * SECOND)?
+    l.peer.ask(3, .Head, l.now)
+    assert (try l.wait(START + 20 * SECOND)) == .Err(.Silent)
+}
+
+test "the keys can be wiped at any time" {
+    for l in [Line {}, joined(std.u64.MAX)?] {
+        let m = l.clone()
+        m.peer.wipe()
+        let out: Vec<u8> = []
+        m.peer.take_output(mut out)
+        assert out.is_empty()
+    }
+}
+
+/// Something that a node could send on a stream, or nearly.
+priv fn some_bytes(mut random: std.rand.Rng) -> Vec<u8> {
+    let bytes: Vec<u8> = match random.below(12) {
+        0 => albatross_light.multistream.opening(SERVED[random.below(SERVED.len())])
+        1 => std.bytes.of_str("\x13/multistream/1.0.0\n\x03na\n")
+        2 => unhex(albatross_light.testkit.HANDSHAKE)
+        3 => unhex(ACKNOWLEDGEMENT_WITH_CONTACT)
+        4 => framed([0xa5, 3])
+        5 => framed([1, random.below(6).to_u8()])
+        6 => framed(all([[0, 7], Vec.filled(96, 8)]))
+        7 => unhex("141a1222100a0c626c6f636b2d686561646572183c")
+        8 => Vec.filled(random.below(3000), random.below(256).to_u8())
+        _ => Vec.from_fn(random.below(40), { _ => random.below(256).to_u8() })
+    }
+    // Often in one piece with something else, sometimes cut or changed.
+    if random.below(4) == 0 { bytes.push_bytes(some_bytes(mut random)) }
+    if random.below(8) == 0 { bytes.truncate(random.below(bytes.len() + 1)) }
+    if random.below(8) == 0 && !bytes.is_empty() { bytes[random.below(bytes.len())] ^= 1u8 << random.below(8).to_u8() }
+    bytes
+}
+
+/// Does something as a node.
+priv fn act(mut l: Line, mut random: std.rand.Rng) {
+    let streams = [h.stream for h in l.node.heard if !h.reset]
+    let stream = if streams.is_empty() { 2 } else { streams[random.below(streams.len())] }
+    match random.below(20) {
+        0 | 1 | 2 => { let _ = l.node.open(SERVED[random.below(SERVED.len())]) }
+        3 => l.node.finish(stream)
+        4 => l.node.reset(stream)
+        5 => l.node.is_generous = !l.node.is_generous
+        6 => if random.below(20) == 0 { l.node.seal(some_bytes(mut random)) }
+        _ => l.node.send(stream, some_bytes(mut random))
+    }
+}
+
+test "no node brings the peer down or fills it up" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let (ends, answered): (u64, u64) = (0, 0)
+    for _ in 0..40u64 {
+        let l = if random.below(4) == 0 { begun(std.u64.MAX)? } else { joined(std.u64.MAX)? }
+        l.step = 1 + random.below(4000)
+        let was_joined = is_joined(l.peer)
+        let open: Set<str> = Set.new()
+        for request in 0..200u64 {
+            act(mut l, mut random)
+            if random.below(4) == 0 {
+                l.peer.ask(request, .Head, l.now)
+                open.insert("$request")
+            }
+            if random.below(20) == 0 {
+                let number = random.below(request + 1)
+                l.peer.forget(number)
+                open.remove("$number")
+            }
+            let result = if random.below(10) == 0 { try l.wait(l.now + random.below(20 * SECOND)) } else { try l.run() }
+            for event in l.take_events() {
+                if event.ends_with("contacts") || event.starts_with("block") { continue }
+                if event.starts_with("joined") {
+                    assert !was_joined
+                    was_joined = true
+                } else {
+                    // Each request has one end.
+                    assert open.remove(event.split(":")[0])
+                    answered += 1
+                }
+            }
+            if result is .Err(why) {
+                check_ended(mut l, why)
+                ends += 1
+                break
+            }
+            assert l.peer.inbound.len() <= MAX_INBOUND
+            assert l.peer.outbound.count({ s => s.purpose is .Request { .. } }) == open.len()
+            assert l.peer.outbound.len() <= open.len() + 2
+            assert l.peer.closing.all({ c => c.until > l.now - STREAM_TIME })
+            for s in l.peer.inbound { if s.use_of is .Ping { assert l.peer.session.unsent(s.stream) <= MAX_ECHO } }
+        }
+    }
+    assert ends > 0 && answered > 0
+}

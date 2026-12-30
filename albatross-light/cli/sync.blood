@@ -1,0 +1,231 @@
+/// The command `sync`.
+namespace albatross_light.cli
+
+/// The arguments of `sync`.
+@derive(cli.Command)
+priv struct Follow {
+    @cli.Command(positional: true, default: "main", help: "The network")
+    network: Network
+    // Trust comes from the signatures of the validators, not from who a node is.
+    @cli.Command(
+        value_name: "ADDRESS"
+        help: "Call this node first instead of the built-in ones; can be repeated. A peer id at its end isn't checked"
+    )
+    node: Vec<str>
+    @cli.Command(value_name: "FILE", help: "Start from this election block, for a network of your own")
+    genesis: Option<std.path.OsPath>
+    @cli.Command(value_name: "FILE", help: "Trust the certificates in this PEM file instead of the system's")
+    roots: Option<std.path.OsPath>
+    @cli.Command(help: "Stop as soon as the client is up to date")
+    once: bool
+    @cli.Command(help: "Show only blocks that are final")
+    quiet: bool
+}
+
+/// What the client starts with.
+priv struct Start {
+    chain: albatross_light.chain.Blockchain
+    /// A later election block to start from.
+    anchor: Option<albatross_light.block.Checkpoint>
+    nodes: Vec<albatross_light.transport.Address>
+    roots: tls.TrustStore
+}
+
+priv fn prepare(plan: Follow) -> Start
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots }
+    fails { Unusable }
+{
+    let network = network_id(plan.network)
+    let anchor = albatross_light.block.election_checkpoint(network)
+    let chain = match plan.genesis {
+        .Some(path) => {
+            let file = cli.RawOperand { path: path.clone() }
+            let block = read_block(read_input(file)?) catch {
+                Unusable { reason } => fail Unusable { reason: "${title(file)}: $reason" }
+            }
+            let policy = albatross_light.block.Policy.for_network(network)
+            let .Macro(genesis) = move block else { fail Unusable { reason: "${title(file)}: not an election block" } }
+            anchor = .None
+            albatross_light.chain.Blockchain.with_genesis(network, policy, move genesis)
+        }
+        .None => albatross_light.chain.Blockchain.new(network),
+    }
+    let .Some(chain) = move chain else {
+        fail Unusable { reason: "no chain of ${network.name()} can start from this block" }
+    }
+    let nodes = albatross_light.client.seeds(network)
+    if !plan.node.is_empty() { nodes = [] }
+    for text in plan.node {
+        nodes.push(albatross_light.transport.Address.parse(text) catch {
+            _ => fail Unusable { reason: "$text: not an address like /dns4/seed.example.com/tcp/443/wss" }
+        })
+    }
+    if nodes.is_empty() {
+        fail Unusable { reason: "no nodes of ${network.name()} are known: name some with --node" }
+    }
+    let roots = match plan.roots {
+        .Some(path) => {
+            let file = cli.RawOperand { path: path.clone() }
+            let pem = read_input(file) catch {
+                Unusable { reason } => fail Unusable { reason: "${title(file)}: $reason" }
+            }
+            let roots = tls.TrustStore.from_pem(pem) catch {
+                error => fail Unusable { reason: "${title(file)}: no certificates: ${tls_text(error)}" }
+            }
+            if roots.len() == 0 { fail Unusable { reason: "${title(file)}: no certificates" } }
+            roots
+        }
+        .None => tls.TrustStore.system() catch {
+            error => fail Unusable {
+                reason: "the certificates of this system can't be read, name others with --roots: ${tls_text(error)}"
+            }
+        },
+    }
+    Start { chain, anchor, nodes, roots }
+}
+
+/// Follows the chain of a network until the user ends it. Returns the exit status.
+priv fn follow(plan: Follow) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Process, albatross_light.transport.Services }
+    fails { std.sys.IoError }
+{
+    let start = prepare(plan) catch {
+        Unusable { reason } => {
+            complain(reason)
+            return 1
+        }
+    }
+    let Start { chain, anchor, nodes, roots } = move start
+    let from = match anchor { .Some(c) => c.block_number, .None => chain.head().block_number() }
+    say("${network_id(plan.network).name()} from block $from, ${counted(nodes.len(), "known node")}")?
+    let client = albatross_light.client.Client.open(move chain, anchor, nodes, move roots)?
+    defer client.close()
+    let status = watch(mut client, plan) catch {
+        std.sys.IoError { kind, .. } => {
+            complain("cannot go on: ${kind.message()}")
+            1
+        }
+    }
+    // The answer of a name server that nobody needs any more can take half a minute.
+    if client.disconnect() { std.sys.Process.exit(status) }
+    status
+}
+
+/// Tells what the client does until it's time to stop. Returns the exit status.
+priv fn watch(mut client: albatross_light.client.Client, plan: Follow) -> u8
+    needs { std.sys.Stdio, albatross_light.transport.Services }
+    fails { std.sys.IoError }
+{
+    let log = Log { quiet: plan.quiet }
+    let news: Vec<albatross_light.client.News> = []
+    loop {
+        client.poll(mut news, .None)?
+        for item in news {
+            match item {
+                .Interrupted => {
+                    say("stopped at ${head_text(client.chain())}")?
+                    return if plan.once { 1 } else { 0 }
+                }
+                .Chain(.CheckpointMismatch(hash)) => {
+                    complain("the chain has an election block that isn't the one this program knows: ${hash.to_hex()}")
+                    return 1
+                }
+                _ => for line in news_lines(log, item, client.chain()) { say(line)? }
+            }
+        }
+        for line in status_lines(mut log, client.status(), client.chain(), std.sys.Clock.now()) { say(line)? }
+        if plan.once && log.last == .Synced { return 0 }
+    }
+}
+
+/// Writes a line with the time, in UTC.
+priv fn say(line: str) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    std.sys.Stdio.write_out("${time[11..19]} $line\n")?
+}
+
+/// Decides what is worth a line.
+@derive(Copy)
+priv struct Log {
+    /// Whether to leave out micro blocks.
+    quiet: bool
+    last: albatross_light.sync.Status = .Connecting
+    /// Whether the client had caught up before.
+    has_followed: bool = false
+    /// When the last line about the progress was written.
+    progress_at: u64 = 0
+    /// The head that it named.
+    progress: u32 = 0
+}
+
+/// The time between two lines about the progress.
+priv const PROGRESS: u64 = 1_000_000_000
+
+/// Something that happened, in a few words.
+priv fn news_lines(log: Log, item: albatross_light.client.News, chain: albatross_light.chain.Blockchain) -> Vec<str> {
+    match item {
+        .Connected { address, nodes, .. } => ["connected to ${address.name()}, ${counted(nodes, "node")}"],
+        .Lost { address, why, nodes } => ["lost ${address.name()}, ${counted(nodes, "node")} left: ${end_text(why)}"],
+        .Unreachable { address, why } => ["no connection to ${address.name()}: ${end_text(why)}"],
+        .Doubt(doubt) => ["warning: ${doubt_text(doubt)}"],
+        .Interrupted => [],
+        .Chain(event) => match event {
+            .Fork(proof) => ["the validator ${address_text(proof.validator_address())} made two blocks for one slot"],
+            .ProtocolUpgrade { version, .. } => ["the chain uses version $version of the protocol from now on"],
+            .Extended(hash) => block_line(log, chain, hash, ""),
+            .Rebranched { reverted, adopted } => {
+                let .Some(hash) = adopted.get_cloned(adopted.len() - 1) else { return [] }
+                block_line(log, chain, hash, ", replaces ${counted(reverted.len(), "block")}")
+            }
+            _ => [],
+        }
+    }
+}
+
+/// A new head.
+priv fn block_line(
+    log: Log, chain: albatross_light.chain.Blockchain, hash: albatross_light.block.BlockHash, note: str,
+) -> Vec<str> {
+    let .Some(block) = chain.block(hash) else { return [] }
+    // While the client catches up, `status_lines` tells how far it is. But whoever waits for final blocks wants
+    // to see those as well that came a little late.
+    let is_behind = log.last is .Connecting | .Syncing
+    if is_behind && !(log.has_followed && block.is_macro()) { return [] }
+    let number = block.block_number()
+    if block.is_election(chain.policy()) {
+        let epoch = chain.policy().epoch_at(number) + 1
+        return ["block $number ${hash.to_hex()} final, elects the validators of epoch $epoch$note"]
+    }
+    if block.is_macro() { return ["block $number ${hash.to_hex()} final$note"] }
+    if log.quiet { [] } else { ["block $number ${hash.to_hex()}$note"] }
+}
+
+/// What to say if the client's status has changed, or while it catches up.
+priv fn status_lines(
+    mut log: Log, now: albatross_light.sync.Status, chain: albatross_light.chain.Blockchain, time: u64,
+) -> Vec<str> {
+    let number = chain.head().block_number()
+    let changed = now != log.last
+    log.last = now
+    log.has_followed = log.has_followed || !(now is .Connecting | .Syncing)
+    if now is .Syncing | .Connecting {
+        if !changed && (number == log.progress || time - log.progress_at < PROGRESS) { return [] }
+        log.progress = number
+        log.progress_at = time
+        return [if now is .Syncing { "catching up: ${head_text(chain)}" } else { "waiting for nodes" }]
+    }
+    if !changed { return [] }
+    match now {
+        .Synced => ["synced: ${head_text(chain)}"],
+        // Either the chain stands still, or the clock is wrong.
+        .Stalled => ["the latest block is more than a minute old by the clock of this computer: ${head_text(chain)}"],
+        _ => ["agrees with too few nodes to be sure: ${head_text(chain)}"],
+    }
+}
+
+priv fn head_text(chain: albatross_light.chain.Blockchain) -> str {
+    let number = chain.head().block_number()
+    "block $number in epoch ${chain.policy().epoch_at(number)}"
+}
+
+priv fn counted(count: u64, what: str) -> str { if count == 1 { "1 $what" } else { "$count ${what}s" } }

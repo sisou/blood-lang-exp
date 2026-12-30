@@ -4,10 +4,14 @@ An experimental port of the light client of [Nimiq](https://www.nimiq.com)'s Alb
 
 A light client follows the chain without executing it. It downloads block headers and checks that the right validator made each block and that enough validators voted for each macro block.
 
-**This is an experiment.** Nobody has audited it or the cryptography in it. It has checked recorded blocks of Nimiq's test network, but it has never been connected to a network itself. Don't trust it with anything of value.
+It connects to Nimiq's nodes by itself, catches up and follows the chain live. No Rust is involved.
+
+**This is an experiment.** Nobody has audited it, the cryptography in it, or Blood's TLS. Don't trust it with anything of value.
 
 ## What it does
 
+- **Talks to nodes** over WebSocket and TLS 1.3, with the protocols of libp2p that they use: Noise for encryption, Yamux for streams, Gossipsub for new blocks, and Nimiq's own requests and handshake.
+- **Stays up to date** with the help of up to eight nodes at once. It believes none of them: each block has to pass the checks. A slow node is overtaken by another, one that sends false blocks is avoided, and lost ones are called again.
 - **Decodes and hashes blocks** of the Albatross protocol, for the main network, the test network and upstream's unit test network, including their genesis blocks.
 - **Checks them** as upstream does: the rules for each block and its place in the chain, the proposer's signature, the random seed, and the votes for macro blocks and skip blocks.
 - **Follows the chain**: forks, changes of branch, validator elections, protocol upgrades, proofs that a proposer made two blocks for one slot, and forgetting old blocks.
@@ -17,7 +21,8 @@ All the cryptography that Blood's standard library lacks is written in Blood too
 
 Not ported:
 
-- the network: finding peers, requesting blocks, and the sync protocols built on that
+- serving others: the client doesn't pass on blocks, and tells nodes no more than where its chain ends
+- finding nodes through a distributed hash table; it asks the nodes that it knows for others
 - transactions, accounts and the proofs that they are part of a block
 - micro blocks with a body (light clients ask for blocks without)
 - the zero-knowledge proof sync
@@ -28,13 +33,36 @@ Install [Blood](https://blood-lang.org) 0.0.26, then:
 
 ```sh
 ./build.sh                                      # makes ./albatross-light
+./albatross-light sync test                     # follow the test network until Ctrl-C
 ./albatross-light genesis main                  # the first block of the main network and its validators
 ./albatross-light block fixtures/genesis_test.dat
 ./albatross-light replay fixtures/chain_*.json  # push recorded blocks and compare with upstream
-blood test                                      # about 45 seconds; faster with --release
+blood test                                      # one to a few minutes; faster with --release
 ```
 
-As a library:
+`sync` calls the seed nodes that upstream has in its configuration. `--node` calls others, `--once` stops as soon as the client is up to date, and `sync --help` shows the rest. The client only calls itself up to date if it is connected to three nodes, or all if it knows fewer, if two thirds of them agree with it, and if the latest block is less than a minute old. So the clock of the computer has to be right. For the main network it starts from the election block that upstream's release trusts too, for the test network from the first block.
+
+The nodes see your address, as they do with any client. Each connection uses a new key, and nothing is stored.
+
+As a library, the whole client:
+
+```blood
+let .Some(chain) = albatross_light.chain.Blockchain.new(.TestAlbatross) else { return }
+let anchor = albatross_light.block.election_checkpoint(.TestAlbatross)
+let nodes = albatross_light.client.seeds(.TestAlbatross)
+let client = albatross_light.client.Client.open(chain, anchor, nodes, tls.TrustStore.system()?)?
+defer client.close()
+let news: Vec<albatross_light.client.News> = []
+loop {
+    client.poll(mut news, .None)?
+    for item in news { .. }       // Connected, Lost, Chain(Extended(hash)), ..
+    let head = client.chain().head()
+}
+```
+
+`main` in [`cli/main.blood`](cli/main.blood) shows the layers that it needs.
+
+Or only the chain:
 
 ```blood
 let .Some(chain) = albatross_light.chain.Blockchain.new(.MainAlbatross) else { return }
@@ -45,9 +73,11 @@ for event in pushed.events { .. } // Extended, Rebranched, Finalized, Fork, ..
 
 ## How it is checked
 
-Upstream's Rust code is the reference. The code in [`oracle/`](oracle/) runs it at a fixed commit and records what it does in [`fixtures/`](fixtures/): results of the cryptography, valid and damaged blocks, and eight made-up chains with 1,185 steps and 14,950 queries. The tests repeat all of it and compare every result, event and answer. `oracle/generate.sh` writes these fixtures again; it needs Rust and a few minutes.
+Upstream's Rust code is the reference. The code in [`oracle/`](oracle/) runs it at a fixed commit and records what it does in [`fixtures/`](fixtures/): results of the cryptography, valid and damaged blocks, network messages, and eight made-up chains with 1,185 steps and 14,950 queries. The tests repeat all of it and compare every result, event and answer. `oracle/generate.sh` writes these fixtures again. Three others it can't write: `yamux.json` and `noise.json` are recordings of connections to one of upstream's nodes, the latter with a second handshake that another implementation computed, and `gossipsub.json` holds messages that such nodes sent on several connections. The script needs Git, Perl, Rust 1.97.1 or newer, [the packages that upstream is built with](https://github.com/nimiq/core-rs-albatross#installation), and a few minutes.
 
 During development the port was also compared with upstream on random chains (more than 400,000 pushed blocks) and on random input for each layer. The only differences were the intended ones below. That comparison is not part of this folder.
+
+The client as a whole is tested in a simulated network whose nodes go away, fall silent or send false blocks. It has also followed local networks of upstream's own nodes for hours, through broken connections, slow lines and validator elections. **It hasn't been tried on the public networks yet.**
 
 ### Blocks of the real network
 
@@ -89,13 +119,19 @@ Medians of `blood bench` on a shared 4-core cloud machine, so only a rough guide
 
 | Folder | |
 |---|---|
-| [`chain/`](chain/) | the chain itself: pushing blocks, branches, sync, lookups |
+| [`client/`](client/) | the client as a whole: the event loop, and which nodes to connect to |
+| [`sync/`](sync/) | what to ask which node, and how to judge the nodes |
+| [`peer/`](peer/) | one connection: Nimiq's messages on one side, encrypted bytes on the other |
+| [`transport/`](transport/), [`noise/`](noise/), [`multistream/`](multistream/), [`yamux/`](yamux/), [`gossipsub/`](gossipsub/), [`protobuf/`](protobuf/), [`messages/`](messages/) | the parts of a connection: WebSocket and TLS, encryption, choice of protocols, streams, new blocks, requests |
+| [`chain/`](chain/) | the chain itself: pushing blocks, branches, jumping ahead, lookups |
 | [`block/`](block/) | blocks, validators, hashes, encoding, and the rules that need no signatures |
 | [`bls/`](bls/) | MNT6-753 fields, curves and pairing, BLS signatures |
 | [`curve25519/`](curve25519/) | Ed25519 signatures and the random seeds |
 | [`replay/`](replay/), [`cli/`](cli/) | reading recorded chains, and the command line program |
-| [`testkit/`](testkit/) | loading fixtures in tests |
+| [`testkit/`](testkit/) | for tests: loading fixtures, and a simulated network with nodes |
 | [`oracle/`](oracle/), [`fixtures/`](fixtures/) | upstream's behaviour and the Rust programs that record it |
+
+Everything between `client/` and the network's bytes except `transport/` is a state machine without input or output of its own: bytes and the time go in, bytes and events come out. So the tests can cut the input anywhere, let time pass at will, and play the nodes.
 
 Comments name the upstream file that a piece of code follows.
 

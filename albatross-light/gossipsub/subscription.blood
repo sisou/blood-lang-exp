@@ -1,0 +1,349 @@
+/// The receiving side of gossipsub, for one topic at one node, as a state machine without input or output.
+///
+/// The protocol is that of the crate `libp2p-gossipsub` 0.50, with Nimiq's settings from
+/// `network-libp2p/src/config.rs`. Each side opens one stream and writes only there. The node pushes new
+/// messages to us while we are in its mesh, which we ask for with GRAFT and which it ends with PRUNE. To
+/// others it announces ids now and then (IHAVE), and sends what they ask for (IWANT).
+///
+/// Messages aren't passed on to other nodes, so there is nothing to tell the node about them.
+namespace albatross_light.gossipsub
+
+/// The versions of the protocol, the best first. They differ in nothing that matters here.
+pub const PROTOCOLS: [str; 4] = ["/meshsub/1.3.0", "/meshsub/1.2.0", "/meshsub/1.1.0", "/meshsub/1.0.0"]
+
+/// Why a node's stream can't be read any further.
+@derive(Copy, Eq, Show)
+pub enum Violation {
+    /// The length of an RPC is above 1 MiB, or has more bytes than it needs.
+    BadLength
+    /// An RPC isn't Protobuf.
+    BadRpc
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// The longest RPC, without its length. = `MIN_SUPPORTED_MSG_SIZE`
+priv const MAX_RPC: u64 = 1024 * 1024
+
+/// The ids of messages are remembered at least this long. = `duplicate_cache_time`
+priv const REMEMBER: u64 = 60 * SECOND
+/// If more messages than this come in that time, the oldest ids are forgotten earlier.
+priv const MAX_SEEN: u64 = 1024
+
+/// How many messages are asked for at most in each `ASK_PERIOD`, none of them twice.
+priv const MAX_ASKED: u64 = 100
+priv const ASK_PERIOD: u64 = SECOND
+
+/// How long to stay out of the mesh, in seconds, if the node doesn't say so. = `prune_backoff`
+priv const DEFAULT_BACKOFF: u64 = 60
+/// The longest time to stay out that is respected, in seconds. = `MAX_REMOTE_PRUNE_BACKOFF_SECONDS`
+priv const MAX_BACKOFF: u64 = 3600
+/// What is added to it, in seconds. The node starts the time again if we are early.
+priv const BACKOFF_SLACK: u64 = 2
+
+/// The keys of the fields that are used, see `src/generated/rpc.proto` of the crate.
+priv const RPC_SUBSCRIPTION: u64 = 0x0a
+priv const RPC_PUBLISH: u64 = 0x12
+priv const RPC_CONTROL: u64 = 0x1a
+priv const SUBSCRIPTION_SUBSCRIBE: u64 = 0x08
+priv const SUBSCRIPTION_TOPIC: u64 = 0x12
+priv const MESSAGE_DATA: u64 = 0x12
+priv const MESSAGE_TOPIC: u64 = 0x22
+priv const CONTROL_IHAVE: u64 = 0x0a
+priv const CONTROL_IWANT: u64 = 0x12
+priv const CONTROL_GRAFT: u64 = 0x1a
+priv const CONTROL_PRUNE: u64 = 0x22
+priv const IHAVE_TOPIC: u64 = 0x0a
+priv const IHAVE_ID: u64 = 0x12
+priv const IWANT_ID: u64 = 0x0a
+priv const GRAFT_TOPIC: u64 = 0x0a
+priv const PRUNE_TOPIC: u64 = 0x0a
+priv const PRUNE_BACKOFF: u64 = 0x18
+
+/// A subscription to one topic at one node. It holds the part of an RPC that has arrived, so at most 1 MiB,
+/// and at most 2148 ids.
+pub struct Subscription {
+    priv topic: str
+    /// How long a message may be. Longer ones are dropped.
+    priv max_message: u64
+    /// What has arrived of the length of the next RPC, and how many bits that is.
+    priv length: u64
+    priv length_bits: u32
+    /// The start of an RPC that hasn't arrived in full, and how much of it is still to come.
+    priv held: std.bytes.Bytes
+    priv left: u64
+    /// The messages that were handed on.
+    priv seen: Seen
+    /// The messages that were asked for in the period that started at `asked_since`.
+    priv asked: std.BTreeSet<MessageId>
+    priv asked_since: u64
+    /// When to ask for a place in the mesh again, if the node sent us out of it.
+    priv graft_at: Option<u64>
+}
+
+/// A subscription whose messages have at most `max_message` bytes.
+pub fn Subscription.new(topic: str, max_message: u64) -> Subscription {
+    Subscription {
+        topic: topic.clone()
+        max_message
+        length: 0
+        length_bits: 0
+        held: std.bytes.Bytes.new()
+        left: 0
+        seen: Seen { recent: std.BTreeSet.new(), older: std.BTreeSet.new(), since: 0 }
+        asked: std.BTreeSet.new()
+        asked_since: 0
+        graft_at: .None
+    }
+}
+
+/// The first bytes on a stream that we opened: subscribes, and asks for a place in the mesh unless
+/// the node sent us out of it recently.
+pub fn Subscription.greeting(mut s: Subscription, now: u64) -> Vec<u8> {
+    let subscription: Vec<u8> = []
+    albatross_light.block.push_varint(mut subscription, SUBSCRIPTION_SUBSCRIBE)
+    albatross_light.block.push_varint(mut subscription, 1)
+    albatross_light.protobuf.push_field(mut subscription, SUBSCRIPTION_TOPIC, s.topic)
+    let rpc: Vec<u8> = []
+    albatross_light.protobuf.push_field(mut rpc, RPC_SUBSCRIPTION, subscription)
+    if s.graft_at.is_none() || s.is_graft_due(now) { s.push_graft(mut rpc) }
+    let out: Vec<u8> = []
+    push_rpc(mut out, rpc)
+    out
+}
+
+/// When `tick` has something to do.
+pub fn Subscription.next_tick(s: Subscription) -> Option<u64> { s.graft_at }
+
+/// Asks for a place in the mesh again, once the time that the node set is over.
+pub fn Subscription.tick(mut s: Subscription, now: u64, mut reply: Vec<u8>) {
+    if !s.is_graft_due(now) { return }
+    let rpc: Vec<u8> = []
+    s.push_graft(mut rpc)
+    push_rpc(mut reply, rpc)
+}
+
+priv fn Subscription.is_graft_due(s: Subscription, now: u64) -> bool { s.graft_at is .Some(at) && at <= now }
+
+/// Appends the request for a place in the mesh to an RPC. There is no answer if the node agrees.
+priv fn Subscription.push_graft(mut s: Subscription, mut rpc: Vec<u8>) {
+    s.graft_at = .None
+    let graft: Vec<u8> = []
+    albatross_light.protobuf.push_field(mut graft, GRAFT_TOPIC, s.topic)
+    push_control(mut rpc, CONTROL_GRAFT, graft)
+}
+
+/// Prepares for a new stream of the node, which replaces the one before. Forgets a half-read RPC and nothing else.
+pub fn Subscription.restart(mut s: Subscription) {
+    s.length = 0
+    s.length_bits = 0
+    s.held = std.bytes.Bytes.new()
+    s.left = 0
+}
+
+/// Takes bytes from the node's stream, however they are cut. Appends new messages of the topic to
+/// `messages`, and to `reply` what has to go out on our stream after the greeting. Who made a message and
+/// what is in it isn't checked.
+///
+/// After a violation the stream has to be ended, and `restart` called before the next one is read. What
+/// came before the violation was appended all the same.
+pub fn Subscription.receive(
+    mut s: Subscription,
+    bytes: [u8],
+    now: u64,
+    mut messages: Vec<Vec<u8>>,
+    mut reply: Vec<u8>,
+) fails { Violation } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        if s.left == 0 {
+            s.read_length(bytes[at])?
+            at += 1
+            continue
+        }
+        let n = std.num.min(s.left, bytes.len() - at)
+        let part = bytes[at..at + n]
+        at += n
+        s.left -= n
+        if s.left == 0 && s.held.is_empty() {
+            s.read_rpc(part, now, mut messages, mut reply) catch { _ => fail .BadRpc }
+            continue
+        }
+        s.held.push_bytes(part)
+        if s.left == 0 {
+            let rpc = std.mem.take(mut s.held)
+            s.read_rpc(rpc, now, mut messages, mut reply) catch { _ => fail .BadRpc }
+        }
+    }
+}
+
+/// Takes the next byte of an RPC's length, a varint as short as possible.
+priv fn Subscription.read_length(mut s: Subscription, byte: u8) fails { Violation } {
+    s.length |= (byte & 0x7f).to_u64() << s.length_bits
+    if byte >= 0x80 {
+        // Three bytes are enough for the longest RPC.
+        if s.length_bits == 14 { fail .BadLength }
+        s.length_bits += 7
+        return
+    }
+    if byte == 0 && s.length_bits > 0 || s.length > MAX_RPC { fail .BadLength }
+    s.left = s.length
+    s.length = 0
+    s.length_bits = 0
+}
+
+priv fn Subscription.read_rpc(
+    mut s: Subscription,
+    rpc: [u8],
+    now: u64,
+    mut messages: Vec<Vec<u8>>,
+    mut reply: Vec<u8>,
+) fails { albatross_light.protobuf.Malformed } {
+    let r = std.bytes.Reader.new(rpc)
+    while albatross_light.protobuf.next_field(mut r)? is .Some(field) {
+        match field.key {
+            RPC_PUBLISH => s.read_message(field.bytes, now, mut messages)?,
+            RPC_CONTROL => s.read_control(field.bytes, now, mut reply)?,
+            _ => {}
+        }
+    }
+}
+
+/// Hands on a message if it's new, of our topic and not too long.
+priv fn Subscription.read_message(
+    mut s: Subscription,
+    message: [u8],
+    now: u64,
+    mut messages: Vec<Vec<u8>>,
+) fails { albatross_light.protobuf.Malformed } {
+    if !s.is_ours(message, MESSAGE_TOPIC)? { return }
+    let data: [u8] = ""
+    let r = std.bytes.Reader.new(message)
+    while albatross_light.protobuf.next_field(mut r)? is .Some(field) {
+        if field.key == MESSAGE_DATA { data = field.bytes }
+    }
+    if data.len() <= s.max_message && s.seen.insert(message_id(s.topic, data), now) { messages.push(data.to_vec()) }
+}
+
+priv fn Subscription.read_control(
+    mut s: Subscription,
+    control: [u8],
+    now: u64,
+    mut reply: Vec<u8>,
+) fails { albatross_light.protobuf.Malformed } {
+    let r = std.bytes.Reader.new(control)
+    while albatross_light.protobuf.next_field(mut r)? is .Some(field) {
+        match field.key {
+            CONTROL_IHAVE => s.read_ihave(field.bytes, now, mut reply)?,
+            // The node took us into its mesh by itself.
+            CONTROL_GRAFT => if s.is_ours(field.bytes, GRAFT_TOPIC)? { s.graft_at = .None },
+            CONTROL_PRUNE => s.read_prune(field.bytes, now)?,
+            _ => {}
+        }
+    }
+}
+
+/// Asks for those of the announced messages that we don't have.
+priv fn Subscription.read_ihave(mut s: Subscription, ihave: [u8], now: u64, mut reply: Vec<u8>)
+    fails { albatross_light.protobuf.Malformed }
+{
+    if !s.is_ours(ihave, IHAVE_TOPIC)? { return }
+    if now >= s.asked_since + ASK_PERIOD {
+        s.asked.clear()
+        s.asked_since = now
+    }
+    let iwant: Vec<u8> = []
+    let r = std.bytes.Reader.new(ihave)
+    while s.asked.len() < MAX_ASKED && albatross_light.protobuf.next_field(mut r)? is .Some(field) {
+        if field.key != IHAVE_ID || field.bytes.len() != 32 { continue }
+        let id = MessageId { bytes: [0; 32] }
+        let _ = std.slice.copy_bytes(mut id.bytes, field.bytes)
+        if !s.seen.contains(id) && s.asked.insert(id) {
+            albatross_light.protobuf.push_field(mut iwant, IWANT_ID, id.bytes)
+        }
+    }
+    if iwant.is_empty() { return }
+    let rpc: Vec<u8> = []
+    push_control(mut rpc, CONTROL_IWANT, iwant)
+    push_rpc(mut reply, rpc)
+}
+
+/// The node sent us out of its mesh, or refused to take us in, for some time.
+priv fn Subscription.read_prune(mut s: Subscription, prune: [u8], now: u64)
+    fails { albatross_light.protobuf.Malformed }
+{
+    if !s.is_ours(prune, PRUNE_TOPIC)? { return }
+    let backoff: u64 = 0
+    let r = std.bytes.Reader.new(prune)
+    while albatross_light.protobuf.next_field(mut r)? is .Some(field) {
+        if field.key == PRUNE_BACKOFF { backoff = field.number }
+    }
+    if backoff == 0 { backoff = DEFAULT_BACKOFF }
+    let until = now + (std.num.min(backoff, MAX_BACKOFF) + BACKOFF_SLACK) * SECOND
+    // The node keeps the later time as well.
+    s.graft_at = .Some(std.num.max(s.graft_at ?? 0, until))
+}
+
+/// Whether the topic in a message, which is the field `key`, is ours. The topic can stand behind everything else.
+priv fn Subscription.is_ours(s: Subscription, message: [u8], key: u64) -> bool
+    fails { albatross_light.protobuf.Malformed }
+{
+    let is_ours = false
+    let r = std.bytes.Reader.new(message)
+    while albatross_light.protobuf.next_field(mut r)? is .Some(field) {
+        if field.key == key { is_ours = std.bytes.eq(field.bytes, s.topic) }
+    }
+    is_ours
+}
+
+/// The ids of messages that were handed on, at most twice `MAX_SEEN`. After `REMEMBER`, or when there are
+/// `MAX_SEEN`, the recent ones become the older ones, and those that were it before are forgotten.
+///
+/// They are in trees and not in hash tables, because the node chooses the ids and could make them collide.
+priv struct Seen {
+    recent: std.BTreeSet<MessageId>
+    older: std.BTreeSet<MessageId>
+    /// When the first of the recent ones came.
+    since: u64
+}
+
+priv fn Seen.contains(seen: Seen, id: MessageId) -> bool { seen.recent.contains(id) || seen.older.contains(id) }
+
+/// Remembers an id. False if it's known already.
+priv fn Seen.insert(mut seen: Seen, id: MessageId, now: u64) -> bool {
+    if seen.contains(id) { return false }
+    if seen.recent.len() == MAX_SEEN || now >= seen.since + REMEMBER {
+        seen.older = std.mem.take(mut seen.recent)
+        seen.since = now
+    }
+    seen.recent.insert(id)
+}
+
+/// Nimiq's id for a message.
+@derive(Copy)
+priv struct MessageId { bytes: [u8; 32] }
+
+priv fn message_id(topic: str, data: [u8]) -> MessageId {
+    let hash = std.crypto.Sha256.new()
+    hash.update(topic)
+    hash.update(data)
+    MessageId { bytes: hash.finish() }
+}
+
+impl std.Ord for MessageId {
+    fn cmp(a: MessageId, b: MessageId) -> std.Ordering { std.bytes.cmp(a.bytes, b.bytes) }
+    fn unordered(_id: MessageId) -> bool { false }
+}
+
+/// Appends a control message to an RPC that has none yet.
+priv fn push_control(mut rpc: Vec<u8>, key: u64, body: [u8]) {
+    let control: Vec<u8> = []
+    albatross_light.protobuf.push_field(mut control, key, body)
+    albatross_light.protobuf.push_field(mut rpc, RPC_CONTROL, control)
+}
+
+/// Appends an RPC with its length.
+priv fn push_rpc(mut out: Vec<u8>, rpc: [u8]) {
+    albatross_light.block.push_varint(mut out, rpc.len())
+    out.push_bytes(rpc)
+}

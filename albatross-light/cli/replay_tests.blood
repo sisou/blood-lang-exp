@@ -49,7 +49,7 @@ test "a replay goes through all files" {
 /// Replays a recording in which some text was replaced.
 priv fn replay_altered(recording: str, from: str, to: str) -> Ran
     needs {
-        std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock
+        std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl, System
     }
     fails { std.Malformed, std.sys.IoError }
 {

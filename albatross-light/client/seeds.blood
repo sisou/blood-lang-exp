@@ -1,0 +1,24 @@
+/// The light client as a whole: it finds nodes, stays connected to several of them and follows the
+/// chain with their help.
+namespace albatross_light.client
+
+/// The nodes that a client of this network calls first.
+/// See `seed_nodes` in `lib/src/config/config_file/client.example.toml`.
+pub fn seeds(network: albatross_light.block.NetworkId) -> Vec<albatross_light.transport.Address> {
+    let hosts: Vec<str> = match network {
+        .MainAlbatross => [
+            "aurora.seed.nimiq.com", "catalyst.seed.nimiq.network", "cipher.seed.nimiq-network.com",
+            "eclipse.seed.nimiq.cloud", "lumina.seed.nimiq.systems", "nebula.seed.nimiq.com",
+            "nexus.seed.nimiq.network", "polaris.seed.nimiq-network.com", "photon.seed.nimiq.cloud",
+            "pulsar.seed.nimiq.systems", "quasar.seed.nimiq.com", "solstice.seed.nimiq.network",
+            "vortex.seed.nimiq.cloud", "zenith.seed.nimiq.systems",
+        ],
+        .TestAlbatross => [
+            "seed1.pos.nimiq-testnet.com", "seed2.pos.nimiq-testnet.com", "seed3.pos.nimiq-testnet.com",
+            "seed4.pos.nimiq-testnet.com",
+        ],
+        _ => [],
+    }
+    let port: u16 = if network == .MainAlbatross { 443 } else { 8443 }
+    [albatross_light.transport.Address { host: host.clone(), port, secure: true } for host in hosts]
+}

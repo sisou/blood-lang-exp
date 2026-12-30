@@ -147,6 +147,25 @@ pub fn Block.decode(bytes: [u8]) -> Block fails { DecodeError } {
     block
 }
 
+/// Reads the header of a new block as nodes announce it: with the justification that belongs to it, and
+/// without anything that tells of a body. Ignores bytes after it, like upstream's network layer.
+/// = `BlockHeaderMessage` in `consensus/src/messages/mod.rs`
+pub fn Block.decode_announcement(bytes: [u8]) -> Block fails { DecodeError } {
+    let r = std.bytes.Reader.new(bytes)
+    match read_variant(mut r, 2)? {
+        0 => {
+            let header = read_macro_header(mut r)?
+            let proof = read_tendermint_proof(mut r)?
+            .Macro(MacroBlock.new(header, .None, .Some(proof)))
+        }
+        _ => {
+            let header = read_micro_header(mut r)?
+            let justification = read_micro_justification(mut r)?
+            .Micro(MicroBlock.new(header, .Some(justification)))
+        }
+    }
+}
+
 /// Reads a block from Base64 text, which may be broken into lines. `None` if it does not hold one.
 pub fn Block.from_base64(text: str) -> Option<Block> {
     let .Ok(bytes) = try std.enc.base64_decode_vec(text.replace("\n", ""), .Standard) else { return .None }

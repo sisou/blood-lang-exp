@@ -1,8 +1,10 @@
 /// Helpers for the tests in this folder.
 namespace albatross_light.cli
 
-/// An empty machine whose clock stands at 1970.
-priv bundle Sandbox = { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed }
+/// An empty machine on an empty network, whose clock stands at 1970 as long as nobody waits.
+priv bundle Sandbox = { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, Offline }
+
+priv bundle Offline = { albatross_light.testkit.Network, std.sys.TlsRoots.Empty }
 
 /// What a run of the program left behind.
 priv struct Ran { status: u8, out: str, err: str }
@@ -10,7 +12,7 @@ priv struct Ran { status: u8, out: str, err: str }
 /// Runs the program with these arguments.
 priv fn run(args: [str]) -> Ran
     needs {
-        std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock
+        std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl, System
     }
     fails { std.Malformed }
 {
@@ -20,4 +22,40 @@ priv fn run(args: [str]) -> Ran
     std.sys.Stdio.Capture.clear_stderr()
     let status = cli.run_as<Args>("", "") { args => perform(args) }
     Ran { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// The arguments for a client of a network that `found_network` made, and those for its nodes.
+priv const PLAYED: str = "sync unit --genesis genesis.dat"
+priv const NODE_1: str = "--node /ip4/127.0.0.1/tcp/9001/ws"
+priv const NODE_2: str = "--node /ip4/127.0.0.1/tcp/9002/ws"
+
+/// Founds a network of so many nodes whose chain starts with the election block 456, which is in the file
+/// `genesis.dat`. It ends with block `head` for now, and one day with block `last`. Ctrl-C comes at `end`.
+priv fn found_network(nodes: u8, head: u32, last: u32, end: u64)
+    needs { std.sys.Fs, albatross_light.testkit.Town, std.sim.ClockCtrl }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
+{
+    provide { std.sys.SystemFs } { albatross_light.testkit.found_network(456, head, last, nodes)? }
+    let genesis: Vec<u8> = []
+    albatross_light.testkit.Town.change { mut w =>
+        genesis = w.blocks[0].encode()
+        w.interrupt_at = .Some(end)
+    }
+    std.sys.Fs.write("genesis.dat", genesis)?
+}
+
+/// A chain that begins with the first one of these blocks, and has the others as well. Sets the clock to its time.
+priv fn chain_of(blocks: [albatross_light.block.Block]) -> albatross_light.chain.Blockchain
+    needs { std.sys.Clock, std.sys.Clock.TestControl }
+    fails { std.NotFound, albatross_light.chain.PushError }
+{
+    let .Some(genesis) = blocks[0].as_macro() else { fail std.NotFound {} }
+    let chain = albatross_light.chain.Blockchain.with_genesis(
+        .UnitAlbatross, albatross_light.block.Policy.unit(), genesis.to_owned()) ?? fail std.NotFound {}
+    std.sys.Clock.Test.reset()
+    std.sys.Clock.Test.advance(std.time.millis(genesis.header().timestamp.to_i64()))
+    for block in blocks[1..] { let _ = chain.push(block.clone())? }
+    chain
 }

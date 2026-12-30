@@ -1,0 +1,58 @@
+namespace albatross_light.transport
+
+test "addresses are read" {
+    for (text, host, port, secure) in [
+        ("/dns4/seed1.example.com/tcp/443/wss", "seed1.example.com", 443u16, true),
+        ("/ip4/127.0.0.1/tcp/28450/ws", "127.0.0.1", 28450, false),
+        ("/ip6/::1/tcp/8443/tls/ws/p2p/12D3KooW", "::1", 8443, true),
+    ] {
+        assert Address.parse(text)? == Address { host: host.clone(), port, secure }
+    }
+    assert Address.parse("/dns/example.com/tcp/80/ws")?.secure == false
+}
+
+test "other addresses are refused" {
+    for text in [
+        "", "/", "/dns4/a/tcp/443", "/dns4/a/tcp/0/ws", "/dns4/a/tcp/65536/ws", "/dns4/a/udp/1/ws",
+        "dns4/a/tcp/1/ws", "/ip4/1.2.3/tcp/1/ws", "/ip6/1.2.3.4/tcp/1/ws", "/dns4//tcp/1/ws",
+        "/dns4/a b/tcp/1/ws", "/dns4/a\r\nx/tcp/1/ws", "/dns4/a/tcp/1/ws/x", "/dns4/a/tcp/1/quic",
+        "/memory/1/tcp/1/ws", "/dns4/a/tcp/1/p2p/x",
+    ] {
+        assert (try Address.parse(text)).is_err()
+    }
+}
+
+test "addresses have a binary form" {
+    for (text, binary) in [
+        ("/ip4/203.0.113.7/tcp/8443/ws", "04cb0071070620fbdd03"),
+        ("/ip6/2001:db8::1/tcp/8443/ws", "2920010db80000000000000000000000010620fbdd03"),
+        ("/dns4/seed1.example.com/tcp/443/wss", "361173656564312e6578616d706c652e636f6d0601bbde03"),
+    ] {
+        assert Address.parse(text)?.to_bytes() == std.enc.hex_decode_vec(binary)?
+        assert Address.from_bytes(std.enc.hex_decode_vec(binary)?) == .Some(Address.parse(text)?)
+    }
+    // `dns6`, `tls/ws`, and a peer id at the end.
+    let other = b"\x37\x01a\x06\x01\xbb\xc0\x03\xdd\x03\xa5\x03\x02id"
+    assert Address.from_bytes(other) == .Some(Address { host: "a", port: 443, secure: true })
+    for len in 0..other.len() { assert Address.from_bytes(other[..len]).is_some() == (len == 10) }
+}
+
+test "other addresses in binary are refused" {
+    for binary in [
+        // No port, UDP, port 0, no WebSocket, something after it, a relay's address for another node.
+        "0401020304", "0401020304910201bb", "0401020304060000dd03", "04010203040601bb",
+        "04010203040601bbdd0306", "04010203040601bbdd03a503026964a202a503026964",
+        // Names with a slash, a line break and a colon, one that isn't UTF-8, and an empty one.
+        "3603612f620601bbdd03", "3603610a620601bbdd03", "3603613a620601bbdd03", "3601ff0601bbdd03", "36000601bbdd03",
+    ] {
+        assert Address.from_bytes(std.enc.hex_decode_vec(binary)?) is .None
+    }
+}
+
+test "the Host header" {
+    assert host_header(Address { host: "a.b", port: 443, secure: true }) == "a.b"
+    assert host_header(Address { host: "a.b", port: 80, secure: false }) == "a.b"
+    assert host_header(Address { host: "a.b", port: 443, secure: false }) == "a.b:443"
+    assert host_header(Address { host: "::1", port: 443, secure: true }) == "[::1]"
+    assert host_header(Address { host: "::1", port: 9, secure: true }) == "[::1]:9"
+}

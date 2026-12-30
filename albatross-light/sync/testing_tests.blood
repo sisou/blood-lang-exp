@@ -1,0 +1,562 @@
+/// Helpers for the tests in this folder: a made-up network of nodes around a client. Its blocks are
+/// recorded ones, and its time doesn't pass by itself.
+namespace albatross_light.sync
+
+/// A clock that always shows the time of the recordings.
+priv layer RecordedClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_800_000_000_000_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+priv const MS: u64 = 1_000_000
+
+/// How a node behaves.
+@derive(Copy, Eq, Show)
+priv enum Manner {
+    Honest
+    /// Never answers.
+    Silent
+    /// Answers questions for its head, and no others.
+    HeadsOnly
+    /// Names election blocks, but doesn't send any blocks.
+    ListsOnly
+    /// Ends each request like this.
+    Fails(albatross_light.messages.Failure)
+    /// Says that its chain is as long as can be.
+    FarAhead
+    /// Names a block that nobody has.
+    MadeUpHead
+    /// Names election blocks that nobody has signed, and has them.
+    MadeUpEpochs
+    /// The same, but doesn't have them.
+    MissingEpochs
+    /// Names micro blocks as election blocks.
+    MicroEpochs
+    /// Names too many election blocks.
+    TooManyEpochs
+    /// Sends the last block, whatever it is asked for.
+    WrongBlocks
+    /// Leaves out the first blocks.
+    CutBlocks
+    /// Leaves out all blocks.
+    NoBlocks
+    /// Sends the right blocks with wrong signatures.
+    BadVotes
+}
+
+/// A node, and the connection to it.
+priv struct Node {
+    peer: u64
+    manner: Manner
+    /// How many blocks it is behind.
+    lag: u64
+    /// How long it takes to answer. The time varies by half of it up and down.
+    delay: u64
+    /// Whether it comes back when it was dropped or has left. If it was banned, after a minute.
+    returns: bool = false
+    /// How often it may still be asked for its head, for election blocks' hashes, for a block, and for blocks.
+    limits: Vec<Budget> = []
+}
+
+/// Something that is going to happen.
+priv enum Mail {
+    Tick
+    Grow
+    Join(Node)
+    Leave
+    Announce { peer: u64, place: u64 }
+    Answer { peer: u64, request: u64, response: albatross_light.messages.Response }
+    Fail { peer: u64, request: u64, failure: albatross_light.messages.Failure }
+}
+
+priv struct Sent { at: u64, order: u64, mail: Mail }
+
+/// A request that the client waits for.
+priv struct Asked { peer: u64, request: u64, what: albatross_light.messages.Request, at: u64 }
+
+/// A client and the network around it.
+priv struct Net {
+    sync: Sync
+    /// The main chain, also the blocks that will come after the last one, whose place is `head`. From
+    /// `main_len` on there are others.
+    blocks: Vec<albatross_light.block.Block>
+    places: Map<albatross_light.block.BlockHash, u64>
+    main_len: u64
+    head: u64
+    /// Whether all nodes pass on new blocks, at some time in the second after.
+    gossip: bool
+    /// How many percent of these announcements get lost.
+    loss: u64
+    /// Blocks come after up to so many seconds.
+    pace: u64
+    nodes: Vec<Node>
+    asked: Vec<Asked>
+    sent: Vec<Sent>
+    order: u64
+    now: u64
+    last_peer: u64
+    actions: Vec<Action>
+    /// Whether the client pushes all blocks that it has after each input.
+    pushes: bool
+    /// What the client did, in words.
+    log: Vec<str>
+    honest_bans: u64
+    rng: std.rand.Rng
+}
+
+/// The blocks of a recording from block `from` on: all that upstream's client was given one by one.
+priv fn recorded(name: str, from: u32) -> Vec<albatross_light.block.Block>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
+{
+    let recording = albatross_light.replay.Recording.read(albatross_light.testkit.load("chain_$name.json")?)?
+    let blocks: Vec<albatross_light.block.Block> = []
+    let genesis = recording.genesis.clone()
+    if from <= genesis.header().block_number { blocks.push(.Macro(genesis)) }
+    for step in recording.steps {
+        if step is .Change(change) && change.op != .Reset {
+            let block = albatross_light.block.Block.decode(change.block)?
+            if block.block_number() >= from { blocks.push(block) }
+        }
+    }
+    blocks
+}
+
+/// A client that has the first of these blocks, which is an election block, and no peers. The main chain
+/// of the nodes ends with block `head`.
+priv fn network_of(move blocks: Vec<albatross_light.block.Block>, head: u32) -> Net fails { std.NotFound } {
+    let .Some(first) = blocks[0].as_macro() else { fail std.NotFound {} }
+    let chain = albatross_light.chain.Blockchain.with_genesis(
+        first.header().network, albatross_light.block.Policy.unit(), first.to_owned()) ?? fail std.NotFound {}
+    let places: Map<albatross_light.block.BlockHash, u64> = Map.new()
+    for i in 0..blocks.len() { places.insert(blocks[i].hash(), i) }
+    Net {
+        sync: Sync.new(chain, .None, 0), head: (head - blocks[0].block_number()).to_u64(), main_len: blocks.len()
+        places, blocks, gossip: true, loss: 0, pace: 1, nodes: [], asked: [], sent: [], order: 0, now: 0
+        last_peer: 0, actions: [], pushes: true, log: [], honest_bans: 0, rng: std.rand.seeded(1)
+    }
+}
+
+/// A client that has the election block `from`, and nodes whose main chain ends with block `head`, up to
+/// 624. The election blocks are 200, 328, 456 and 584, and every fifth block is a skip block.
+priv fn network(from: u32, head: u32) -> Net
+    needs { std.sys.Fs }
+    fails {
+        std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError, std.NotFound
+    }
+{
+    network_of(recorded("long_chain", from)?, head)?
+}
+
+/// Starts to tell the client the time, twice a second.
+priv fn start_ticks(mut net: Net) { send(mut net, SECOND / 2, .Tick) }
+
+/// Starts to make new blocks.
+priv fn start_blocks(mut net: Net) { send(mut net, SECOND, .Grow) }
+
+priv fn send(mut net: Net, delay: u64, move mail: Mail) {
+    net.order += 1
+    net.sent.push(Sent { at: net.now + delay, order: net.order, mail })
+}
+
+/// Connects a node that isn't behind and answers at once, and returns its number.
+priv fn join(mut net: Net, manner: Manner) -> u64 needs { std.sys.Clock, std.test.Asserts } {
+    join_node(mut net, Node { peer: 0, manner, lag: 0, delay: 0 })
+}
+
+/// Connects a node under a new number.
+priv fn join_node(mut net: Net, move node: Node) -> u64 needs { std.sys.Clock, std.test.Asserts } {
+    net.last_peer += 1
+    let peer = net.last_peer
+    node.peer = peer
+    // As in upstream's `consensus/src/messages/mod.rs`.
+    node.limits = [new_budget(most, net.now) for most in [50u64, 20, 200, 200]]
+    net.nodes.push(node)
+    net.sync.joined(peer, net.now, mut net.actions)
+    settle(mut net)
+    peer
+}
+
+/// Disconnects a node.
+priv fn leave(mut net: Net, peer: u64) needs { std.sys.Clock, std.test.Asserts } {
+    disconnect(mut net, peer, 5 * SECOND)
+    net.sync.left(peer, net.now, mut net.actions)
+    settle(mut net)
+}
+
+priv fn disconnect(mut net: Net, peer: u64, pause: u64) {
+    net.asked.retain { a => a.peer != peer }
+    if net.nodes.find_index({ n => n.peer == peer }) is .Some(i) && net.nodes.try_remove(i) is .Some(node) {
+        if node.returns { send(mut net, pause, .Join(node)) }
+    }
+}
+
+/// Has a peer announce a block.
+priv fn announce(mut net: Net, peer: u64, move block: albatross_light.block.Block)
+    needs { std.sys.Clock, std.test.Asserts }
+{
+    net.sync.announced(peer, block, net.now, mut net.actions)
+    settle(mut net)
+}
+
+/// Answers the last request that a peer got.
+priv fn reply(mut net: Net, peer: u64, move response: albatross_light.messages.Response)
+    needs { std.sys.Clock, std.test.Asserts }
+{
+    let last: u64 = 0
+    for a in net.asked { if a.peer == peer { last = a.request } }
+    assert last > 0
+    net.asked.retain { a => a.request != last }
+    net.sync.answered(peer, last, response, net.now, mut net.actions)
+    settle(mut net)
+}
+
+/// Lets time pass, and all happen that is going to.
+priv fn pass(mut net: Net, time: u64) needs { std.sys.Clock, std.test.Asserts } {
+    let end = net.now + time
+    while next_mail(net) is .Some(i) && net.sent[i].at <= end && net.sent.try_remove(i) is .Some(sent) {
+        net.now = std.num.max(net.now, sent.at)
+        deliver(mut net, sent.mail)
+        settle(mut net)
+    }
+    net.now = end
+}
+
+priv fn next_mail(net: Net) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..net.sent.len() {
+        let .Some(j) = first else {
+            first = .Some(i)
+            continue
+        }
+        let a = net.sent[i]
+        let b = net.sent[j]
+        if a.at < b.at || a.at == b.at && a.order < b.order { first = .Some(i) }
+    }
+    first
+}
+
+priv fn deliver(mut net: Net, move mail: Mail) needs { std.sys.Clock, std.test.Asserts } {
+    match move mail {
+        .Tick => {
+            net.sync.tick(net.now, mut net.actions)
+            send(mut net, SECOND / 2, .Tick)
+        }
+        .Grow => {
+            // The recording ends there.
+            if net.head + 1 == net.main_len { return }
+            net.head += 1
+            if net.gossip {
+                for i in 0..net.nodes.len() {
+                    let is_up_to_date = net.nodes[i].manner is .Honest && net.nodes[i].lag == 0
+                    let hears = is_up_to_date && net.rng.below(100) >= net.loss
+                    let delay = net.rng.below(1000) * MS
+                    let news = Mail.Announce { peer: net.nodes[i].peer, place: net.head }
+                    if hears { send(mut net, delay, news) }
+                }
+            }
+            let delay = (1 + net.rng.below(net.pace)) * SECOND
+            send(mut net, delay, .Grow)
+        }
+        .Join(node) => {
+            let _ = join_node(mut net, node)
+        }
+        .Leave => {
+            if !net.nodes.is_empty() {
+                let peer = net.nodes[net.rng.below(net.nodes.len())].peer
+                leave(mut net, peer)
+            }
+            send(mut net, (20 + net.rng.below(20)) * SECOND, .Leave)
+        }
+        .Announce { peer, place } => net.sync.announced(peer, net.blocks[place].clone(), net.now, mut net.actions),
+        .Answer { peer, request, response } => {
+            net.asked.retain { a => a.request != request }
+            net.sync.answered(peer, request, response, net.now, mut net.actions)
+        }
+        .Fail { peer, request, failure } => {
+            net.asked.retain { a => a.request != request }
+            net.sync.failed(peer, request, failure, net.now, mut net.actions)
+        }
+    }
+}
+
+/// Does what the client wants, and lets it push all blocks that it has.
+priv fn settle(mut net: Net) needs { std.sys.Clock, std.test.Asserts } {
+    act(mut net)
+    while net.pushes && net.sync.busy() { step(mut net) }
+}
+
+/// Lets the client push one block.
+priv fn step(mut net: Net) needs { std.sys.Clock, std.test.Asserts } {
+    net.sync.step(net.now, mut net.actions)
+    act(mut net)
+}
+
+/// Does what the client wants after an input, and checks that it may want that.
+priv fn act(mut net: Net) needs { std.test.Asserts } {
+    for action in move std.mem.take(mut net.actions) {
+        net.log.push(describe(net, action))
+        match move action {
+            .Ask { peer, request, what } => {
+                // Never of a peer that is gone, never too often, and never twice with the same number.
+                let node = net.nodes.find_index({ n => n.peer == peer }) ?? net.nodes.len()
+                let kind: u64 = match what {
+                    .Head => 0,
+                    .MacroChain { .. } => 1,
+                    .Block(_) => 2,
+                    .MissingBlocks { .. } => 3,
+                }
+                let now = net.now
+                assert node < net.nodes.len() && spend(mut net.nodes[node].limits[kind], now)
+                assert !net.asked.any({ a => a.request >= request })
+                if what is .MissingBlocks { locators, .. } { check_locators(net.sync.chain(), locators) }
+                respond(mut net, peer, request, what)
+                net.asked.push(Asked { peer, request, what, at: net.now })
+            }
+            .Forget { peer, request } => {
+                assert net.asked.any({ a => a.peer == peer && a.request == request })
+                net.asked.retain { a => a.request != request }
+            }
+            .Drop { peer, ban, .. } => {
+                assert net.nodes.any({ n => n.peer == peer })
+                if ban && net.nodes.any({ n => n.peer == peer && n.manner == .Honest }) { net.honest_bans += 1 }
+                disconnect(mut net, peer, if ban { 60 * SECOND } else { 5 * SECOND })
+            }
+            .Changed(_) | .Warn(_) => {}
+        }
+    }
+    check_bounds(net)
+}
+
+/// Checks that these are the hashes of the main chain from the head down to the macro head.
+priv fn check_locators(chain: albatross_light.chain.Blockchain, locators: Vec<albatross_light.block.BlockHash>)
+    needs { std.test.Asserts }
+{
+    let (head, last) = (chain.head().block_number(), chain.macro_head().header().block_number)
+    assert locators.len() == (head - last + 1).to_u64() && locators.len() <= 100
+    for i in 0..locators.len() {
+        assert chain.block_at(head - i.to_u32()) is .Some(block) && block.hash() == locators[i]
+    }
+}
+
+/// Checks that the client knows the same peers and open requests as the network, that it doesn't ask one
+/// peer for too much at once, and that it doesn't store too much.
+priv fn check_bounds(net: Net) needs { std.test.Asserts } {
+    assert net.sync.peers.len() == net.nodes.len()
+    let open: u64 = 0
+    for p in net.sync.peers {
+        open += p.open.len()
+        let heads = p.open.count { o => o.job == .Head }
+        let elections = p.open.count { o => o.job is .Election { .. } }
+        assert heads <= 1 && elections <= PIPELINE
+        assert p.open.len() - heads == (if elections > 0 { elections } else { std.num.min(p.open.len() - heads, 1) })
+        assert p.open.all({ o => net.asked.any({ a => a.peer == p.id && a.request == o.request }) })
+        assert p.epochs.len() <= MAX_EPOCHS && p.strikes < STRIKES
+    }
+    assert open == net.asked.len()
+    assert net.sync.ready.len() <= MAX_READY + net.nodes.len()
+    assert net.sync.work.len() <= MAX_WORK + net.last_peer
+}
+
+/// Has a node react to a request.
+priv fn respond(mut net: Net, peer: u64, request: u64, what: albatross_light.messages.Request) {
+    let .Some(i) = net.nodes.find_index({ n => n.peer == peer }) else { return }
+    let (manner, half) = (net.nodes[i].manner, net.nodes[i].delay / 2)
+    let delay = half + net.rng.below(2 * half + 1)
+    if manner is .Fails(failure) { return send(mut net, delay, .Fail { peer, request, failure }) }
+    let height = net.head - std.num.min(net.nodes[i].lag, net.head)
+    if answer_of(mut net, manner, height, what) is .Some(response) {
+        send(mut net, delay, .Answer { peer, request, response })
+    }
+}
+
+/// The answer of a node whose chain ends with the block at `height`, if it answers.
+priv fn answer_of(mut net: Net, manner: Manner, height: u64, what: albatross_light.messages.Request)
+    -> Option<albatross_light.messages.Response>
+{
+    let answers = match manner {
+        .Silent => false,
+        .HeadsOnly => what is .Head,
+        .ListsOnly => what is .Head | .MacroChain { .. },
+        _ => true,
+    }
+    if !answers { return .None }
+    match what {
+        .Head => {
+            let next = net.blocks[height].block_number() + 1
+            match manner {
+                .FarAhead => .Some(head_of(std.u32.MAX, made_up_hash(0))),
+                .MadeUpHead => .Some(head_of(next, made_up_hash(net.rng.next()))),
+                .MadeUpEpochs | .MissingEpochs | .MicroEpochs | .TooManyEpochs => {
+                    .Some(head_of(next + 1000, made_up_hash(0)))
+                }
+                _ => .Some(honest_answer(net, height, what)),
+            }
+        }
+        .MacroChain { .. } => {
+            let epochs: Vec<albatross_light.block.BlockHash> = match manner {
+                .NoBlocks => [],
+                .MadeUpEpochs => add_elections(mut net, 5),
+                .MissingEpochs => [made_up_hash(n) for n in 0u64..5],
+                .TooManyEpochs => [made_up_hash(n) for n in 0u64..256],
+                .MicroEpochs => [net.blocks[1].hash()],
+                _ => return .Some(honest_answer(net, height, what)),
+            }
+            .Some(.MacroChain { epochs, checkpoint: .None })
+        }
+        .Block(_) => {
+            let .Block(block) = honest_answer(net, height, what) else { return .Some(.Unknown) }
+            match manner {
+                .WrongBlocks => .Some(.Block(net.blocks[height].clone())),
+                .BadVotes => .Some(.Block(with_bad_votes(block))),
+                _ => .Some(.Block(block)),
+            }
+        }
+        .MissingBlocks { .. } => {
+            let .MissingBlocks(blocks) = honest_answer(net, height, what) else { return .Some(.Unknown) }
+            match manner {
+                .WrongBlocks => blocks = [net.blocks[height].clone(), net.blocks[height].clone()],
+                .CutBlocks => blocks.drop_front(blocks.len() / 2),
+                .NoBlocks => blocks.clear(),
+                .BadVotes => blocks = [with_bad_votes(block) for block in blocks],
+                _ => {}
+            }
+            .Some(.MissingBlocks(blocks))
+        }
+    }
+}
+
+/// Adds election blocks that nobody has signed, one for each of the first epochs after the client's first
+/// block, and returns their hashes.
+priv fn add_elections(mut net: Net, count: u32) -> Vec<albatross_light.block.BlockHash> {
+    let hashes: Vec<albatross_light.block.BlockHash> = []
+    for i in 1..=count {
+        let header = net.sync.chain().genesis().header().to_owned()
+        header.parent_election_hash = if i == 1 { net.blocks[0].hash() } else { hashes[hashes.len() - 1] }
+        header.block_number += i * 128
+        header.timestamp += net.rng.below(1000)
+        hashes.push(add_block(mut net, .Macro(albatross_light.block.MacroBlock.new(header, .None, .None))))
+    }
+    hashes
+}
+
+/// The answer of an honest node whose chain ends with the block at `height`.
+priv fn honest_answer(net: Net, height: u64, what: albatross_light.messages.Request)
+    -> albatross_light.messages.Response
+{
+    match what {
+        .Head => head_of(net.blocks[height].block_number(), net.blocks[height].hash()),
+        .MacroChain { locators, max_epochs } => {
+            let .Some(from) = known(net, height, locators[0]) else { return .Unknown }
+            let policy = albatross_light.block.Policy.unit()
+            let epochs = [
+                net.blocks[i].hash() for i in from + 1..height + 1 if net.blocks[i].is_election(policy)
+            ]
+            epochs.truncate(max_epochs.to_u64())
+            .MacroChain { epochs, checkpoint: .None }
+        }
+        .Block(hash) => {
+            let .Some(place) = known(net, height, hash) else { return .Unknown }
+            .Block(net.blocks[place].clone())
+        }
+        .MissingBlocks { target, locators } => {
+            let blocks: Vec<albatross_light.block.Block> = []
+            let hash = target
+            while !locators.contains(hash) {
+                let .Some(place) = known(net, height, hash) else { return .Unknown }
+                let block = net.blocks[place]
+                hash = block.parent_hash()
+                blocks.push(block.clone())
+                if block.is_macro() { break }
+            }
+            blocks.reverse()
+            .MissingBlocks(blocks)
+        }
+    }
+}
+
+/// The place of a block, if a node has it whose main chain ends at `height`.
+priv fn known(net: Net, height: u64, hash: albatross_light.block.BlockHash) -> Option<u64> {
+    let .Some(place) = net.places.get_cloned(hash) else { return .None }
+    if place > height && place < net.main_len { .None } else { .Some(place) }
+}
+
+/// Adds a block that isn't on the main chain, and returns its hash.
+priv fn add_block(mut net: Net, move block: albatross_light.block.Block) -> albatross_light.block.BlockHash {
+    let hash = block.hash()
+    net.places.insert(hash, net.blocks.len())
+    net.blocks.push(block)
+    hash
+}
+
+/// The block of the main chain with this number.
+priv fn block_at(net: Net, number: u32) -> albatross_light.block.Block {
+    net.blocks[(number - net.blocks[0].block_number()).to_u64()].clone()
+}
+
+/// The answer that the peer has this block of the main chain and those before it.
+priv fn head_at(net: Net, number: u32) -> albatross_light.messages.Response {
+    head_of(number, block_at(net, number).hash())
+}
+
+/// What a node says about its head. The client doesn't look at the last two hashes.
+priv fn head_of(number: u32, head: albatross_light.block.BlockHash) -> albatross_light.messages.Response {
+    .Head(albatross_light.messages.Heads { number, head, macro_head: head, election_head: head })
+}
+
+priv fn made_up_hash(n: u64) -> albatross_light.block.BlockHash {
+    let hash = albatross_light.block.BlockHash { bytes: [0xee; 32] }
+    std.bytes.store_u64_be_slice(mut hash.bytes, 0, n)
+    hash
+}
+
+/// The same block, by its hash, but nobody has signed it.
+priv fn with_bad_votes(block: albatross_light.block.Block) -> albatross_light.block.Block {
+    match block {
+        .Macro(m) => .Macro(albatross_light.block.MacroBlock.new(m.header().to_owned(), .None, .None)),
+        .Micro(m) => .Micro(albatross_light.block.MicroBlock.new(m.header().to_owned(), .Some(.Micro([1; 64])))),
+    }
+}
+
+/// An action in words, with the numbers of blocks instead of their hashes.
+priv fn describe(net: Net, action: Action) -> str {
+    match action {
+        .Ask { peer, what: .Head, .. } => "ask $peer: head",
+        .Ask { peer, what: .MacroChain { locators, .. }, .. } => {
+            "ask $peer: epochs after ${number_of(net, locators[0])}"
+        }
+        .Ask { peer, what: .Block(hash), .. } => "ask $peer: block ${number_of(net, hash)}",
+        .Ask { peer, what: .MissingBlocks { target, .. }, .. } => "ask $peer: blocks to ${number_of(net, target)}",
+        .Forget { peer, .. } => "forget $peer",
+        .Drop { peer, ban, why } => {
+            let fault = match why { .Refused(e) => e.name(), .Failed(failure) => "$failure", _ => "$why" }
+            "${if ban { "ban" } else { "drop" }} $peer: ${fault.replace("Fault.", "")}"
+        }
+        .Changed(.Extended(hash)) => "head ${number_of(net, hash)}",
+        .Changed(.Rebranched { reverted, adopted }) => {
+            "${reverted.len()} back, head ${number_of(net, adopted[adopted.len() - 1])}"
+        }
+        .Changed(.Stored(hash)) => "stored ${number_of(net, hash)}",
+        .Changed(.Finalized(_) | .EpochFinalized(_)) => "final",
+        .Changed(.Fork(_)) => "fork",
+        .Changed(_) => "other event",
+        .Warn(.Rules(e)) => "doubt: ${e.name()}",
+        .Warn(doubt) => "$doubt".replace("Doubt.", "doubt: "),
+    }
+}
+
+priv fn number_of(net: Net, hash: albatross_light.block.BlockHash) -> str {
+    match net.places.get_cloned(hash) { .Some(place) => "${net.blocks[place].block_number()}", .None => "?" }
+}
+
+/// Checks what the client did since the last call of this or `news`.
+priv fn expect_news(mut net: Net, lines: Vec<str>) needs { std.test.Asserts } {
+    // As text, because a failed test shows that.
+    let (got, wanted) = (std.text.join(news(mut net), ", "), std.text.join(lines, ", "))
+    assert got == wanted
+}
+
+/// What the client did since the last call.
+priv fn news(mut net: Net) -> Vec<str> { std.mem.take(mut net.log) }

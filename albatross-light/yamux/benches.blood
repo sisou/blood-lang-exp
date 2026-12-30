@@ -1,0 +1,57 @@
+/// What it takes to receive.
+namespace albatross_light.yamux
+
+/// An answer of 4 MB in frames of `body` bytes.
+priv fn answer(body: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let left: u32 = 4_000_000
+    let part = Vec.filled<u8>(body.to_u64(), 7)
+    while left > 0 {
+        let n = std.num.min(left, body)
+        push_header(mut out, DATA, 0, 1, n)
+        out.push_bytes(part[..n.to_u64()])
+        left -= n
+    }
+    out
+}
+
+/// Receives `input` in pieces and returns how many bytes it carried.
+priv fn receive_all(input: [u8], piece: u64) -> u64 {
+    let s = Session.new(8)
+    let _ = s.open(4_194_304)
+    let buffer = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    let out: Vec<u8> = []
+    let received: u64 = 0
+    let at: u64 = 0
+    while at < input.len() {
+        let to = std.num.min(at + piece, input.len())
+        buffer.push_bytes(input[at..to])
+        if (try s.receive(mut buffer, mut events)).is_err() { return 0 }
+        for event in events {
+            if event is .Data { stream, bytes } {
+                s.consumed(stream, bytes.len())
+                received += bytes.len()
+            }
+        }
+        events.clear()
+        s.take_output(mut out)
+        out.clear()
+        at = to
+    }
+    received
+}
+
+priv fn bench_receive(mut b: std.perf.Bencher, body: u32, piece: u64) -> u64 {
+    let input = answer(body)
+    let received: u64 = 0
+    while b.step() { received = receive_all(input, piece) }
+    assert received == 4_000_000
+    received
+}
+
+/// 4 MB in pieces of the size of a network packet.
+pub fn bench_receive_in_packets(mut b: std.perf.Bencher) -> u64 { bench_receive(mut b, 16_384, 1400) }
+
+/// 4 MB in frames of one byte each, which makes 52 MB.
+pub fn bench_receive_tiny_frames(mut b: std.perf.Bencher) -> u64 { bench_receive(mut b, 1, 65_536) }

@@ -1,0 +1,61 @@
+/// The messages that Nimiq's nodes exchange: requests and answers, and the handshake in which they get
+/// to know each other. Bytes to values and back, without input or output.
+///
+/// The formats are those of `consensus/src/messages/mod.rs` and `network-libp2p/src/discovery/`.
+namespace albatross_light.messages
+
+/// What a client asks a node for.
+@derive(Eq)
+pub enum Request {
+    /// Where the node's chain ends.
+    Head
+    /// The hashes of the election blocks after the first of `locators` that the node has on its main
+    /// chain, at most `max_epochs`.
+    MacroChain { locators: Vec<albatross_light.block.BlockHash>, max_epochs: u16 }
+    /// One block, without its body.
+    Block(albatross_light.block.BlockHash)
+    /// The block `target` and those before it, without their bodies. They go back to the first that
+    /// follows one of `locators` or is a macro block, and come in the order of their numbers.
+    MissingBlocks { target: albatross_light.block.BlockHash, locators: Vec<albatross_light.block.BlockHash> }
+}
+
+/// The heads of a chain. Nobody signs them, so they are no more than a claim.
+@derive(Copy, Eq)
+pub struct Heads {
+    pub number: u32
+    pub head: albatross_light.block.BlockHash
+    /// The last macro block, which can be the head.
+    pub macro_head: albatross_light.block.BlockHash
+    pub election_head: albatross_light.block.BlockHash
+}
+
+/// What a node answers.
+pub enum Response {
+    Head(Heads)
+    MacroChain {
+        /// Election blocks, the oldest first.
+        epochs: Vec<albatross_light.block.BlockHash>
+        /// The node's last macro block, if it belongs to the epoch after these.
+        checkpoint: Option<albatross_light.block.Checkpoint>
+    }
+    Block(albatross_light.block.Block)
+    MissingBlocks(Vec<albatross_light.block.Block>)
+    /// The node understood the question but can't answer it, mostly because it doesn't know one of
+    /// the hashes.
+    Unknown
+}
+
+/// Why there is no answer.
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    /// The node wants to be asked less often.
+    RateLimited
+    /// The node doesn't answer this kind of request, or failed to.
+    Refused
+    /// The node ended the stream without a complete answer.
+    Ended
+    /// The node doesn't speak the protocol for requests.
+    NoProtocol
+    /// The answer is no answer to the request, or larger than any can be.
+    Garbled
+}

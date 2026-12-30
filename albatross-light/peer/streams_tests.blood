@@ -1,0 +1,337 @@
+namespace albatross_light.peer
+
+test "pings come back" {
+    for step in [1u64, 30, std.u64.MAX] {
+        let l = joined(step)?
+        for i in 0..5u8 {
+            let ping = Vec.filled<u8>(32, i)
+            l.node.send(PINGS, ping)
+            l.run()?
+            assert l.node.take(PINGS) == ping
+        }
+    }
+    // More than a window in all.
+    let l = joined(std.u64.MAX)?
+    for _ in 0..600u64 {
+        l.node.send(PINGS, Vec.filled<u8>(1024, 9))
+        l.run()?
+        assert l.node.take(PINGS).len() == 1024
+    }
+}
+
+test "pings that the node doesn't take back aren't kept" {
+    let flood = joined(std.u64.MAX)?
+    flood.node.send(PINGS, Vec.filled<u8>(1025, 0))
+    flood.run()?
+    assert flood.node.was_reset(PINGS)
+
+    let l = joined(std.u64.MAX)?
+    l.node.is_generous = false
+    let count: u64 = 0
+    while !l.node.was_reset(PINGS) {
+        l.node.send(PINGS, Vec.filled<u8>(500, 0))
+        l.run()?
+        count += 1
+    }
+    // The node allowed us to send 256 KiB. Our answer to its proposal took 38 bytes of that.
+    assert count == (262_144 - 38 + 1024) / 500 + 1
+    // It can start again.
+    let stream = l.node.open(PING)
+    l.node.send(stream, "ping")
+    l.run()?
+    assert l.node.take_after(stream, PING) == b"ping"
+}
+
+test "a new stream for pings takes the place of the old one" {
+    let l = joined(std.u64.MAX)?
+    let stream = l.node.open(PING)
+    l.node.send(stream, "a")
+    l.node.send(PINGS, "b")
+    l.run()?
+    assert l.node.was_reset(PINGS)
+    assert l.node.take_after(stream, PING) == b"a"
+}
+
+priv const REQUESTS: str = "/nimiq/reqres/0.0.1"
+
+test "the node is told our head whenever it asks" {
+    let head = framed(all([[0, 100], Vec.filled(32, 1), Vec.filled(32, 2), Vec.filled(32, 3)]))
+    for step in [1u64, 7, std.u64.MAX] {
+        let l = joined(step)?
+        for i in 0..40u64 {
+            let stream = l.node.open(REQUESTS)
+            // It may wait for our agreement or not, and finish its half early, late or never.
+            if i % 2 == 0 { l.run()? }
+            l.node.send(stream, framed([0xa5, 3]))
+            if i % 3 == 0 { l.node.finish(stream) }
+            l.run()?
+            assert l.node.take_after(stream, REQUESTS) == head
+            assert l.node.has_finished(stream)
+            assert l.peer.closing.len() == (if i % 3 == 0 { 0 } else { 1 })
+            if i % 3 == 1 { l.node.finish(stream) }
+            l.run()?
+            l.wait(l.now + STREAM_TIME)?
+            assert l.node.was_reset(stream) == (i % 3 == 2)
+            assert l.peer.inbound.len() == 3 && l.peer.closing.is_empty()
+            l.node.send(PINGS, "a ping")
+            l.run()?
+        }
+        assert l.events.is_empty()
+    }
+}
+
+test "the node is told that we have nothing else" {
+    let l = joined(std.u64.MAX)?
+    let cases: Vec<(Vec<u8>, Vec<u8>)> = [
+        // Epochs, a block, and blocks.
+        ([0x91, 3, 0, 1], [0, 1, 0])
+        ([0x9f, 3], [0, 1, 0])
+        ([0xa3, 3], [0, 1, 1])
+        ([7], [1, 1])
+        ([], [1, 1])
+        (Vec.filled(20480, 0xff), [1, 1])
+    ]
+    for (question, answer) in cases {
+        let stream = l.node.open(REQUESTS)
+        l.node.send(stream, framed(question))
+        l.run()?
+        assert l.node.take_after(stream, REQUESTS) == framed(answer)
+        assert l.node.has_finished(stream)
+    }
+}
+
+test "a question that isn't asked properly is dropped" {
+    let l = joined(std.u64.MAX)?
+    let long = l.node.open(REQUESTS)
+    l.node.send(long, framed(Vec.filled<u8>(20481, 0)).view_of()[..8])
+    let short = l.node.open(REQUESTS)
+    l.node.send(short, framed([0xa5, 3]).view_of()[..9])
+    l.node.finish(short)
+    let slow = l.node.open(REQUESTS)
+    l.node.send(slow, framed([0xa5, 3]).view_of()[..9])
+    l.run()?
+    assert l.node.was_reset(long)
+    assert l.node.take_after(short, REQUESTS).is_empty() && l.node.has_finished(short)
+    l.wait(START + STREAM_TIME - 1)?
+    assert !l.node.was_reset(slow)
+    l.wait(START + STREAM_TIME)?
+    assert l.node.was_reset(slow)
+    assert l.peer.inbound.len() == 3
+}
+
+test "protocols that we don't speak are refused" {
+    let l = joined(std.u64.MAX)?
+    let stream = l.node.open("/nimiq/kad/0.0.1")
+    let broken = l.node.open("no protocol")
+    let mute = l.node.open("/ipfs/id/1.0.0")
+    l.run()?
+    assert l.node.take(stream) == b"\x13/multistream/1.0.0\n\x03na\n"
+    assert l.node.was_reset(broken)
+    // The next proposal on the same stream can still be good.
+    l.node.send(stream, "\x11/ipfs/ping/1.0.0\nping")
+    l.run()?
+    assert l.node.take(stream) == b"\x11/ipfs/ping/1.0.0\nping"
+    l.wait(START + STREAM_TIME)?
+    assert l.node.was_reset(mute) && !l.node.was_reset(stream)
+}
+
+test "more than 32 streams of the node are refused" {
+    let l = joined(std.u64.MAX)?
+    let streams: Vec<u32> = []
+    for _ in 0..40u64 { streams.push(l.node.open(REQUESTS)) }
+    l.run()?
+    assert l.peer.inbound.len() == 32
+    for i in 0..40u64 { assert l.node.was_reset(streams[i]) == (i >= 29) }
+}
+
+/// Asks for something and returns the number of the stream for it. The node agrees to answer.
+priv fn asked(mut l: Line, request: u64, what: albatross_light.messages.Request) -> u32 fails { Why } {
+    l.peer.ask(request, what, l.now)
+    l.run()?
+    let stream = l.node.heard[l.node.heard.len() - 1].stream
+    assert l.node.agree(stream, REQUESTS) == what.encode()
+    stream
+}
+
+priv fn hash_of(byte: u8) -> albatross_light.block.BlockHash { albatross_light.block.BlockHash { bytes: [byte; 32] } }
+
+/// The genesis block of the test network.
+priv fn sample_block() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    albatross_light.testkit.load("genesis_test.dat")?
+}
+
+test "requests are answered in any order" {
+    provide { std.sys.SystemFs } {
+        for step in [1u64, 100, std.u64.MAX] {
+            let l = joined(step)?
+            let head = asked(mut l, 70, .Head)?
+            let epochs = asked(mut l, 71, .MacroChain { locators: [hash_of(1)], max_epochs: 3 })?
+            let block = asked(mut l, 72, .Block(hash_of(2)))?
+            let blocks = asked(mut l, 73, .MissingBlocks { target: hash_of(3), locators: [hash_of(4)] })?
+            let unknown = asked(mut l, 74, .Block(hash_of(5)))?
+            let refused = asked(mut l, 75, .Head)?
+            l.node.send(refused, framed([1, 1]))
+            l.run()?
+            l.node.send(unknown, framed([0, 1, 0]))
+            // Two answers are cut into pieces that alternate.
+            let long = framed(all([[0, 0, 2], sample_block()?, sample_block()?]))
+            let short = framed(all([[0, 0, 2], Vec.filled(64, 6), [0]]))
+            for i in 0..4u64 {
+                l.node.send(blocks, long.view_of()[i * long.len() / 4..(i + 1) * long.len() / 4])
+                l.node.send(epochs, short.view_of()[i * short.len() / 4..(i + 1) * short.len() / 4])
+                l.run()?
+            }
+            l.node.send(block, framed(all([[0, 0], sample_block()?])))
+            l.run()?
+            l.node.send(head, framed(all([[0, 7], Vec.filled(96, 8)])))
+            for stream in [head, epochs, block, blocks, unknown, refused] { l.node.finish(stream) }
+            l.run()?
+            assert l.take_events() == [
+                "75: Failure.Refused"
+                "74: unknown"
+                "71: 2 epochs"
+                "73: 2 blocks"
+                "72: block 3032010"
+                "70: head 7"
+            ]
+            assert l.peer.outbound.len() == 2 && l.peer.closing.is_empty()
+            for stream in [head, epochs, block, blocks, unknown, refused] { assert l.node.has_finished(stream) }
+        }
+    }
+}
+
+test "the node can be asked before the connection stands" {
+    let l = Line {}
+    l.peer.ask(1, .Head, l.now)
+    l.run()?
+    assert l.node.agree(1, REQUESTS) == framed([0xa5, 3])
+    assert l.node.take_after(3, albatross_light.messages.DISCOVERY) == unhex(albatross_light.testkit.OUR_HANDSHAKE)
+}
+
+test "a request without a good answer fails" {
+    let l = joined(std.u64.MAX)?
+    let ended = asked(mut l, 1, .Head)?
+    l.node.send(ended, framed([0, 7]).view_of()[..9])
+    l.node.finish(ended)
+    let reset = asked(mut l, 2, .Head)?
+    l.node.reset(reset)
+    let garbled = asked(mut l, 3, .Head)?
+    l.node.send(garbled, framed([5]))
+    let endless = asked(mut l, 4, .Head)?
+    l.node.send(endless, framed(Vec.filled<u8>(1025, 0)).view_of()[..8])
+    let busy = asked(mut l, 5, .Head)?
+    l.node.send(busy, framed([1, 4]))
+    l.peer.ask(6, .Head, l.now)
+    l.peer.ask(7, .Head, l.now)
+    l.peer.ask(8, .Head, l.now)
+    l.run()?
+    l.node.send(busy + 2, "\x13/multistream/1.0.0\n\x03na\n")
+    l.node.send(busy + 4, "HTTP/1.1 400 Bad Request, and so on until the end of the line that is as long as H says")
+    l.run()?
+    assert l.take_events() == [
+        "1: Failure.Ended"
+        "2: Failure.Ended"
+        "3: Failure.Garbled"
+        "4: Failure.Garbled"
+        "5: Failure.RateLimited"
+        "6: Failure.NoProtocol"
+        "7: Failure.Garbled"
+    ]
+    assert l.node.was_reset(endless)
+    // The last one is still open.
+    assert l.peer.outbound.len() == 3
+}
+
+test "a request can be given up at any time" {
+    let l = joined(std.u64.MAX)?
+    // Before the node hears of it.
+    l.peer.ask(1, .Head, l.now)
+    l.peer.forget(1)
+    l.run()?
+    assert l.node.heard.len() == 5
+    // Before the answer, which comes too late.
+    let late = asked(mut l, 2, .Head)?
+    l.peer.forget(2)
+    l.node.send(late, framed(all([[0, 7], Vec.filled(96, 8)])))
+    l.node.finish(late)
+    l.run()?
+    assert l.node.was_reset(late)
+    // In the middle of the answer.
+    let half = asked(mut l, 3, .Head)?
+    l.node.send(half, framed(all([[0, 7], Vec.filled(96, 8)])).view_of()[..20])
+    l.run()?
+    l.peer.forget(3)
+    l.node.send(half, [1, 2, 3])
+    l.node.reset(half)
+    // After it, or without a request, this does nothing.
+    let done = asked(mut l, 4, .Head)?
+    l.node.send(done, framed([1, 1]))
+    l.run()?
+    l.peer.forget(4)
+    l.peer.forget(5)
+    l.run()?
+    assert l.take_events() == ["4: Failure.Refused"]
+    assert l.peer.outbound.len() == 2
+    assert !l.node.was_reset(done)
+}
+
+test "answers can be much larger than a window" {
+    for step in [1400u64, 65536] {
+        let l = joined(step)?
+        let what = albatross_light.messages.Request.MacroChain { locators: [], max_epochs: 60_000 }
+        let max = what.max_answer()
+        assert max > 7 * 262_144
+        let body: Vec<u8> = [0, 0]
+        albatross_light.block.push_varint(mut body, 60_000)
+        body.resize_u8(body.len() + 60_000 * 32, 1)
+        body.push(0)
+        // As long as it can be, with bytes at the end that mean nothing to us.
+        body.resize_u8(max, 0)
+        let full = asked(mut l, 1, what)?
+        l.node.send(full, framed(body))
+        l.node.finish(full)
+        body.push(0)
+        let longer = asked(mut l, 2, what)?
+        l.node.send(longer, framed(body))
+        l.node.finish(longer)
+        l.run()?
+        assert l.take_events() == ["1: 60000 epochs", "2: Failure.Garbled"]
+        assert l.peer.outbound.len() == 2 && l.peer.closing.is_empty()
+    }
+}
+
+test "a node that doesn't finish its half after the answer isn't waited for" {
+    let l = joined(std.u64.MAX)?
+    let stream = asked(mut l, 1, .Head)?
+    l.node.send(stream, framed([1, 1]))
+    l.run()?
+    assert l.node.has_finished(stream)
+    l.node.send(stream, "and another thing")
+    l.wait(START + STREAM_TIME - 1)?
+    assert !l.node.was_reset(stream)
+    l.wait(START + STREAM_TIME)?
+    // The node has heard our end, so for it the stream was only half open.
+    assert l.node.was_reset(stream)
+    assert l.peer.closing.is_empty()
+    assert l.take_events() == ["1: Failure.Refused"]
+}
+
+test "a node that keeps asking but takes no answers doesn't fill the peer up" {
+    let l = joined(std.u64.MAX)?
+    let most: u64 = 0
+    let ended = false
+    for _ in 0..2000u64 {
+        let stream = l.node.open(REQUESTS)
+        l.node.send(stream, framed([0xa5, 3]))
+        l.node.finish(stream)
+        l.node.send(PINGS, Vec.filled<u8>(300, 1))
+        // Nobody calls `take_output`, as the WebSocket is full.
+        if (try l.receive(l.node.take_output())) is .Err(why) {
+            assert why == .Streams(.TooManyStreams)
+            ended = true
+            break
+        }
+        most = std.num.max(most, l.peer.inbound.len() + l.peer.closing.len())
+    }
+    assert ended && most <= MAX_INBOUND
+}

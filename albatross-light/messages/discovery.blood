@@ -1,0 +1,191 @@
+/// The handshake in which two nodes make sure that they are in the same network and tell each other of nodes.
+/// Each side sends its messages on a stream that it opened itself. See `network-libp2p/src/discovery/`:
+/// `protocol.rs` has the messages and `handler.rs` their order.
+namespace albatross_light.messages
+
+/// The protocol of both streams.
+pub const DISCOVERY: str = "/nimiq/discovery/0.0.1"
+
+/// How each message begins. After it come the message's length and four bytes that aren't used.
+priv const MAGIC: [u8; 4] = [0x42, 0x04, 0x20, 0x42]
+/// The length of all that.
+priv const HEADER_SIZE: u64 = 12
+/// The longest message, without its header.
+priv const MAX_MESSAGE: u64 = 1_000_000
+
+/// How many contacts we want at most. Nodes don't give more, whatever they are asked for.
+priv const MAX_CONTACTS: u64 = 64
+
+/// Why the handshake failed. The node is of no use then.
+@derive(Copy, Eq, Show)
+pub enum DiscoveryError {
+    /// The node sent something that isn't a message or is too long, or more contacts than wanted.
+    Garbled
+    /// The node sent another message than it has to at this point.
+    WrongMessage
+    /// The node follows a chain with another genesis block.
+    WrongNetwork
+    /// The contact that the node sent for itself is another node's, or not signed as it has to be.
+    BadContact
+    /// The node didn't sign our nonce.
+    BadSignature
+}
+
+/// What the node has to send next.
+@derive(Copy)
+priv enum Stage {
+    Handshake
+    /// The node wants us to sign `challenge`.
+    Acknowledgement { challenge: [u8; 32] }
+    /// Nothing.
+    Joined
+}
+
+/// The handshake with one node.
+pub struct Discovery {
+    priv identity: albatross_light.noise.Identity
+    priv remote: albatross_light.noise.PeerId
+    priv genesis: albatross_light.block.BlockHash
+    priv nonce: [u8; 32]
+    priv dialed: albatross_light.transport.Address
+    priv stage: Stage
+    /// The start of a message that hasn't arrived in full.
+    priv held: Vec<u8>
+}
+
+/// The handshake with the node `remote`, which must have proven that this is its id. `genesis` is the hash of
+/// our network's genesis block, `nonce` has to be random, and `dialed` is the address that we reached the
+/// node at.
+pub fn Discovery.new(
+    identity: albatross_light.noise.Identity, remote: albatross_light.noise.PeerId,
+    genesis: albatross_light.block.BlockHash, nonce: [u8; 32],
+    dialed: albatross_light.transport.Address,
+) -> Discovery {
+    Discovery {
+        identity: identity.clone()
+        remote
+        genesis
+        nonce
+        dialed: dialed.clone()
+        stage: .Handshake
+        held: []
+    }
+}
+
+/// What our stream begins with. Asks for contacts of nodes that a light client can use.
+pub fn Discovery.greeting(d: Discovery) -> Vec<u8> {
+    let message: Vec<u8> = [0]
+    // This tells the node how it can be reached.
+    push_byte_vec(mut message, d.dialed.to_bytes())
+    message.push_bytes(d.nonce)
+    message.push_bytes(d.genesis.bytes)
+    albatross_light.block.push_varint(mut message, MAX_CONTACTS)
+    albatross_light.block.push_varint(mut message, ACCOUNTS_PROOF.to_u64())
+    let out: Vec<u8> = []
+    push_message(mut out, message)
+    out
+}
+
+/// Takes bytes from the node's stream. Appends to `reply` what has to follow the greeting on our stream, which
+/// must stay open. Returns the contacts of other nodes that the node sent, at most 64, each with a valid
+/// signature. After a failure the handshake must not be used any more.
+///
+/// Reads nothing after the handshake: we don't ask for updates. Holds at most one message of 1 MB, and
+/// reserves no memory for bytes that are only announced.
+pub fn Discovery.receive(mut d: Discovery, bytes: [u8], mut reply: Vec<u8>) -> Vec<Contact> fails { DiscoveryError } {
+    let contacts: Vec<Contact> = []
+    let at: u64 = 0
+    while at < bytes.len() && !d.joined() {
+        at = fill(mut d.held, bytes, at, message_end(d.held)?)
+        if d.held.len() < message_end(d.held)? { continue }
+        let message = std.mem.take(mut d.held)
+        d.read_message(message[HEADER_SIZE..], mut reply, mut contacts)?
+    }
+    contacts
+}
+
+/// Whether the handshake is complete: the node did its part, and ours is in the reply. Nodes don't confirm it,
+/// they only disconnect if they don't like it.
+pub fn Discovery.joined(d: Discovery) -> bool { d.stage is .Joined }
+
+/// How many bytes to hold next: the header, then the message with its header.
+priv fn message_end(held: [u8]) -> u64 fails { DiscoveryError } {
+    if held.len() < HEADER_SIZE { return HEADER_SIZE }
+    let length = std.bytes.load_u32_be(held, 4).to_u64()
+    if !held.starts_with(MAGIC) || length > MAX_MESSAGE { fail .Garbled }
+    HEADER_SIZE + length
+}
+
+/// Appends a message with its header.
+priv fn push_message(mut out: Vec<u8>, message: [u8]) {
+    out.push_bytes(MAGIC)
+    out.push_u32_be(message.len().to_u32())
+    out.push_u32_be(0)
+    out.push_bytes(message)
+}
+
+/// Acts on a message. Ignores bytes after it, like upstream.
+priv fn Discovery.read_message(mut d: Discovery, message: [u8], mut reply: Vec<u8>, mut contacts: Vec<Contact>)
+    fails { DiscoveryError }
+{
+    let r = std.bytes.Reader.new(message)
+    let kind = albatross_light.block.read_variant(mut r, 3) catch { _ => fail .Garbled }
+    match d.stage {
+        .Handshake => {
+            if kind != 0 { fail .WrongMessage }
+            let (challenge, genesis) = read_handshake(mut r) catch { _ => fail .Garbled }
+            if genesis != d.genesis { fail .WrongNetwork }
+            d.stage = .Acknowledgement { challenge }
+        }
+        .Acknowledgement { challenge } => {
+            if kind != 1 { fail .WrongMessage }
+            let own = read_contact(mut r) catch { _ => fail .Garbled }
+            let .Some(node) = own else { fail .BadContact }
+            if node.id != d.remote { fail .BadContact }
+            let signature = read_byte_vec(mut r) catch { _ => fail .Garbled }
+            if !is_signed(d.remote, NONCE_TAG, d.nonce, signature) { fail .BadSignature }
+            read_others(mut r, mut contacts) catch { _ => fail .Garbled }
+            d.push_acknowledgement(mut reply, challenge, node.timestamp)
+            d.stage = .Joined
+        }
+        .Joined => {}
+    }
+}
+
+/// Reads the node's nonce and the hash of its genesis block.
+priv fn read_handshake(mut r: std.bytes.Reader) -> ([u8; 32], albatross_light.block.BlockHash)
+    fails { albatross_light.block.DecodeError }
+{
+    // The address that the node sees us at.
+    let _ = read_byte_vec(mut r)?
+    let challenge = albatross_light.block.read_hash(mut r)?
+    let genesis = read_block_hash(mut r)?
+    // How many contacts it wants, and with which services. We have none.
+    let _ = albatross_light.block.read_u16(mut r)?
+    let _ = albatross_light.block.read_u32(mut r)?
+    (challenge, genesis)
+}
+
+/// Reads the contacts of other nodes, of which only sound ones are kept.
+priv fn read_others(mut r: std.bytes.Reader, mut contacts: Vec<Contact>)
+    fails { DiscoveryError, albatross_light.block.DecodeError }
+{
+    // How often the node wants contacts of us.
+    if albatross_light.block.read_option(mut r)? { let _ = albatross_light.block.read_u64(mut r)? }
+    let count = albatross_light.block.read_u64(mut r)?
+    if count > MAX_CONTACTS { fail DiscoveryError.Garbled }
+    for _ in 0..count {
+        if read_contact(mut r)? is .Some(contact) { contacts.push(contact) }
+    }
+}
+
+/// Appends our second and last message. Our contact gets the time of the node's, so that it can't be from the
+/// future by the node's clock.
+priv fn Discovery.push_acknowledgement(d: Discovery, mut reply: Vec<u8>, challenge: [u8; 32], timestamp: u64) {
+    let message: Vec<u8> = [1]
+    push_own_contact(mut message, d.identity, timestamp)
+    push_signature(mut message, d.identity, NONCE_TAG, challenge)
+    // We want no updates and have no contacts to give.
+    message.push_bytes([0, 0])
+    push_message(mut reply, message)
+}

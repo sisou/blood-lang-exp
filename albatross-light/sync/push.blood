@@ -1,0 +1,89 @@
+/// Giving blocks to the chain.
+namespace albatross_light.sync
+
+/// Pushes the block that is next, if there is one.
+priv fn push_next(mut s: Sync, mut actions: Vec<Action>) needs { std.sys.Clock } {
+    if s.start is .With(_) { return push_start(mut s, mut actions) }
+    if next_ready(s) is .Some(at) && s.ready.try_remove(at) is .Some(ready) {
+        let from = ready.from
+        let pushed = s.chain.push_macro(ready.block) catch { e => return blame(mut s, from, e, mut actions) }
+        report(mut s, pushed.events, mut actions)
+        return praise(mut s, from)
+    }
+    while s.work.pop_front() is .Some(batch) {
+        let .Some(block) = batch.blocks.try_pop() else { continue }
+        let old = block.block_number() <= macro_number(s) || s.chain.contains(block.hash(), true)
+        let good = old || push_block(mut s, batch.from, batch.announced, block, mut actions)
+        // The rest builds on this block.
+        if good && !batch.blocks.is_empty() { s.work.push_front(batch) }
+        if !old { return }
+    }
+}
+
+/// Pushes the block that the chain has to start with. If it is refused, no peer is to blame, and the chain
+/// has to go on from where it is.
+priv fn push_start(mut s: Sync, mut actions: Vec<Action>) needs { std.sys.Clock } {
+    let .With(block) = std.mem.replace(mut s.start, .Done) else { return }
+    let pushed = s.chain.push_pico_election(block) catch {
+        albatross_light.chain.PushError.InvalidBlock(why) => return actions.push(.Warn(doubt_of(why))),
+        // This block doesn't need its parent.
+        albatross_light.chain.PushError.Orphan => return,
+    }
+    report(mut s, pushed.events, mut actions)
+}
+
+/// Pushes a new block of a batch, and returns whether it was good.
+priv fn push_block(
+    mut s: Sync, from: u64, announced: bool, move block: albatross_light.block.Block, mut actions: Vec<Action>,
+) -> bool needs { std.sys.Clock } {
+    let claim = Claim { number: block.block_number(), hash: block.hash() }
+    let connects = s.chain.contains(block.parent_hash(), true)
+    if !connects && !block.is_macro() {
+        if !announced {
+            strike(mut s, from, .LooseBlocks, mut actions)
+        } else if place_of(s, from) is .Some(i) {
+            // The block before this one was refused, but this one may be good.
+            s.peers[i].tip = .Some(claim)
+            s.peers[i].agrees = .Some(false)
+        }
+        return false
+    }
+    let pushed = try {
+        match move block {
+            .Macro(m) if !connects => s.chain.push_macro(m)?,
+            other => s.chain.push(other)?,
+        }
+    } catch {
+        e => {
+            blame(mut s, from, e, mut actions)
+            return false
+        }
+    }
+    report(mut s, pushed.events, mut actions)
+    if !announced {
+        praise(mut s, from)
+    } else {
+        s.heard = s.now
+        if place_of(s, from) is .Some(i) { agree(mut s, i, claim.number) }
+    }
+    true
+}
+
+/// Judges the peer whose block the chain refused.
+priv fn blame(mut s: Sync, from: u64, e: albatross_light.chain.PushError, mut actions: Vec<Action>) {
+    match e {
+        .InvalidBlock(why) => refuse(mut s, from, why, mut actions),
+        .Orphan => strike(mut s, from, .LooseBlocks, mut actions),
+    }
+}
+
+/// Tells the caller what has changed.
+priv fn report(mut s: Sync, move events: Vec<albatross_light.chain.Event>, mut actions: Vec<Action>) {
+    for event in move events {
+        if event is .Extended(_) | .Rebranched { .. } {
+            s.progress = s.now
+            s.doubts = []
+        }
+        actions.push(.Changed(event))
+    }
+}

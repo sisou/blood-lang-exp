@@ -1,0 +1,34 @@
+/// How far the client has come, for the user.
+namespace albatross_light.sync
+
+/// How well the chain agrees with those of the peers.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    /// No peer has said yet where its chain ends, or all of them are far behind.
+    Connecting
+    /// More than a third of the peers know blocks that this client doesn't have, or it still lacks the election
+    /// block that it starts from.
+    Syncing
+    /// The client agrees with its peers, but they are too few.
+    Waiting
+    /// The client agrees with its peers, but there was no new block for a while. The chain may stand still,
+    /// all peers may be cut off from it, or the clock may be wrong.
+    Stalled
+    /// The client has the same head as most of its peers, and it is new.
+    Synced
+}
+
+/// From this age on, in milliseconds, the head isn't new any more.
+priv const STALE: u64 = 60_000
+
+/// The state right now. `wall_ms` is Unix time in milliseconds, and `min_peers` how many peers it takes to
+/// be sure; upstream asks for 3.
+pub fn Sync.status(s: Sync, wall_ms: u64, min_peers: u64) -> Status {
+    let known = s.peers.count { p => p.agrees.is_some() }
+    let agreeing = s.peers.count { p => p.agrees == .Some(true) }
+    if known == 0 { return .Connecting }
+    if !(s.start is .Done) || 3 * agreeing < 2 * known { return .Syncing }
+    if known < min_peers { return .Waiting }
+    // The head may be from the future by a few minutes.
+    if wall_ms >= s.chain.head().timestamp().saturating_add(STALE) { .Stalled } else { .Synced }
+}

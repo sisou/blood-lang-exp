@@ -1,0 +1,134 @@
+namespace albatross_light.sync
+
+test "a budget allows so many at once, and then one after the other" {
+    for (most, pause) in [(40u64, 250 * MS), (15, 666_666_666), (150, 66_666_666), (20, 500 * MS)] {
+        let b = new_budget(most, 7)
+        for _ in 0..3 {
+            let now = b.at + SPAN
+            for _ in 0..most { assert spend(mut b, now) }
+            assert !spend(mut b, now) && !spend(mut b, now + pause - 1000) && spend(mut b, now + pause)
+            assert !spend(mut b, now + pause)
+        }
+        let late = std.u64.MAX
+        for _ in 0..most { assert spend(mut b, late) }
+        assert !spend(mut b, late)
+    }
+}
+
+test "three strikes are the end, unless there was something good or a long time in between" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 456)?
+        for (good, pause, dropped) in [
+            (false, 0u64, true), (true, 0, false), (false, FORGIVEN, false), (false, FORGIVEN - 1, true)
+        ] {
+            let peer = join(mut net, .Silent)
+            for i in 0u64..2 {
+                strike(mut net.sync, peer, .EmptyPromise, mut net.actions)
+                assert net.sync.peers[0].rest_until == net.now + (i + 1) * REST
+            }
+            if good {
+                praise(mut net.sync, peer)
+                assert net.sync.peers[0].proven
+            }
+            net.now += pause
+            net.sync.now = net.now
+            strike(mut net.sync, peer, .LooseBlocks, mut net.actions)
+            assert net.sync.peers.is_empty() == dropped
+            act(mut net)
+            let told = news(mut net)
+            assert told.contains("drop $peer: LooseBlocks") == dropped
+            if !dropped {
+                assert !net.sync.peers[0].proven
+                leave(mut net, peer)
+            }
+        }
+    }
+}
+
+test "a block that belongs to another chain is a small fault, but the peer has to make its claims anew" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 456)?
+        let peer = join(mut net, .Silent)
+        for why in [albatross_light.block.BlockError.InvalidParentElectionHash, .InvalidBlockNumber] {
+            net.sync.peers[0].epochs = [made_up_hash(1)]
+            net.sync.peers[0].tip = .Some(Claim { number: 600, hash: made_up_hash(2) })
+            refuse(mut net.sync, peer, why, mut net.actions)
+            assert net.sync.peers[0].epochs.is_empty() && net.sync.peers[0].tip.is_none()
+        }
+        assert net.sync.peers[0].strikes == 2 && net.actions.is_empty()
+    }
+}
+
+test "a node that ends every request is dropped" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        start_ticks(mut net)
+        let failures: Vec<albatross_light.messages.Failure> = [.Ended, .Garbled, .Refused, .NoProtocol]
+        for failure in failures {
+            let peer = join(mut net, .Fails(failure))
+            pass(mut net, 20 * SECOND)
+            let told = news(mut net)
+            assert told.len() == 4 && told[3] == "drop $peer: $failure"
+        }
+    }
+}
+
+test "if the blocks of three peers fail the same check, the client doubts itself" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        let bad = with_bad_votes(block_at(net, 457))
+        for _ in 0..5 { let _ = join(mut net, .Silent) }
+        let _ = news(mut net)
+        for peer in 1u64..=4 { announce(mut net, peer, bad.clone()) }
+        expect_news(mut net, [
+            "ban 1: InvalidJustification", "ban 2: InvalidJustification"
+            "doubt: InvalidJustification", "drop 3: InvalidJustification"
+            "drop 4: InvalidJustification"
+        ])
+        // A good block ends the doubt.
+        let block = block_at(net, 457)
+        announce(mut net, 5, block)
+        let peer = join(mut net, .Silent)
+        let block = with_bad_votes(block_at(net, 458))
+        announce(mut net, peer, block)
+        expect_news(mut net, ["head 457", "ask 6: head", "ban 6: InvalidJustification"])
+    }
+}
+
+/// A clock that is slow by a year.
+priv layer SlowClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_768_000_000_000_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+test "nobody is banned because this computer's clock is slow" {
+    provide { std.sys.SystemFs, SlowClock } {
+        let net = network(456, 585)?
+        for _ in 0..4 { let _ = join(mut net, .Honest) }
+        start_ticks(mut net)
+        pass(mut net, 30 * SECOND)
+        let told = news(mut net).filter { line => !line.starts_with("ask") && !line.starts_with("forget") }
+        let refused = "InvalidTimestamp"
+        assert told == ["drop 1: $refused", "drop 2: $refused", "doubt: Clock", "drop 3: $refused", "drop 4: $refused"]
+    }
+}
+
+test "nobody is banned because this client is too old" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        let .Micro(m) = block_at(net, 457) else { fail std.NotFound {} }
+        let header = m.header().to_owned()
+        header.version = 6
+        let next = albatross_light.block.MicroBlock.new(header, m.justification.clone())
+        for _ in 0..3 {
+            let peer = join(mut net, .Silent)
+            let _ = news(mut net)
+            announce(mut net, peer, .Micro(next.clone()))
+            let told = news(mut net)
+            assert told[told.len() - 1] == "drop $peer: UnsupportedVersion"
+            assert told.contains("doubt: Version") == (peer == 3)
+        }
+    }
+}

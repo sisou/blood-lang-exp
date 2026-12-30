@@ -1,0 +1,291 @@
+namespace albatross_light.sync
+
+/// The last thing that the client did about a single node of this kind, and how often it asked it for
+/// anything but its head.
+priv fn verdict(net: Net, manner: Manner) -> (str, u64) needs { std.sys.Clock, std.test.Asserts } {
+    let own = net.clone()
+    start_ticks(mut own)
+    let _ = join(mut own, manner)
+    pass(mut own, 40 * SECOND)
+    let told = news(mut own)
+    (told[told.len() - 1].clone(), told.count { line => line.starts_with("ask") && line != "ask 1: head" })
+}
+
+test "a peer that doesn't have what it said it has is dropped after the third time" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let near = network(456, 460)?
+        assert verdict(near, .MadeUpHead) == ("drop 1: EmptyPromise", 3)
+        assert verdict(near, .FarAhead) == ("drop 1: EmptyPromise", 3)
+        assert verdict(near, .NoBlocks) == ("drop 1: EmptyPromise", 3)
+        assert verdict(near, .CutBlocks) == ("drop 1: LooseBlocks", 3)
+        // It is asked for a list and for five blocks each time.
+        let (last, asked) = verdict(near, .MissingEpochs)
+        assert last == "drop 1: EmptyPromise" && asked <= 18
+    }
+}
+
+test "a peer that sends something else than it was asked for is banned at once" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let near = network(456, 460)?
+        assert verdict(near, .WrongBlocks) == ("ban 1: WrongAnswer", 1)
+        assert verdict(near, .TooManyEpochs) == ("ban 1: WrongAnswer", 1)
+        assert verdict(near, .MicroEpochs) == ("ban 1: WrongAnswer", 2)
+        assert verdict(near, .BadVotes) == ("ban 1: InvalidJustification", 1)
+        assert verdict(near, .MadeUpEpochs) == ("ban 1: InvalidJustification", 6)
+        let far = network(456, 585)?
+        assert verdict(far, .WrongBlocks) == ("ban 1: WrongAnswer", 2)
+        assert verdict(far, .BadVotes) == ("ban 1: InvalidJustification", 2)
+    }
+}
+
+test "blocks have to lead to the one that was claimed" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 460)?
+        let b = [block_at(net, number) for number in 456u32..462]
+        let claim = Claim { number: 460, hash: b[4].hash() }
+        assert leads_to([b[4].clone()], claim)
+        assert leads_to([b[2].clone(), b[3].clone(), b[4].clone()], claim)
+        assert !leads_to([b[3].clone()], claim)
+        assert !leads_to([b[3].clone(), b[4].clone(), b[5].clone()], claim)
+        assert !leads_to([b[2].clone(), b[4].clone()], claim)
+        assert !leads_to([b[4].clone(), b[4].clone()], claim)
+        assert !leads_to([b[4].clone(), b[3].clone(), b[4].clone()], claim)
+        assert !leads_to([b[4].clone()], Claim { number: 459, ..claim })
+        // The right parent, but a number that doesn't follow.
+        let .Micro(m) = b[4] else { fail std.NotFound {} }
+        for number in [0u32, 459, 461, std.u32.MAX] {
+            let header = m.header().to_owned()
+            header.block_number = number
+            let block = albatross_light.block.Block.Micro(albatross_light.block.MicroBlock.new(header, .None))
+            let hash = block.hash()
+            assert !leads_to([b[3].clone(), block], Claim { number, hash })
+        }
+    }
+}
+
+test "more blocks than a batch has are too many" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 489)?
+        let peer = join(mut net, .Silent)
+        let head = head_at(net, 489)
+        reply(mut net, peer, head)
+        let blocks = [block_at(net, number) for number in 457u32..490]
+        assert blocks.len() == 33
+        reply(mut net, peer, .MissingBlocks(blocks))
+        expect_news(mut net, ["ask 1: head", "ask 1: blocks to 489", "ban 1: WrongAnswer"])
+    }
+}
+
+test "an election block has to be of the epoch that it was named for" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(328, 585)?
+        let peer = join(mut net, .Silent)
+        let (head, block) = (head_at(net, 585), block_at(net, 584))
+        reply(mut net, peer, head)
+        reply(mut net, peer, .MacroChain { epochs: [block.hash()], checkpoint: .None })
+        reply(mut net, peer, .Block(block))
+        expect_news(mut net, ["ask 1: head", "ask 1: epochs after 328", "ask 1: block 584", "ban 1: WrongAnswer"])
+    }
+}
+
+test "a good election block is wrong too if it isn't the one that was named" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(328, 457)?
+        let peer = join(mut net, .Silent)
+        let (head, block) = (head_at(net, 457), block_at(net, 456))
+        reply(mut net, peer, head)
+        reply(mut net, peer, .MacroChain { epochs: [made_up_hash(0)], checkpoint: .None })
+        reply(mut net, peer, .Block(block.clone()))
+        expect_news(mut net, ["ask 1: head", "ask 1: epochs after 328", "ask 1: block ?", "ban 1: WrongAnswer"])
+        // The same for the block to start with.
+        net.sync.start = .At(made_up_hash(1))
+        let peer = join(mut net, .Silent)
+        reply(mut net, peer, .Block(block))
+        expect_news(mut net, ["ask 2: head", "ask 2: block ?", "ban 2: WrongAnswer"])
+    }
+}
+
+test "a peer whose next election block isn't the one with the votes is on another chain" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 585)?
+        let liar = join(mut net, .Silent)
+        reply(mut net, liar, head_of(1000, made_up_hash(0)))
+        reply(mut net, liar, .MacroChain { epochs: [made_up_hash(1), made_up_hash(2)], checkpoint: .None })
+        let _ = join(mut net, .Honest)
+        let _ = news(mut net)
+        pass(mut net, 0)
+        expect_news(mut net, [
+            "ask 2: epochs after 456", "ask 2: block 584", "head 584", "other event", "final", "ban 1: OtherChain"
+            "ask 2: blocks to 585", "head 585"
+        ])
+    }
+}
+
+test "a head with a wrong number is a lie" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 460)?
+        let peer = join(mut net, .Silent)
+        let hash = block_at(net, 457).hash()
+        reply(mut net, peer, head_of(470, hash))
+        let block = block_at(net, 457)
+        reply(mut net, peer, .MissingBlocks([block]))
+        expect_news(mut net, ["ask 1: head", "ask 1: blocks to 457", "ban 1: WrongAnswer"])
+    }
+}
+
+test "a peer may be far behind for ten minutes" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let base = network(456, 521)?
+        let _ = join(mut base, .Honest)
+        pass(mut base, 0)
+        assert base.sync.chain().head().block_number() == 521
+        for (lag, dropped) in [(1u64, false), (64, false), (65, true)] {
+            let net = base.clone()
+            start_ticks(mut net)
+            let _ = join_node(mut net, Node { peer: 0, manner: .Honest, lag, delay: 0 })
+            let _ = news(mut net)
+            pass(mut net, 599 * SECOND)
+            assert net.nodes.len() == 2
+            pass(mut net, 10 * SECOND)
+            assert news(mut net).contains("drop 2: Behind") == dropped
+        }
+        // The time starts anew if it has caught up in between.
+        start_ticks(mut base)
+        let _ = join_node(mut base, Node { peer: 0, manner: .Honest, lag: 65, delay: 0 })
+        for lag in [65u64, 0, 65] {
+            base.nodes[1].lag = lag
+            pass(mut base, 300 * SECOND)
+        }
+        assert base.nodes.len() == 2
+    }
+}
+
+test "announced blocks extend the chain without any request" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 456)?
+        let peer = join(mut net, .Honest)
+        pass(mut net, 0)
+        for number in [457u32, 458, 458, 457, 456, 459] {
+            let block = block_at(net, number)
+            announce(mut net, peer, block)
+        }
+        expect_news(mut net, ["ask 1: head", "head 457", "head 458", "head 459"])
+        assert net.sync.peers[0].agrees == .Some(true) && net.sync.heads().number == 459
+    }
+}
+
+test "blocks from before the last macro block tell nothing" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(328, 392)?
+        let peer = join(mut net, .Honest)
+        let (last, old) = (block_at(net, 392), block_at(net, 391))
+        announce(mut net, peer, last)
+        assert net.sync.heads().number == 392
+        let _ = news(mut net)
+        announce(mut net, peer, old)
+        expect_news(mut net, [])
+        assert net.sync.peers[0].agrees == .Some(true) && net.sync.peers[0].tip.is_none()
+    }
+}
+
+test "a block that several peers announce is pushed once" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 456)?
+        for _ in 0..3 { let _ = join(mut net, .Honest) }
+        pass(mut net, 0)
+        let _ = news(mut net)
+        net.pushes = false
+        net.head = 1
+        let block = block_at(net, 457)
+        // The first one spoils the signature, which the hash doesn't show.
+        announce(mut net, 1, with_bad_votes(block))
+        announce(mut net, 2, block.clone())
+        assert net.sync.work.len() == 1
+        step(mut net)
+        expect_news(mut net, ["ban 1: InvalidJustification", "ask 2: blocks to 457"])
+        announce(mut net, 3, block.clone())
+        announce(mut net, 3, block)
+        assert net.sync.work.len() == 1
+        net.pushes = true
+        settle(mut net)
+        expect_news(mut net, ["head 457", "forget 2"])
+        assert net.sync.peers.all { p => p.agrees == .Some(true) }
+    }
+}
+
+test "of a block that doesn't connect, only the number and hash are kept" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 460)?
+        let peer = join(mut net, .Silent)
+        let _ = news(mut net)
+        let block = block_at(net, 460)
+        announce(mut net, peer, block)
+        expect_news(mut net, ["ask 1: blocks to 460"])
+        assert net.sync.work.is_empty() && net.sync.peers[0].agrees == .Some(false)
+    }
+}
+
+test "a block that comes while the ones before it are on their way needs no request of its own" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 480)?
+        let peer = join(mut net, .Silent)
+        let _ = news(mut net)
+        for number in 460u32..480 {
+            let block = block_at(net, number)
+            announce(mut net, peer, block)
+        }
+        expect_news(mut net, ["ask 1: blocks to 460"])
+        assert net.sync.peers[0].next.len() == MAX_NEXT
+        let blocks = [block_at(net, number) for number in 457u32..461]
+        reply(mut net, peer, .MissingBlocks(blocks))
+        assert news(mut net) == [
+            "ask 1: blocks to 479", "head 457", "head 458", "head 459", "head 460", "head 461", "head 462", "head 463"
+            "head 464", "head 465", "head 466", "head 467", "head 468"
+        ]
+        assert net.sync.peers[0].next.is_empty()
+    }
+}
+
+test "a macro block of this epoch needs no block before it" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(328, 488)?
+        let peer = join(mut net, .Silent)
+        let _ = news(mut net)
+        // The last epoch's voters are missing for the second one.
+        for number in [392u32, 488] {
+            let block = block_at(net, number)
+            announce(mut net, peer, block)
+        }
+        expect_news(mut net, ["head 392", "final", "ask 1: epochs after 328"])
+    }
+}
+
+test "a peer is banned for an announcement that can't be valid, whether it connects or not" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 460)?
+        for number in [457u32, 460] {
+            let .Micro(m) = block_at(net, number) else { fail std.NotFound {} }
+            let header = m.header().to_owned()
+            header.network = .TestAlbatross
+            let peer = join(mut net, .Silent)
+            let _ = news(mut net)
+            announce(mut net, peer, .Micro(albatross_light.block.MicroBlock.new(header, m.justification.clone())))
+            expect_news(mut net, ["ban $peer: NetworkMismatch"])
+        }
+    }
+}
+
+test "a peer can't announce more than twenty blocks at once" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 460)?
+        let peer = join(mut net, .Silent)
+        let _ = news(mut net)
+        let (old, new) = (block_at(net, 456), block_at(net, 457))
+        for _ in 0..1000 { announce(mut net, peer, old.clone()) }
+        announce(mut net, peer, new.clone())
+        expect_news(mut net, [])
+        net.now += SECOND
+        announce(mut net, peer, new)
+        expect_news(mut net, ["head 457"])
+    }
+}

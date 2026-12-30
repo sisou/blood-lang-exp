@@ -3,11 +3,7 @@ namespace albatross_light.cli
 
 /// Shows the genesis block of a network. Returns the exit status.
 priv fn show_genesis(network: Network) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let id: albatross_light.block.NetworkId = match network {
-        .Main => .MainAlbatross,
-        .Test => .TestAlbatross,
-        .Unit => .UnitAlbatross,
-    }
+    let id = network_id(network)
     let .Some(genesis) = albatross_light.block.genesis_block(id) else {
         complain("${id.name()} has no built-in genesis block")
         return 1

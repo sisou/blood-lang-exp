@@ -1,0 +1,273 @@
+namespace albatross_light.messages
+
+/// The bytes that `text` has in hex, between which there may be spaces.
+priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec(text.replace(" ", "").replace("\n", ""))?
+}
+
+priv fn hash_of(text: str) -> albatross_light.block.BlockHash fails { std.Malformed } {
+    albatross_light.block.BlockHash { bytes: albatross_light.testkit.unhex_32(text)? }
+}
+
+/// The message in a frame, whose length has to be right.
+priv fn unframe(bytes: [u8]) -> Vec<u8> {
+    let f = FrameReader.new(MAX_REQUEST)
+    assert (try f.receive(bytes)) == .Ok(true)
+    assert f.held.len() == bytes.len()
+    f.body().to_vec()
+}
+
+// What follows was recorded from upstream's nodes in a local network.
+
+priv const GENESIS: str = "bb1fefbf843ef661ec7e966792d49ded069d39828a146266621b452794da56e4"
+priv const CHECKPOINT: str = "801ba6838b5c5c5ba3e462f088334ccea7e6e626affd093f01fbcff8e7d50c83"
+priv const MICRO: str = "480514564ed371ed554ab5d6fde84b22cf70b072a295fa6f5451125054ad3d81"
+priv const MICRO_PARENT: str = "83fdfe0e11ea1ac1d2b748d35395d4b88516fe85f514c97b239764500bcda476"
+
+/// The block `MICRO` as nodes send it.
+priv const MICRO_BLOCK: str = """
+    010501888cb901a9c1afb0ac3483fdfe0e11ea1ac1d2b748d35395d4b88516fe85f514c97b239764500bcda47683248a7d1ba74e65065519
+    ec9c69349415435f42da7b4953bbc1ce1c253ce298e3bb301b0b10c29d14243ad4ef472372f7ac263b8da6c125a84396a18e135a0057c1507029
+    9b7c0ba41a879208666893e1b988d050e80e970d04a9ca85c0ff0c005e58b09c16478c026997814d60d97414e13d84246d77ef24007b139d0bdb
+    34bf774f9018b4b2cdc08f8928e89b0d963ac388e537b003492c69aafeeab976e55303170a2e7597b7b7e3d84c05391d139a62b157e78786d8c0
+    82f29dcf4c1113149d5157676f91c9d7d13e4b54eb2b84c988509e414b08411574d6c703f546b4f40100d061cd48099a2e23bb0191937517c7aa
+    07254c46f858a23a6673c2cf3a592c9e9a4f28609ba535bc24e794c2cedeca65f3968ca6d108f2cc6b49db226a35620900
+    """
+
+/// The block `CHECKPOINT` as nodes send it.
+priv const CHECKPOINT_BLOCK: str = """
+    000501ba89b90100afc398b0ac347bc95da0a31b72db7d4faa71ea4861f89d4cfa2d7809291f6639304cdfe877bebb1fefbf843ef661ec7e
+    966792d49ded069d39828a146266621b452794da56e40055fb42b1ccb3775943e3ca7e8f9b562d9e386aa54f423d1a6a9022d96613ca58bf50ed
+    9d9d0cc87a026f09aa839bc5a9ebd3e074c55149c40f27bec5fe6f330420e6c90bea70f9d7ac221a82a5d488465099abacf93babff87ba20f1fd
+    b7a60d00565786a1709e96b8e294baa7a94790c6bbcf3759db45c36f4f8c654adc38f9b28e0f85495e01b6bb30a25fbf62e9c2e3718604cd3968
+    04a082f868a3a383b1fbcd8008aa5d946dd6a440f9ba8c2484edee10d120eae7b42b179aaa70b47d3b6b75a1271c62b4492767548cfe6e5090cd
+    2c71f8ba101c1a403e6fb918f460db7100040000908082c58482c28013808dd4c09981808dc401000100215531978c0eaf2c8fb64c71d0fc07d3
+    24a84ad4866558833acca709019646f007fb81ac5644b9d0fba6b937ae61efc08e7b57951140ce5c71be131aa25e91b362651c66e571f48d4c2b
+    de96ffa5caa60dc91fee9b3541bc3532597bb8cd8008ffffffffffffffffff01ffffffffffffffffff010700ffffffffffffffffff01ffffffff
+    ffffffffff01ffffffffffffffffff01ffffffffffffffffff01
+    """
+
+/// The answer to a request for the head.
+priv const HEADS: str = """
+    00 bb89b901 f70d73648d77a220b6d25c2c0dd3d380116bf6c589fae9bc845d7b40ea38eb63
+    801ba6838b5c5c5ba3e462f088334ccea7e6e626affd093f01fbcff8e7d50c83
+    bb1fefbf843ef661ec7e966792d49ded069d39828a146266621b452794da56e4
+    """
+
+priv fn sample_heads() -> Heads fails { std.Malformed } {
+    Heads {
+        number: 3_032_251
+        head: hash_of("f70d73648d77a220b6d25c2c0dd3d380116bf6c589fae9bc845d7b40ea38eb63")?
+        macro_head: hash_of(CHECKPOINT)?
+        election_head: hash_of(GENESIS)?
+    }
+}
+
+/// One request of each kind.
+priv fn sample_requests() -> Vec<Request> fails { std.Malformed } {
+    [
+        .Head,
+        .MacroChain { locators: [hash_of(GENESIS)?], max_epochs: 3 },
+        .Block(hash_of(MICRO)?),
+        .MissingBlocks { target: hash_of(MICRO)?, locators: [hash_of(MICRO_PARENT)?] },
+    ]
+}
+
+/// A good answer to each of `sample_requests`, of which one more byte would be too many.
+priv fn sample_answers() -> Vec<Vec<u8>> fails { std.Malformed } {
+    [
+        unhex(HEADS)?,
+        unhex("00 00 03 $GENESIS $MICRO $MICRO_PARENT 01 ba89b901 $CHECKPOINT")?,
+        unhex("00 00 $CHECKPOINT_BLOCK")?,
+        unhex("00 00 02 $CHECKPOINT_BLOCK $MICRO_BLOCK")?,
+    ]
+}
+
+test "requests are written like upstream" {
+    let genesis = hash_of(GENESIS)?
+    let micro = hash_of(MICRO)?
+    let parent = hash_of(MICRO_PARENT)?
+    assert Request.Head.encode() == unhex("0000000000000002 a503")?
+    let locators: Vec<albatross_light.block.BlockHash> = [genesis]
+    assert Request.MacroChain { locators, max_epochs: 3 }.encode() == unhex("0000000000000024 9103 01 $GENESIS 03")?
+    locators = [parent, genesis]
+    assert Request.MacroChain { locators, max_epochs: 1000 }.encode()
+        == unhex("0000000000000045 9103 02 $MICRO_PARENT $GENESIS e807")?
+    assert Request.Block(micro).encode() == unhex("0000000000000023 9f03 $MICRO 00")?
+    assert Request.MissingBlocks { target: micro, locators: [parent] }.encode()
+        == unhex("0000000000000045 a303 $MICRO 00 01 $MICRO_PARENT 01")?
+    assert Request.MissingBlocks { target: micro, locators: [] }.encode()
+        == unhex("0000000000000025 a303 $MICRO 00 00 01")?
+    // As many locators as nodes take.
+    for r in [
+        Request.MacroChain { locators: Vec.filled(100, micro), max_epochs: std.u16.MAX },
+        Request.MissingBlocks { target: micro, locators: Vec.filled(100, micro) },
+    ] {
+        assert r.encode().len() <= MAX_REQUEST
+    }
+}
+
+test "answers are read" {
+    let requests = sample_requests()?
+    assert Response.decode(unhex(HEADS)?, requests[0])? is .Head(heads) && heads == sample_heads()?
+
+    let .MacroChain { epochs, checkpoint } = Response.decode(sample_answers()?[1], requests[1])? else {
+        assert false
+        return
+    }
+    assert epochs == [hash_of(GENESIS)?, hash_of(MICRO)?, hash_of(MICRO_PARENT)?]
+    assert checkpoint == .Some(albatross_light.block.Checkpoint { block_number: 3_032_250, hash: hash_of(CHECKPOINT)? })
+    let nothing_new = Response.decode(unhex("00 00 00 00")?, requests[1])?
+    assert nothing_new is .MacroChain { epochs, checkpoint } && epochs.is_empty() && checkpoint is .None
+    let same_epoch = Response.decode(unhex("00 00 00 01 ba89b901 $CHECKPOINT")?, requests[1])?
+    assert same_epoch is .MacroChain { epochs, checkpoint } && epochs.is_empty() && checkpoint is .Some(_)
+
+    let micro = Response.decode(unhex("00 00 $MICRO_BLOCK")?, requests[2])?
+    assert micro is .Block(b) && b.hash() == hash_of(MICRO)? && b.block_number() == 3_032_584 && !b.is_macro()
+    let checkpoint = Response.decode(unhex("00 00 $CHECKPOINT_BLOCK")?, requests[2])?
+    assert checkpoint is .Block(b) && b.hash() == hash_of(CHECKPOINT)? && b.is_macro()
+
+    let .MissingBlocks(blocks) = Response.decode(sample_answers()?[3], requests[3])? else {
+        assert false
+        return
+    }
+    assert [b.hash() for b in blocks] == [hash_of(CHECKPOINT)?, hash_of(MICRO)?]
+    let none = Response.decode(unhex("00 00 00")?, requests[3])?
+    assert none is .MissingBlocks(blocks) && blocks.is_empty()
+}
+
+test "nodes say why there is no answer" {
+    for request in sample_requests()? {
+        // It has nobody who takes such requests, or says something new.
+        for text in ["01 00", "01 01", "01 02", "01 03", "01 05", "01 ffffffff0f"] {
+            assert (try Response.decode(unhex(text)?, request)) is .Err(.Refused)
+        }
+        assert (try Response.decode(unhex("01 04")?, request)) is .Err(.RateLimited)
+        for text in ["", "01", "01 80", "02", "00", "00 02", "00 80"] {
+            assert (try Response.decode(unhex(text)?, request)) is .Err(.Garbled)
+        }
+        if request is .Head { continue }
+        for text in ["00 01 00", "00 01 01", "00 01 05", "00 01 ffffffff0f"] {
+            assert Response.decode(unhex(text)?, request)? is .Unknown
+        }
+        for text in ["00 01", "00 01 80", "00 00"] {
+            assert (try Response.decode(unhex(text)?, request)) is .Err(.Garbled)
+        }
+    }
+}
+
+test "answers can't be cut, but later versions can add to them" {
+    let requests = sample_requests()?
+    let answers = sample_answers()?
+    for i in 0..requests.len() {
+        let answer = answers[i].clone()
+        for len in 0..answer.len() {
+            assert (try Response.decode(answer[..len], requests[i])) is .Err(.Garbled)
+        }
+        answer.push_bytes(b"new")
+        assert (try Response.decode(answer, requests[i])).is_ok()
+        assert answer.len() <= requests[i].max_answer()
+    }
+}
+
+test "any byte of an answer can be wrong" {
+    let requests = sample_requests()?
+    let answers = sample_answers()?
+    for i in 0..requests.len() {
+        for at in 0..answers[i].len() {
+            for wrong in [0u8, 1, 2, 4, 0x7f, 0x80, 0xff] {
+                let answer = answers[i].clone()
+                answer[at] = wrong
+                let _ = try Response.decode(answer, requests[i])
+            }
+        }
+    }
+}
+
+test "answers can't have more than was asked for" {
+    let epoch = unhex(GENESIS)?
+    let micro = unhex(MICRO_BLOCK)?
+    // How many epochs there are, for a request of three, and how many blocks. No network has longer batches.
+    for (kind, most) in [(1u64, 3u64), (3, 60)] {
+        let request = sample_requests()?[kind].clone()
+        for count in [most, most + 1] {
+            let answer: Vec<u8> = [0, 0, count.to_u8()]
+            for _ in 0..count { answer.push_bytes(if kind == 1 { epoch } else { micro }) }
+            answer.push(0)
+            assert answer.len() < request.max_answer()
+            assert (try Response.decode(answer, request)).is_ok() == (count == most)
+        }
+        // A claim takes no work and no memory.
+        for claim in ["ffffffffffffffffff01", "8080808001", "01"] {
+            assert (try Response.decode(unhex("00 00 $claim")?, request)) is .Err(.Garbled)
+        }
+    }
+    let all = Request.MacroChain { locators: [], max_epochs: std.u16.MAX }
+    assert (try Response.decode(unhex("00 00 ffff03 $GENESIS")?, all)) is .Err(.Garbled)
+}
+
+test "messages arrive in pieces" {
+    let sent = frame(b"a message")
+    sent.push_bytes(b"what follows")
+    for piece in [1u64, 2, 7, 8, 9, 16, 17, 18, sent.len()] {
+        let f = FrameReader.new(9)
+        let at: u64 = 0
+        while at < sent.len() {
+            let end = std.num.min(at + piece, sent.len())
+            assert f.receive(sent[at..end])? == (end >= 17)
+            at = end
+        }
+        assert std.bytes.eq(f.body(), b"a message")
+        assert f.held.len() == 17
+        assert f.receive([])?
+    }
+    let empty = FrameReader.new(0)
+    assert !empty.receive([])?
+    assert !empty.receive([0; 7])?
+    assert empty.receive([0])?
+    assert empty.body().is_empty()
+}
+
+test "the length of a request is limited and not believed" {
+    let f = FrameReader.new(MAX_REQUEST)
+    assert !f.receive(unhex("0000000000005000")?)?
+    assert f.held.cap() < 100
+    assert !f.receive([0; 20479])?
+    assert f.receive([0])?
+    for length in ["0000000000005001", "0000010000000000", "ffffffffffffffff"] {
+        let f = FrameReader.new(MAX_REQUEST)
+        let bytes = unhex(length)?
+        assert !f.receive(bytes[..7])?
+        assert (try f.receive(bytes[7..])) is .Err(.Garbled)
+    }
+}
+
+test "nodes always get an answer" {
+    let heads = sample_heads()?
+    assert answer(unhex("a503")?, heads)[..8] == unhex("0000000000000065")?[..]
+    assert unframe(answer(unhex("a503")?, heads)) == unhex(HEADS)?
+    let hash = GENESIS
+    for (request, expected) in [
+        // Later versions may ask for more.
+        ("a503 00", HEADS),
+        ("9103 01 $hash 03", "00 01 00"),
+        ("9f03 $hash 01", "00 01 00"),
+        ("a303 $hash 00 00 01", "00 01 01"),
+        // Requests that aren't complete.
+        ("9103", "00 01 00"),
+        ("9f03", "00 01 00"),
+        ("a303", "00 01 01"),
+        // Requests for the state, and a head that isn't wanted back.
+        ("a903", "01 01"),
+        ("b503 00", "01 01"),
+        ("a403", "01 01"),
+        // No requests.
+        ("", "01 01"),
+        ("a5", "01 01"),
+        ("ffff03", "01 01"),
+        ("ffff04", "01 01"),
+        ("ffffffffffff", "01 01"),
+    ] {
+        assert unframe(answer(unhex(request)?, heads)) == unhex(expected)?
+    }
+}

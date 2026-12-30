@@ -1,0 +1,337 @@
+namespace albatross_light.client
+
+priv fn seed(number: u64) -> albatross_light.transport.Address {
+    albatross_light.transport.Address { host: "seed$number.example", port: 443, secure: true }
+}
+
+/// An address that a node told.
+priv fn learned(number: u64) -> albatross_light.transport.Address {
+    albatross_light.transport.Address { host: "node$number.example", port: 443, secure: true }
+}
+
+/// A book with so many addresses of each kind.
+priv fn book_of(seeds: u64, others: u64) -> Book {
+    let book = Book.new([seed(n) for n in 0..seeds], 7)
+    for n in 0..others { book.learn(learned(n)) }
+    book
+}
+
+/// The hosts that are picked at this time until there are none any more.
+priv fn picked(mut book: Book, now: u64, wanted: u64) -> Vec<str> {
+    let hosts: Vec<str> = []
+    while book.pick(now, wanted) is .Some((_, address)) { hosts.push(address.host.clone()) }
+    hosts
+}
+
+/// How long an address isn't used after its connection ended like this, while there are others or not.
+priv fn rest_after(mut book: Book, place: u64, how: Ending, now: u64) -> u64 {
+    book.ended(place, how, now)
+    let at = book.next() ?? now
+    // It is right in both directions.
+    assert picked(mut book, at - 1, WANTED).is_empty()
+    assert book.pick(at, WANTED) is .Some((again, _)) && again == place
+    at - now
+}
+
+test "each address is picked once, in an order that chance decides" {
+    let firsts: Set<str> = Set.new()
+    for random in 0..50u64 {
+        let book = Book.new([seed(1), seed(2), seed(3), seed(2)], random)
+        assert book.len() == 3
+        let hosts = picked(mut book, 0, WANTED)
+        firsts.insert(hosts[0].clone())
+        hosts.sort()
+        assert hosts == ["seed1.example", "seed2.example", "seed3.example"]
+    }
+    assert firsts.len() == 3
+}
+
+test "nodes that others told of get at most half of the connections" {
+    for (seeds, others, first, second) in [
+        (6u64, 6u64, 4u64, 4u64), (2, 6, 2, 4), (6, 2, 6, 2), (10, 0, 8, 0), (0, 10, 0, 4), (3, 1, 3, 1), (0, 0, 0, 0),
+    ] {
+        let hosts = picked(mut book_of(seeds, others), 0, 8)
+        assert hosts.count({ host => host.starts_with("seed") }) == first && hosts.len() == first + second
+    }
+    assert picked(mut book_of(3, 3), 0, 1).len() == 1
+    assert picked(mut book_of(0, 3), 0, 1).is_empty()
+
+    // A place that becomes free goes to the same kind.
+    let book = book_of(9, 9)
+    let used: Vec<(u64, albatross_light.transport.Address)> = []
+    while book.pick(0, 8) is .Some(entry) { used.push(entry) }
+    for (place, address) in used {
+        book.ended(place, .Useful, SECOND)
+        let hosts = picked(mut book, SECOND, 8)
+        assert hosts.len() == 1 && hosts[0].starts_with("seed") == address.host.starts_with("seed")
+    }
+}
+
+test "a node is left alone for longer after each failure" {
+    let book = book_of(2, 0)
+    // One of them is always connected.
+    assert picked(mut book, 0, 1).len() == 1
+    let .Some((place, _)) = book.pick(0, WANTED) else { fail std.NotFound {} }
+    let now: u64 = 0
+    for least in [5u64, 10, 20, 40, 80, 160, 320, 600, 600, 600] {
+        let rest = rest_after(mut book, place, .Failed, now)
+        assert rest >= least * SECOND && rest < least * SECOND * 3 / 2
+        now += rest
+    }
+    // A connection that was of use makes up for all of them.
+    for (how, least) in [(Ending.Useful, 1u64), (.Failed, 5)] {
+        let rest = rest_after(mut book, place, how, now)
+        assert rest >= least * SECOND && rest < least * SECOND * 3 / 2
+        now += rest
+    }
+    let rest = rest_after(mut book, place, .Duplicate, now)
+    assert rest >= 600 * SECOND && rest < 900 * SECOND
+}
+
+test "nodes that failed together don't come back together" {
+    let book = book_of(8, 0)
+    while book.pick(0, WANTED) is .Some((place, _)) { book.ended(place, .Failed, 0) }
+    let times: Set<u64> = Set.new()
+    for entry in book.entries { times.insert(entry.rest) }
+    assert times.len() == 8
+}
+
+test "a client with too few connections doesn't wait long, except for nodes that are of no use" {
+    let book = book_of(2, 0)
+    // One of them is always connected.
+    assert picked(mut book, 0, 1).len() == 1
+    let .Some((place, _)) = book.pick(0, WANTED) else { fail std.NotFound {} }
+    let now: u64 = 0
+    book.is_short = true
+    for _ in 0..12 {
+        let rest = rest_after(mut book, place, .Unreached, now)
+        assert rest >= 5 * SECOND && rest < 15 * SECOND
+        now += rest
+    }
+    for how in [Ending.Duplicate, .Banned] {
+        let rest = rest_after(mut book, place, how, now)
+        assert rest >= 600 * SECOND
+        now += rest
+    }
+}
+
+test "it is only told once that a node can't be reached" {
+    let book = book_of(1, 0)
+    let place = book.entries[0].place
+    for (how, is_news) in [
+        (Ending.Unreached, true), (.Unreached, false), (.Offline, false), (.Failed, true), (.Offline, true)
+        (.Useful, true), (.Useful, true), (.Unreached, true), (.Unreached, false)
+        // But another reason is.
+        (.Refused, true), (.Refused, false), (.Unfit, true), (.Unfit, false), (.Unreached, true)
+        (.Duplicate, true), (.Duplicate, false), (.Banned, true)
+    ] {
+        assert book.ended(place, how, 0) == is_news
+    }
+}
+
+test "a client without any connection doesn't wait long" {
+    let book = book_of(1, 0)
+    let .Some((place, _)) = book.pick(0, WANTED) else { fail std.NotFound {} }
+    let now: u64 = 0
+    for how in [Ending.Failed, .Failed, .Failed, .Failed, .Duplicate] {
+        let rest = rest_after(mut book, place, how, now)
+        assert rest >= 5 * SECOND && rest <= 15 * SECOND
+        now += rest
+    }
+}
+
+test "no address is forgotten because the client is offline" {
+    let book = book_of(0, 1)
+    let .Some((place, _)) = book.pick(0, WANTED) else { fail std.NotFound {} }
+    let now: u64 = 0
+    for least in [5u64, 10, 10, 10, 10, 10] {
+        let rest = rest_after(mut book, place, .Offline, now)
+        assert rest >= least * SECOND && rest < least * SECOND * 3 / 2
+        now += rest
+    }
+    // These failures don't count later either.
+    for _ in 0..2 { book.ended(place, .Unreached, now) }
+    assert book.len() == 1
+    book.ended(place, .Unreached, now)
+    assert book.len() == 0
+}
+
+test "a client that is offline doesn't try a hundred addresses all the time" {
+    let book = book_of(4, 100)
+    book.is_short = true
+    let (seeds, others) = (0u64, 0u64)
+    let now: u64 = 0
+    // Each attempt fails at once for ten minutes. In the first five, the rests are still growing.
+    while now < 600 * SECOND {
+        while book.pick(now, WANTED) is .Some((place, address)) {
+            if now >= 300 * SECOND {
+                if address.host.starts_with("seed") { seeds += 1 } else { others += 1 }
+            }
+            book.ended(place, .Offline, now)
+        }
+        now = book.next() ?? now
+    }
+    assert seeds >= 80 && seeds <= 120 && others <= 300
+}
+
+test "offline, addresses that were good are tried more often than the others" {
+    let book = book_of(0, 100)
+    let places = [entry.place for entry in book.entries]
+    for place in places[..4] { book.ended(place, .Useful, 0) }
+    for _ in 0..10 {
+        for place in places { book.ended(place, .Offline, 0) }
+    }
+    assert book.entries[..4].to_vec().all({ entry => entry.rest < 15 * SECOND })
+    assert book.entries[4..].to_vec().all({ entry => entry.rest >= 100 * SECOND })
+}
+
+test "only secure addresses are learned, and each only once" {
+    let book = book_of(1, 0)
+    book.learn(albatross_light.transport.Address { host: "192.168.0.1", port: 80, secure: false })
+    assert book.len() == 1
+    for _ in 0..2 { book.learn(learned(1)) }
+    assert book.len() == 2
+    // A node can't make one of ours into one that can be forgotten.
+    book.learn(seed(0))
+    assert book.len() == 2 && book.entries.count({ entry => entry.seed }) == 1
+}
+
+test "a hundred learned addresses are enough" {
+    let book = book_of(3, 150)
+    assert book.len() == 103
+    let .Some(i) = book.entries.find_index({ entry => !entry.seed }) else { fail std.NotFound {} }
+    let place = book.entries[i].place
+    for _ in 0..3 { book.ended(place, .Unreached, 0) }
+    assert book.len() == 102
+    book.learn(learned(500))
+    book.learn(learned(501))
+    assert book.len() == 103
+}
+
+test "a learned address is forgotten when it's of no use" {
+    let book = book_of(1, 1)
+    let (seed_place, place) = (book.entries[0].place, book.entries[1].place)
+    // Failures only count in a row, and as long as there are connections, none is the last straw.
+    for how in [Ending.Unreached, .Unreached, .Useful, .Unreached, .Unfit, .Failed, .Failed] {
+        book.ended(place, how, 0)
+        assert book.entries.len() == 2
+    }
+    book.ended(place, .Unreached, 0)
+    assert book.entries.len() == 1
+    for how in [Ending.Unreached, .Failed, .Unfit, .Duplicate, .Banned, .Unreached] { book.ended(seed_place, how, 0) }
+    assert book.entries.len() == 1
+
+    // Its place isn't used again.
+    book.learn(learned(1))
+    let again = book.entries[1].place
+    assert again > place
+    book.ended(place, .Unreached, 0)
+    for how in [Ending.Duplicate, .Duplicate, .Banned] {
+        assert book.entries.len() == 2
+        book.ended(again, how, 0)
+    }
+    assert book.entries.len() == 1
+}
+
+test "an address that was good is kept while there are too few connections" {
+    let book = book_of(1, 2)
+    let (place, other) = (book.entries[1].place, book.entries[2].place)
+    book.is_short = true
+    book.ended(place, .Failed, 0)
+    for _ in 0..5 {
+        book.ended(place, .Unreached, 0)
+        book.ended(other, .Unreached, 0)
+    }
+    assert [entry.place for entry in book.entries[1..]] == [place]
+    book.is_short = false
+    book.ended(place, .Unreached, 0)
+    assert book.entries.len() == 1
+}
+
+test "addresses of no use make room for others" {
+    for (how, times) in [(Ending.Failed, 3u64), (.Duplicate, 1), (.Banned, 1)] {
+        let book = book_of(1, 100)
+        for place in [entry.place for entry in book.entries if !entry.seed][..3] {
+            for _ in 0..times { book.ended(place, how, 0) }
+        }
+        for n in 100u64..105 { book.learn(learned(n)) }
+        assert book.entries.len() == 101
+        assert [n for n in 100u64..105 if book.entries.any({ e => e.address == learned(n) })] == [100, 101, 102]
+    }
+}
+
+test "a banned node isn't talked to for ten minutes" {
+    let book = book_of(0, 0)
+    let (one, other) = (albatross_light.testkit.identity(1).id(), albatross_light.testkit.identity(2).id())
+    book.ban(one, SECOND)
+    assert book.is_banned(one, SECOND) && book.is_banned(one, 601 * SECOND - 1)
+    assert !book.is_banned(one, 601 * SECOND) && !book.is_banned(other, SECOND)
+    // A second time counts from then on.
+    book.ban(one, 300 * SECOND)
+    assert book.is_banned(one, 900 * SECOND - 1) && !book.is_banned(one, 900 * SECOND)
+}
+
+test "a thousand bans are remembered" {
+    let book = book_of(0, 0)
+    let ids: Vec<albatross_light.noise.PeerId> = []
+    for n in 0..1002u64 {
+        let id = albatross_light.noise.PeerId { key: [0; 32] }
+        std.bytes.store_u64_be_slice(mut id.key, 0, n)
+        ids.push(id)
+        book.ban(id, 0)
+    }
+    // The oldest ones have made room.
+    assert [n for n in 0u64..1002 if !book.is_banned(ids[n], 0)] == [0, 1]
+    assert book.bans.len() == 1000
+}
+
+test "the time of the next attempt is known" {
+    assert book_of(0, 0).next() is .None
+    let book = book_of(2, 0)
+    assert book.next() == .Some(0)
+    let places: Vec<u64> = []
+    while book.pick(0, WANTED) is .Some((place, _)) { places.push(place) }
+    assert book.next() is .None
+    // The one that rests less.
+    book.ended(places[0], .Failed, 100 * SECOND)
+    book.ended(places[0], .Failed, 100 * SECOND)
+    let late = book.next() ?? 0
+    assert late >= 110 * SECOND
+    book.ended(places[1], .Useful, 100 * SECOND)
+    assert book.next() is .Some(at) && at < 108 * SECOND && at < late
+}
+
+test "the client isn't woken up for addresses that it can't use" {
+    // It has as many learned nodes as it may have, and would like to have more of its own.
+    let book = book_of(1, 6)
+    assert picked(mut book, 0, WANTED).len() == 5
+    assert book.next() is .None
+    let place = book.entries[0].place
+    book.ended(place, .Failed, 100 * SECOND)
+    assert book.next() is .Some(at) && at >= 105 * SECOND
+}
+
+test "once nothing can be picked, the time of the next attempt is right" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let book = book_of(rng.below(10), rng.below(10))
+    let now: u64 = 0
+    let used: Vec<u64> = []
+    for _ in 0..200 {
+        while book.pick(now, WANTED) is .Some((place, _)) { used.push(place) }
+        assert used.len() <= WANTED
+        if used.len() < WANTED && book.next() is .Some(at) {
+            assert at > now
+            let later = book.clone()
+            assert later.pick(at - 1, WANTED) is .None && later.pick(at, WANTED) is .Some(_)
+        }
+        // Something ends, or time passes, or nodes are found or lost.
+        now += rng.below(20 * SECOND)
+        book.is_short = rng.below(2) == 0
+        if !used.is_empty() && rng.below(3) > 0 {
+            let place = used.swap_remove(rng.below(used.len()))?
+            let how = [Ending.Useful, .Failed, .Unreached, .Offline, .Duplicate, .Banned][rng.below(6)]
+            book.ended(place, how, now)
+        }
+        if rng.below(4) == 0 { book.learn(learned(rng.below(50))) }
+    }
+}

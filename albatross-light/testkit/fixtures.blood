@@ -1,4 +1,4 @@
-/// Reads the fixtures that upstream's Rust code wrote. Only tests use this.
+/// Reads the fixtures: what upstream's Rust code did, or sent. Only tests use this.
 namespace albatross_light.testkit
 
 /// The bytes of a file in `fixtures/`. Tests run with the package as working directory.
@@ -27,4 +27,21 @@ pub fn load_steps(name: str, count: u64) -> str needs { std.sys.Fs } fails { std
     while steps.len() < count && all.next_elem()? is .Some(step) { steps.push(std.text.from_utf8_lossy(step.raw()?)) }
     // The steps are the last field.
     "${std.text.from_utf8_lossy(raw[..start])}[${std.text.join(steps, ",")}]}"
+}
+
+/// The blocks of `fixtures/chain_NAME.json` from number `from` on: its genesis block and all that were given to
+/// upstream's client one by one.
+pub fn load_blocks(name: str, from: u32) -> Vec<albatross_light.block.Block>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
+{
+    let recording = albatross_light.replay.Recording.read(load("chain_$name.json")?)?
+    let blocks: Vec<albatross_light.block.Block> = [.Macro(recording.genesis.clone())]
+    for step in recording.steps {
+        if step is .Change(change) && change.op != .Reset {
+            blocks.push(albatross_light.block.Block.decode(change.block)?)
+        }
+    }
+    blocks.retain { block => block.block_number() >= from }
+    blocks
 }

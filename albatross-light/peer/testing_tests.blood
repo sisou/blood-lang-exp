@@ -1,0 +1,178 @@
+/// What a played node says, and the line between it and a peer.
+namespace albatross_light.peer
+
+priv fn ours() -> albatross_light.noise.Identity { albatross_light.noise.Identity.from_seed([0x11; 32]) }
+
+/// The identity of the node.
+priv fn theirs() -> albatross_light.noise.Identity { albatross_light.noise.Identity.from_seed([0x42; 32]) }
+
+/// The second message with a contact in it.
+priv const ACKNOWLEDGEMENT_WITH_CONTACT: str = """
+    42042042 0000015d 00000000
+    01
+    01 0a 04cb0071070620fbdd03
+    2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12 0b 00 80c3bbc206
+    40 3f1aacfd189de9b242547152a370f13fad917da0b36bdfeb69b896fb2d03b18c
+       72b3713fc31458c7b1c446ef3ff9415851d7372e6a9740841d99c8ac8f18d60d
+    40 fead1652967f2c7a34e6a53c0f1985817b54384b23d3c96a31bdccd0fe2e97dd
+       f7f89ed53c29cffca540c7f85d7e2195cd39f5a3c40b5bd7b0271953bd6fc000
+    01 3c
+    01
+    03
+    0a 04cb0071070620fbdd03
+    16 2920010db80000000000000000000000010620fbdd03
+    18 361173656564312e6578616d706c652e636f6d0601bbde03
+    2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12
+    23 00 80c3bbc206
+    40 88f3d98d3d45476e06eaed25701fe186c90592e549f6e3ec645210ffbb288bcb
+       f3898175c961f7166cf07f03fd192810898042c8e9497b7bdb5aa0b643d9c70f
+    """
+
+priv fn unhex(text: str) -> Vec<u8> {
+    let bytes: Option<Vec<u8>> = try std.enc.hex_decode_vec(text.replace(" ", "").replace("\n", ""))
+    assert bytes.is_some()
+    bytes ?? []
+}
+
+/// These bytes one after the other.
+priv fn all(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.push_bytes(part) }
+    out
+}
+
+/// A connection with both its ends.
+pub struct Line {
+    peer: Peer = Peer.open(sample_setup(), START)
+    node: albatross_light.testkit.Node = albatross_light.testkit.Node.new(theirs())
+    now: u64 = START
+    /// How many bytes from the node come at once.
+    step: u64 = std.u64.MAX
+    /// What the peer had to tell.
+    events: Vec<str> = []
+}
+
+/// When the tests start.
+priv const START: u64 = 5000 * SECOND
+
+priv fn sample_genesis() -> albatross_light.block.BlockHash { albatross_light.block.BlockHash { bytes: [0x5a; 32] } }
+
+priv fn sample_setup() -> Setup {
+    Setup {
+        identity: ours()
+        static_secret: [0x66; 32]
+        ephemeral_secret: [0x77; 32]
+        nonce: [0x2a; 32]
+        genesis: sample_genesis()
+        address: albatross_light.transport.Address { host: "seed1.example.com", port: 443, secure: true }
+    }
+}
+
+/// What we tell the node of our chain.
+priv fn sample_heads() -> albatross_light.messages.Heads {
+    .{ number: 100, head: .{ bytes: [1; 32] }, macro_head: .{ bytes: [2; 32] }, election_head: .{ bytes: [3; 32] } }
+}
+
+/// An event in few words.
+priv fn told(event: Event) -> str {
+    match event {
+        .Joined(id) => {
+            assert id == theirs().id()
+            "joined"
+        }
+        .Announced(block) => "block ${block.block_number()}"
+        .Answered { request, response } => match response {
+            .Head(heads) => "$request: head ${heads.number}"
+            .MacroChain { epochs, .. } => "$request: ${epochs.len()} epochs"
+            .Block(block) => "$request: block ${block.block_number()}"
+            .MissingBlocks(blocks) => "$request: ${blocks.len()} blocks"
+            .Unknown => "$request: unknown"
+        }
+        .Failed { request, failure } => "$request: $failure"
+        .Contacts(contacts) => "${contacts.len()} contacts"
+    }
+}
+
+/// Gives bytes to the peer.
+pub fn Line.receive(mut l: Line, bytes: [u8]) fails { Why } {
+    let events: Vec<Event> = []
+    let result = try l.peer.receive(bytes, l.now, sample_heads(), mut events)
+    for event in events { l.events.push(told(event)) }
+    result?
+}
+
+/// Carries bytes both ways as long as there are any.
+pub fn Line.run(mut l: Line) fails { Why } {
+    while true {
+        let up: Vec<u8> = []
+        l.peer.take_output(mut up)
+        let understood: Option<()> = try l.node.receive(up)
+        assert understood.is_some()
+        let down = l.node.take_output()
+        if up.is_empty() && down.is_empty() { break }
+        let at: u64 = 0
+        while at < down.len() {
+            let to = std.num.min(at.saturating_add(l.step), down.len())
+            l.receive(down.view_of()[at..to])?
+            at = to
+        }
+    }
+}
+
+pub fn Line.take_events(mut l: Line) -> Vec<str> { std.mem.take(mut l.events) }
+
+/// Lets the time pass, with a tick whenever the peer wants one.
+pub fn Line.wait(mut l: Line, until: u64) fails { Why } {
+    while l.peer.deadline() <= until {
+        l.now = std.num.max(l.now, l.peer.deadline())
+        l.tick()?
+        // Otherwise the caller would never get to do anything else.
+        assert l.peer.deadline() > l.now
+        l.run()?
+    }
+    l.now = until
+}
+
+pub fn Line.tick(mut l: Line) fails { Why } {
+    l.peer.tick(l.now)?
+}
+
+// The streams of a connection after `joined`: those of the node and ours.
+priv const PINGS: u32 = 2
+priv const NODE_GOSSIP: u32 = 4
+priv const NODE_DISCOVERY: u32 = 6
+priv const OUR_DISCOVERY: u32 = 1
+priv const OUR_GOSSIP: u32 = 3
+
+/// A line on which the encrypted channel stands and the node has opened its streams.
+priv fn begun(step: u64) -> Line fails { Why } {
+    let l = Line { step }
+    l.run()?
+    assert l.node.open(PING) == PINGS
+    assert l.node.open("/meshsub/1.3.0") == NODE_GOSSIP
+    assert l.node.open(albatross_light.messages.DISCOVERY) == NODE_DISCOVERY
+    l.run()?
+    l
+}
+
+/// The same after the handshakes.
+priv fn joined(step: u64) -> Line fails { Why } {
+    let l = begun(step)?
+    let _ = l.node.agree(OUR_DISCOVERY, albatross_light.messages.DISCOVERY)
+    l.node.send(NODE_DISCOVERY, unhex(albatross_light.testkit.HANDSHAKE))
+    l.node.send(NODE_DISCOVERY, unhex(albatross_light.testkit.ACKNOWLEDGEMENT))
+    l.run()?
+    assert l.take_events() == ["joined"]
+    for stream in [PINGS, NODE_GOSSIP, NODE_DISCOVERY, OUR_DISCOVERY] { let _ = l.node.take(stream) }
+    let _ = l.node.agree(OUR_GOSSIP, "/meshsub/1.3.0")
+    l.run()?
+    l
+}
+
+/// A question or an answer, with its length.
+priv fn framed(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_be(body.len())
+    out.push_bytes(body)
+    out
+}
