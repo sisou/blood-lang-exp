@@ -1,0 +1,259 @@
+namespace albatross_light.history
+
+/// The macro block that a JSON string holds in hex. It comes without the byte that tells its kind.
+priv fn macro_of(text: str) -> albatross_light.block.MacroBlock
+    fails { std.Malformed, albatross_light.block.DecodeError }
+{
+    let bytes = std.enc.hex_decode_vec(text)?
+    let r = std.bytes.Reader.new(bytes)
+    let block = albatross_light.block.read_macro_block(mut r)?
+    assert r.is_empty()
+    block
+}
+
+/// The macro blocks of a `Vec` of them, which come without a byte that tells their kind.
+priv fn macros_of(bytes: [u8]) -> Vec<albatross_light.block.MacroBlock> fails { albatross_light.block.DecodeError } {
+    let r = std.bytes.Reader.new(bytes)
+    let blocks: Vec<albatross_light.block.MacroBlock> = []
+    for _ in 0..albatross_light.block.read_u64(mut r)? { blocks.push(albatross_light.block.read_macro_block(mut r)?) }
+    assert r.is_empty()
+    blocks
+}
+
+test "recorded links lead to the same blocks as upstream's check, if they come in order" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("history.json")?
+        let doc = std.json.Cursor.new(raw)
+        let elections: Vec<albatross_light.block.MacroBlock> = []
+        for text in doc.field("elections")?.decode<Vec<str>>()? { elections.push(macro_of(text)?) }
+        let cases = doc.field("block_proofs")?
+        let proven: u64 = 0
+        let unproven: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let links = Links.of(elections[c.field("head")?.as_u64()?])
+            for block in macros_of(bytes_of(c, "proof")?)? { let _ = links.add(block) }
+            let target = macro_of(c.field("target")?.as_str()?)?
+            let linked = links.contains(target.hash())
+            assert linked == c.field("linked")?.as_bool()?
+            let expected = linked || c.field("note")?.as_str()? == "blocks in another order"
+            assert c.field("result")?.as_bool()? == expected
+            if linked { proven += 1 } else { unproven += 1 }
+        }
+        assert (proven, unproven) == (15, 15)
+    }
+}
+
+/// The epochs whose election blocks are in the interlink of that of `epoch`.
+priv fn interlink_of(epoch: u32) -> Vec<u32> {
+    let epochs: Vec<u32> = []
+    for i in 1u32..32 {
+        let named = (epoch - 1) >> i << i
+        if named == 0 { break }
+        epochs.push(named)
+    }
+    epochs
+}
+
+/// The epochs of the blocks that nodes send to show that the election block of `target` is in the chain that `head`
+/// belongs to. = `BlockInclusionProof::get_interlink_hops`
+priv fn sent_for(target: u32, head: u32) -> Vec<u32> {
+    let sent: Vec<u32> = []
+    let at = head
+    while target > 0 && at - 1 > target {
+        // The earliest one that is named and isn't before the target.
+        let next = at
+        for epoch in interlink_of(at) { if epoch >= target { next = epoch } }
+        if next == target { return sent }
+        sent.push(next)
+        at = next
+    }
+    sent
+}
+
+/// The election block of an epoch of a made-up chain. It names those that are in `hashes`, and nothing in place of the
+/// others.
+priv fn made_up(
+    like: albatross_light.block.MacroBlock, epoch: u32, hashes: Map<u32, albatross_light.block.BlockHash>,
+) -> albatross_light.block.MacroBlock {
+    let nothing = albatross_light.block.BlockHash { bytes: [0; 32] }
+    let header = like.header().to_owned()
+    // From this version on, it takes less time to hash the validators.
+    header.version = 2
+    header.block_number = 200 + 128 * epoch
+    header.parent_election_hash = hashes.get_cloned(epoch - 1) ?? nothing
+    header.interlink = .Some([hashes.get_cloned(named) ?? nothing for named in interlink_of(epoch)])
+    albatross_light.block.MacroBlock.new(header, .None, .None)
+}
+
+test "what upstream's nodes send is enough to recognize any election block" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("history.json")?
+        let doc = std.json.Cursor.new(raw)
+        let like = macro_of(doc.field("elections")?.index(1)?.as_str()?)?
+        let heads = doc.field("hops")?
+        let found: u64 = 0
+        while heads.next_elem()? is .Some(row) {
+            let head = row.index(0)?.as_u64()?.to_u32()
+            let lists: Vec<(u32, Vec<u32>)> = []
+            let needed: Vec<u32> = [head]
+            let targets = row.index(1)?
+            while targets.next_elem()? is .Some(pair) {
+                let target = pair.index(0)?.as_u64()?.to_u32()
+                let sent = pair.index(1)?.decode<Vec<u32>>()?
+                assert sent == sent_for(target, head)
+                if target > 0 { needed.push(target) }
+                needed.append_copy(sent)
+                lists.push((target, sent))
+            }
+            // A block can only name earlier ones.
+            needed.sort()
+            needed.dedup()
+            let blocks: Vec<albatross_light.block.MacroBlock> = []
+            let hashes: Map<u32, albatross_light.block.BlockHash> = Map.new()
+            for epoch in needed {
+                let block = made_up(like, epoch, hashes)
+                hashes.insert(epoch, block.hash())
+                blocks.push(block)
+            }
+            for (target, sent) in lists {
+                if target == 0 || target == head { continue }
+                let links = Links.of(blocks[needed.index_of(head)?])
+                assert links.contains(hashes.get(target)?) == sent.is_empty()
+                for epoch in sent { assert links.add(blocks[needed.index_of(epoch)?]) }
+                assert links.contains(hashes.get(target)?)
+                found += 1
+            }
+        }
+        assert found == 546
+    }
+}
+
+test "every election block of the test network can be recognized from the last one" {
+    provide { std.sys.SystemFs } {
+        let policy = albatross_light.block.Policy.test()
+        let blocks: Vec<albatross_light.block.MacroBlock> = []
+        for block in albatross_light.testkit.load_blocks("testnet", 0)? {
+            if block is .Macro(found) && found.is_election(policy) { blocks.push(found.clone()) }
+        }
+        assert blocks.len() == 409
+        for epoch in 1u32..409 {
+            let header = blocks[epoch.to_u64()].header()
+            assert header.parent_election_hash == blocks[epoch.to_u64() - 1].hash()
+            assert header.interlink == .Some([blocks[named.to_u64()].hash() for named in interlink_of(epoch)])
+        }
+        let head: u32 = 408
+        let most: u64 = 0
+        for target in 1..head {
+            let hash = blocks[target.to_u64()].hash()
+            let sent = sent_for(target, head)
+            most = std.num.max(most, sent.len())
+            let links = Links.of(blocks[head.to_u64()])
+            for epoch in sent { assert links.add(blocks[epoch.to_u64()]) }
+            assert links.contains(hash)
+            // Each of them is needed: without it, the ones after it are strangers too.
+            for left_out in sent {
+                let fewer = Links.of(blocks[head.to_u64()])
+                for epoch in sent {
+                    if epoch != left_out { assert fewer.add(blocks[epoch.to_u64()]) == (epoch > left_out) }
+                }
+                assert !fewer.contains(hash)
+            }
+        }
+        assert most == 8
+    }
+}
+
+test "a block that isn't named, or that elected nobody, adds nothing" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("history.json")?
+        let like = macro_of(std.json.Cursor.new(raw).field("elections")?.index(1)?.as_str()?)?
+        let hashes: Map<u32, albatross_light.block.BlockHash> = Map.new()
+        let first = made_up(like, 4, hashes)
+        hashes.insert(4, first.hash())
+        let second = made_up(like, 8, hashes)
+        hashes.insert(8, second.hash())
+        let links = Links.of(made_up(like, 9, hashes))
+        assert links.contains(second.hash()) && !links.contains(first.hash())
+
+        // The right block with one more name, and one that only has the right number.
+        let header = second.header().to_owned()
+        let stranger = albatross_light.block.BlockHash { bytes: [7; 32] }
+        header.interlink = .Some([stranger])
+        assert !links.add(albatross_light.block.MacroBlock.new(header, .None, .None))
+        assert !links.add(made_up(like, 8, Map.new()))
+        assert !links.add(first)
+        assert !links.contains(stranger) && !links.contains(first.hash())
+
+        // A checkpoint block has the hash of the election block before it, but nobody can name it in this way.
+        let checkpoint = second.header().to_owned()
+        checkpoint.validators = .None
+        let block = albatross_light.block.MacroBlock.new(checkpoint, .None, .None)
+        let naming: Map<u32, albatross_light.block.BlockHash> = Map.new()
+        naming.insert(8, block.hash())
+        let others = Links.of(made_up(like, 9, naming))
+        assert others.contains(block.hash()) && !others.add(block) && !others.contains(first.hash())
+
+        // The right one can come twice.
+        assert links.add(second) && links.add(second)
+        assert links.contains(first.hash())
+    }
+}
+
+/// Which block is asked for in the unit test network: genesis is block 200, a batch has 32 blocks and an epoch 128.
+priv fn asked(number: u32, head: u32) -> Option<u32> {
+    proving_block(number, head, albatross_light.block.Policy.unit())
+}
+
+test "what happened in a finished epoch is proven with its election block" {
+    // The last three epochs end with 328, 456 and 584.
+    for head in [584u32, 585, 616, 640, 711] {
+        for (number, block) in [
+            (201u32, 328u32), (232, 328), (327, 328), (328, 328), (329, 456), (456, 456), (457, 584), (583, 584),
+            (584, 584),
+        ] { assert asked(number, head) == .Some(block) }
+    }
+}
+
+test "what happened in the current epoch is proven with the last checkpoint, and after that with the head" {
+    assert asked(457, 500) == .Some(488)
+    assert asked(488, 500) == .Some(488)
+    assert asked(489, 500) == .Some(500)
+    assert asked(500, 500) == .Some(500)
+    // The head is a checkpoint, or the last block before one.
+    assert asked(489, 520) == .Some(520)
+    assert asked(489, 519) == .Some(519)
+    assert asked(457, 487) == .Some(487)
+}
+
+test "what happened before genesis is proven with genesis" {
+    for head in [200u32, 201, 232, 1000] {
+        for number in [0u32, 1, 127, 128, 199, 200] { assert asked(number, head) == .Some(200) }
+    }
+    let main = albatross_light.block.Policy.main()
+    assert proving_block(3_455_999, 67_953_600, main) == .Some(3_456_000)
+    assert proving_block(3_456_001, 67_953_600, main) == .Some(3_499_200)
+}
+
+test "nothing can be proven for blocks that haven't come yet" {
+    for (number, head) in [(201u32, 200u32), (329, 328), (585, 584), (501, 500), (std.u32.MAX, 500)] {
+        assert asked(number, head) is .None
+    }
+    assert asked(std.u32.MAX, std.u32.MAX) is .Some(_)
+}
+
+test "the block to ask for is one of the same epoch, and only if there is no final one it is the head" {
+    let policy = albatross_light.block.Policy.unit()
+    for head in 200u32..720 {
+        for number in 0..=head {
+            let .Some(block) = asked(number, head) else { fail std.NotFound {} }
+            assert block >= number && block <= head
+            // It has to be in the same epoch. Genesis ends the one that everything before it belongs to.
+            assert policy.epoch_at(block) == policy.epoch_at(number)
+            let is_final = policy.is_macro_block_at(block)
+            assert is_final || block == head && Vec.from_fn((head - number + 1).to_u64()) { i => number + i.to_u32() }
+                .all { later => !policy.is_macro_block_at(later) }
+            // An old block can only be recognized if it's an election block.
+            assert policy.is_election_block_at(block) || policy.epoch_at(block) == policy.epoch_at(head)
+        }
+    }
+}

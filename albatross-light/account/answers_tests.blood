@@ -1,0 +1,60 @@
+/// From what a node answers to accounts and stakes that belong to a block.
+namespace albatross_light.account
+
+test "a node's answers lead to the state roots of its chain, and to accounts as upstream reads them" {
+    provide { std.sys.SystemFs } {
+        let blocks = albatross_light.testkit.load_blocks("accounts", 200)?
+        let raw = albatross_light.testkit.load("account_answers.json")?
+        let doc = std.json.Cursor.new(raw)
+        assert text_of(doc, "chain")? == "accounts"
+        let alice = address_of("a19bc85ae83a42f93fec1804284d76e0760d6496")?
+        let validator = address_of("1038fce57f6a8265cb4c5a3df6278f09f8fd52be")?
+        let keys = [
+            albatross_light.trie.Key.account(alice), albatross_light.trie.Key.staker(alice),
+            albatross_light.trie.Key.validator(alice), albatross_light.trie.Key.validator(validator),
+        ]
+        let answers = doc.field("answers")?
+        let (balances, stakes, count): (Vec<u64>, u64, u64) = ([], 0, 0)
+        while answers.next_elem()? is .Some(answer) {
+            let bytes = bytes_of(answer, "response")?
+            // Two times "no error", the proof, and the hash of the block.
+            let r = std.bytes.Reader.new(bytes[2..])
+            let proven = albatross_light.trie.read_proof(mut r, keys)?
+            let hash = albatross_light.block.BlockHash { bytes: albatross_light.block.read_hash(mut r)? }
+            assert r.is_empty() && hash.to_hex() == text_of(answer, "block")?
+
+            let .Some(i) = blocks.find_index({ block => block.hash() == hash }) else { fail std.NotFound {} }
+            assert blocks[i].block_number().to_u64() == number_of(answer, "number")?
+            assert std.enc.hex_str(proven.root) == text_of(answer, "state_root")?
+            assert proven.root == blocks[i].state_root()
+
+            let described = answer.field("values")?
+            assert proven.values.len() == 4
+            if proven.values[0] is .Some(value) {
+                let account = Account.decode(value)?
+                check_account(account, described.index(0)?)?
+                balances.push(account.balance())
+            } else {
+                described.index(0)?.as_null()?
+                balances.push(0)
+            }
+            if proven.values[1] is .Some(value) {
+                check_staker(Staker.decode(value, alice)?, described.index(1)?)?
+                stakes += 1
+            } else {
+                described.index(1)?.as_null()?
+            }
+            described.index(2)?.as_null()?
+            assert proven.values[2] is .None
+            let .Some(value) = proven.values[3] else { fail std.NotFound {} }
+            check_validator(Validator.decode(value, validator)?, described.index(3)?)?
+            count += 1
+        }
+        // From block 200 on. There are two with number 205, one of which was replaced.
+        assert balances == [
+            0, 0, 5_000_000, 505_000_000, 405_000_000, 999_999_999, 405_000_000, 405_000_000, 405_000_000, 405_000_000,
+            0, 0,
+        ]
+        assert (stakes, count) == (8, 12)
+    }
+}

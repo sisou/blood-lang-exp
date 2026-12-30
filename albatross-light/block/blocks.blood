@@ -85,6 +85,17 @@ pub fn Block.parent_hash(b: Block) -> BlockHash {
     match b { .Macro(m) => m.header.parent_hash, .Micro(m) => m.header.parent_hash }
 }
 
+/// The hash of the root of all accounts and stakes as they are after the block. See `albatross_light.trie`.
+pub fn Block.state_root(b: Block) -> [u8; 32] {
+    match b { .Macro(m) => m.header.state_root, .Micro(m) => m.header.state_root }
+}
+
+/// The root of what has happened in the block's epoch until then, including the block itself. See
+/// `albatross_light.history`.
+pub fn Block.history_root(b: Block) -> [u8; 32] {
+    match b { .Macro(m) => m.header.history_root, .Micro(m) => m.header.history_root }
+}
+
 /// The seed that the next block's proposer is drawn from.
 pub fn Block.seed(b: Block) -> [u8; 96] {
     match b { .Macro(m) => m.header.seed, .Micro(m) => m.header.seed }
@@ -113,15 +124,24 @@ pub fn Block.vrf_offset(b: Block) -> u32 {
     match b { .Macro(m) => m.header.round, .Micro(m) => m.header.block_number }
 }
 
-priv fn read_micro_block(mut r: std.bytes.Reader) -> MicroBlock fails { DecodeError } {
+/// Reads a micro block up to the place of its body, and whether there is one. If so, it follows in `r`. The byte that
+/// tells the kind of block has to be read already.
+pub fn read_micro_block_start(mut r: std.bytes.Reader) -> (MicroBlock, bool) fails { DecodeError } {
     let header = read_micro_header(mut r)?
     let justification: Option<MicroJustification> =
         if read_option(mut r)? { .Some(read_micro_justification(mut r)?) } else { .None }
-    if read_option(mut r)? { fail .MicroBody }
-    MicroBlock.new(header, justification)
+    let has_body = read_option(mut r)?
+    (MicroBlock.new(header, justification), has_body)
 }
 
-priv fn read_macro_block(mut r: std.bytes.Reader) -> MacroBlock fails { DecodeError } {
+priv fn read_micro_block(mut r: std.bytes.Reader) -> MicroBlock fails { DecodeError } {
+    let (block, has_body) = read_micro_block_start(mut r)?
+    if has_body { fail .MicroBody }
+    block
+}
+
+/// Reads a macro block without the byte that tells the kind of block, as it is where there can only be macro blocks.
+pub fn read_macro_block(mut r: std.bytes.Reader) -> MacroBlock fails { DecodeError } {
     let header = read_macro_header(mut r)?
     let body: Option<MacroBody> = if read_option(mut r)? { .Some(read_macro_body(mut r)?) } else { .None }
     let justification: Option<TendermintProof> =

@@ -1,0 +1,104 @@
+/// Accounts and what is in them: addresses, amounts, balances, stakes and contracts. What is read from the state of the
+/// chain is only true once the root of its proof was compared with a block of the chain, see
+/// `albatross_light.trie.Proven`.
+namespace albatross_light.account
+
+/// Who owns coins: 20 bytes of the hash of a public key, or of the transaction that made a contract.
+@derive(Copy, Eq)
+pub struct Address { pub bytes: [u8; 20] }
+
+impl std.Show for Address {
+    fn show(x: Self, mut s: str) { s.push(x.to_text()) }
+}
+
+impl std.Hash for Address {
+    fn hash(v: Self) -> u64 { std.slice.hash(v.bytes) }
+}
+
+/// The contract that holds all stakes.
+pub const STAKING_CONTRACT: Address = Address { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] }
+
+/// Why a text is no address.
+@derive(Copy, Eq, Show)
+pub enum BadAddress {
+    /// It hasn't 36 characters without its spaces.
+    WrongLength
+    /// It doesn't start with `NQ`.
+    WrongStart
+    /// It has a character that no address has.
+    WrongCharacter
+    /// The check digits don't fit, so there is a typing error in it.
+    WrongCheck
+}
+
+priv const BASE32: str = "0123456789ABCDEFGHJKLMNPQRSTUVXY"
+
+/// The address that belongs to a public key: 32 bytes for Ed25519, 33 for ES256.
+pub fn Address.of_key(key: [u8]) -> Address {
+    let hash: [u8; 32] = [0; 32]
+    let hashed = try std.crypto.blake2b_into(key, mut hash)
+    // Only an output length out of range can fail.
+    assert hashed.is_ok()
+    let address = Address { bytes: [0; 20] }
+    let _ = std.slice.copy_bytes(mut address.bytes, hash[..20])
+    address
+}
+
+/// An address as people write it: `NQ`, two check digits and the 20 bytes in Nimiq's base 32, in groups of four.
+/// = `Address::to_user_friendly_address` in `keys/src/address.rs`
+pub fn Address.to_text(address: Address) -> str {
+    let digits: str = ""
+    for i in 0u64..32 {
+        let at = i * 5 / 8
+        let next = if at < 19 { address.bytes[at + 1] } else { 0 }
+        let pair = address.bytes[at].to_u64() << 8 | next.to_u64()
+        let value = pair >> (11 - i * 5 % 8) & 31
+        digits.push(BASE32[value..value + 1])
+    }
+    let check = check_digits(std.bytes.of_str(digits))
+    let text = "NQ${if check < 10 { "0" } else { "" }}$check"
+    for i in 0u64..8 { text.push(" ${digits[4 * i..4 * i + 4]}") }
+    text
+}
+
+/// Reads an address. Spaces can be anywhere, and small letters count as capitals.
+///
+/// This is a little stricter than `Address::from_user_friendly_address`: of two check digits with the same remainder
+/// only those are accepted that `to_text` writes.
+pub fn Address.parse(text: str) -> Address fails { BadAddress } {
+    let kept: Vec<u8> = []
+    for byte in std.bytes.of_str(text) {
+        if byte != ' ' { kept.push(std.text.ascii_upper(byte)) }
+    }
+    if kept.len() != 36 { fail .WrongLength }
+    if kept[0] != 'N' || kept[1] != 'Q' { fail .WrongStart }
+    if !is_digit(kept[2]) || !is_digit(kept[3]) { fail .WrongCharacter }
+    let address = Address { bytes: [0; 20] }
+    for i in 0u64..32 {
+        let .Some(value) = std.bytes.of_str(BASE32).find_index({ digit => digit == kept[4 + i] }) else {
+            fail .WrongCharacter
+        }
+        // Five bits, which can be in two bytes.
+        let at = i * 5 / 8
+        let bits = value << (11 - i * 5 % 8)
+        address.bytes[at] |= (bits >> 8).to_u8()
+        if at < 19 { address.bytes[at + 1] |= (bits & 0xff).to_u8() }
+    }
+    let check = (kept[2] - '0').to_u64() * 10 + (kept[3] - '0').to_u64()
+    if check != check_digits(kept[4..]) { fail .WrongCheck }
+    address
+}
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+/// The number between `NQ` and the 32 digits, made like the check digits of an IBAN.
+priv fn check_digits(digits: [u8]) -> u64 {
+    // A letter counts as two digits.
+    let rest: u64 = 0
+    for digit in digits {
+        rest = if is_digit(digit) { rest * 10 + (digit - '0').to_u64() } else { rest * 100 + (digit - 'A').to_u64() + 10 }
+        rest %= 97
+    }
+    // The letters N and Q and two zeros in place of the check digits.
+    98 - (rest * 1_000_000 + 232_600) % 97
+}

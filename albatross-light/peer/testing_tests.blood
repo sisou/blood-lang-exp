@@ -76,8 +76,9 @@ priv fn sample_heads() -> albatross_light.messages.Heads {
 /// An event in few words.
 priv fn told(event: Event) -> str {
     match event {
-        .Joined(id) => {
-            assert id == theirs().id()
+        .Joined { id, services } => {
+            // As its contact says.
+            assert id == theirs().id() && services == 11
             "joined"
         }
         .Announced(block) => "block ${block.block_number()}"
@@ -86,10 +87,16 @@ priv fn told(event: Event) -> str {
             .MacroChain { epochs, .. } => "$request: ${epochs.len()} epochs"
             .Block(block) => "$request: block ${block.block_number()}"
             .MissingBlocks(blocks) => "$request: ${blocks.len()} blocks"
+            .Body { body, .. } => "$request: ${body.transactions.len()} transactions of a block"
+            .Accounts { values, .. } => "$request: ${values.len()} values"
+            .Receipts(receipts) => "$request: ${receipts.len()} receipts"
+            .Transactions { entries, .. } => "$request: ${entries.len()} proven transactions"
+            .Elections(blocks) => "$request: ${blocks.len()} election blocks"
             .Unknown => "$request: unknown"
         }
         .Failed { request, failure } => "$request: $failure"
         .Contacts(contacts) => "${contacts.len()} contacts"
+        .Takes(takes) => if takes { "takes transactions" } else { "takes none" }
     }
 }
 

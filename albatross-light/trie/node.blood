@@ -1,0 +1,80 @@
+/// The nodes of the tree and their hashes. See `primitives/src/trie/trie_proof_node.rs`.
+namespace albatross_light.trie
+
+/// A node as it is in a proof. = `TrieProofNode`
+priv struct Node {
+    key: Key
+    /// The hash of the node, which its parent has too.
+    hash: [u8; 32]
+    value: NodeValue
+    /// Only those that exist.
+    children: Vec<Child>
+}
+
+priv enum NodeValue {
+    /// There is no value at this key.
+    Missing
+    Known(Vec<u8>)
+    /// There is a value, but the proof only has its hash.
+    Withheld
+}
+
+/// What a node says about one of its children.
+priv struct Child {
+    /// Which of the 16 places it has: the next nibble of all keys that it leads to.
+    slot: u8
+    /// What the child's key has after that of the node.
+    suffix: Key
+    hash: [u8; 32]
+}
+
+priv fn read_node(mut r: std.bytes.Reader) -> Node fails { BadKey, albatross_light.block.DecodeError } {
+    let key = read_key(mut r)?
+    // The hash is over the shortest way to write the node, whatever was sent.
+    let hashed: Vec<u8> = []
+    key.push_to(mut hashed)
+    let value: NodeValue = match albatross_light.block.read_variant(mut r, 4)? {
+        0 => {
+            hashed.push(0)
+            .Missing
+        }
+        1 => {
+            let value = read_value(mut r)?
+            hashed.push(1)
+            albatross_light.block.push_varint(mut hashed, value.len())
+            hashed.push_bytes(value)
+            .Known(value)
+        }
+        2 => {
+            hashed.push(2)
+            hashed.push_bytes(albatross_light.block.read_hash(mut r)?)
+            .Withheld
+        }
+        // A node with children. In its hash there is only that of its value.
+        _ => {
+            let value = read_value(mut r)?
+            hashed.push(2)
+            hashed.push_bytes(albatross_light.block.blake2b_256(value))
+            .Known(value)
+        }
+    }
+    let children: Vec<Child> = []
+    for slot in 0u8..16 {
+        if !albatross_light.block.read_option(mut r)? {
+            hashed.push(0)
+            continue
+        }
+        let child = Child { slot, suffix: read_key(mut r)?, hash: albatross_light.block.read_hash(mut r)? }
+        hashed.push(1)
+        child.suffix.push_to(mut hashed)
+        hashed.push_bytes(child.hash)
+        children.push(child)
+    }
+    Node { key, hash: albatross_light.block.blake2b_256(hashed), value, children }
+}
+
+priv fn read_value(mut r: std.bytes.Reader) -> Vec<u8> fails { albatross_light.block.DecodeError } {
+    let len = albatross_light.block.read_u64(mut r)?
+    let .Some(bytes) = r.take(len) else { fail .UnexpectedEnd }
+    bytes.to_vec()
+}

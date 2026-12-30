@@ -67,8 +67,14 @@ priv fn describe(e: albatross_light.block.DecodeError) -> str {
         .UnknownNetwork => "it is from an unknown network",
         .BadCoin => "it has a reward larger than any amount of NIM can be",
         .TooManySlots => "its validators have more than ${albatross_light.block.SLOTS} slots",
+        .BadFlags => "it has a transaction with unknown flags",
+        .DataTooLong => "it has a transaction with too much data",
+        .BadSignature => "it has a transaction with a key or signature that can't be one",
+        .BadText => "it has a text that is not UTF-8",
+        .TooMany => "it has a list that is too long",
         .TrailingBytes => "it goes on after the end of the block",
-        .MicroBody => "it is a micro block with a body, which light clients do not read",
+        .MicroBody => "it is a micro block with a body, and only those without one are read here",
+        .WrongAddress => "it belongs to another address",
     }
 }
 

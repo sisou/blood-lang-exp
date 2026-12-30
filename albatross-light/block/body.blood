@@ -18,6 +18,13 @@ priv const MAX_COIN: u64 = 9_007_199_254_740_991
 /// The size of an encoded reward transaction.
 priv const REWARD_SIZE: u64 = 48
 
+/// An amount in luna. It always takes eight bytes, unlike most other numbers, which are varints.
+pub fn read_coin(mut r: std.bytes.Reader) -> u64 fails { DecodeError } {
+    let .Some(value) = r.u64_be() else { fail .UnexpectedEnd }
+    if value > MAX_COIN { fail .BadCoin }
+    value
+}
+
 priv fn read_macro_body(mut r: std.bytes.Reader) -> MacroBody fails { DecodeError } {
     let len = read_u64(mut r)?
     let transactions = claimed_vec<RewardTransaction>(r, len, REWARD_SIZE)
@@ -25,10 +32,7 @@ priv fn read_macro_body(mut r: std.bytes.Reader) -> MacroBody fails { DecodeErro
         let t = RewardTransaction { validator_address: [0; 20], recipient: [0; 20], value: 0 }
         read_bytes(mut r, mut t.validator_address)?
         read_bytes(mut r, mut t.recipient)?
-        // Coins are the only numbers that are not varints.
-        let .Some(value) = r.u64_be() else { fail .UnexpectedEnd }
-        if value > MAX_COIN { fail .BadCoin }
-        t.value = value
+        t.value = read_coin(mut r)?
         transactions.push(t)
     }
     MacroBody { transactions }

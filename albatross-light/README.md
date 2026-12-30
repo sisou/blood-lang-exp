@@ -23,8 +23,7 @@ Not ported:
 
 - serving others: the client doesn't pass on blocks, and tells nodes no more than where its chain ends
 - finding nodes through a distributed hash table; it asks the nodes that it knows for others
-- transactions, accounts and the proofs that they are part of a block
-- micro blocks with a body (light clients ask for blocks without)
+- accounts and transactions: the parts that read, prove and sign them are here, but the client doesn't use them yet
 - the zero-knowledge proof sync
 
 ## Try it
@@ -75,7 +74,7 @@ for event in pushed.events { .. } // Extended, Rebranched, Finalized, Fork, ..
 
 ## How it is checked
 
-Upstream's Rust code is the reference. The code in [`oracle/`](oracle/) runs it at a fixed commit and records what it does in [`fixtures/`](fixtures/): results of the cryptography, valid and damaged blocks, network messages, and eight made-up chains with 1,185 steps and 14,950 queries. The tests repeat all of it and compare every result, event and answer. `oracle/generate.sh` writes these fixtures again. Three others it can't write: `yamux.json` and `noise.json` are recordings of connections to one of upstream's nodes, the latter with a second handshake that another implementation computed, and `gossipsub.json` holds messages that such nodes sent on several connections. The script needs Git, Perl, Rust 1.97.1 or newer, [the packages that upstream is built with](https://github.com/nimiq/core-rs-albatross#installation), and a few minutes.
+Upstream's Rust code is the reference. The code in [`oracle/`](oracle/) runs it at a fixed commit and records what it does in [`fixtures/`](fixtures/): results of the cryptography, valid and damaged blocks, transactions, accounts and proofs, network messages, and ten made-up chains with 1,301 steps and 14,950 queries. The tests repeat all of it and compare every result, event and answer. `oracle/generate.sh` writes these fixtures again. Four others it can't write: `yamux.json` and `noise.json` are recordings of connections to one of upstream's nodes, the latter with a second handshake that another implementation computed, `gossipsub.json` holds messages that such nodes sent on several connections, and `sending.json` holds transactions as such nodes pass them on, and a block that has them. The script needs Git, Perl, Rust 1.97.1 or newer, [the packages that upstream is built with](https://github.com/nimiq/core-rs-albatross#installation), and a few minutes.
 
 During development the port was also compared with upstream on random chains (more than 400,000 pushed blocks) and on random input for each layer. The only differences were the intended ones below. That comparison is not part of this folder.
 
@@ -127,7 +126,11 @@ Medians of `blood bench` on a shared 4-core cloud machine, so only a rough guide
 | [`peer/`](peer/) | one connection: Nimiq's messages on one side, encrypted bytes on the other |
 | [`transport/`](transport/), [`noise/`](noise/), [`multistream/`](multistream/), [`yamux/`](yamux/), [`gossipsub/`](gossipsub/), [`protobuf/`](protobuf/), [`messages/`](messages/) | the parts of a connection: WebSocket and TLS, encryption, choice of protocols, streams, new blocks, requests |
 | [`chain/`](chain/) | the chain itself: pushing blocks, branches, jumping ahead, lookups |
+| [`history/`](history/) | proofs of what happened in the chain, checked against the history root in a block |
+| [`transaction/`](transaction/) | transactions, their hashes, signing transfers, and the bodies of blocks |
 | [`block/`](block/) | blocks, validators, hashes, encoding, and the rules that need no signatures |
+| [`trie/`](trie/) | proofs of what is in the state of the chain, checked against the state root in a block |
+| [`account/`](account/) | addresses, amounts, and what accounts, contracts, stakes and validators say |
 | [`bls/`](bls/) | MNT6-753 fields, curves and pairing, BLS signatures |
 | [`curve25519/`](curve25519/) | Ed25519 signatures and the random seeds |
 | [`replay/`](replay/), [`cli/`](cli/) | reading recorded chains, and the command line program |

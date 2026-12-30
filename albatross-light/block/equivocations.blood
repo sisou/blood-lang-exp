@@ -1,0 +1,53 @@
+/// Reading past the proofs that a validator broke the rules. They come first in the body of a micro block and
+/// don't tell how long they are. See `primitives/block/src/equivocation_proof.rs`.
+namespace albatross_light.block
+
+/// Reads past one proof of any kind. Nothing about it is checked but its form: the validators have checked the
+/// proofs that are in blocks. = `EquivocationProof`
+pub fn skip_equivocation_proof(mut r: std.bytes.Reader) fails { DecodeError } {
+    let kind = read_variant(mut r, 3)?
+    // The validator's address.
+    skip_bytes(mut r, 20)?
+    match kind {
+        0 => skip_fork(mut r)?,
+        1 => skip_double_proposal(mut r)?,
+        _ => skip_double_vote(mut r)?,
+    }
+}
+
+priv fn skip_bytes(mut r: std.bytes.Reader, count: u64) fails { DecodeError } {
+    if r.skip(count) is .None { fail .UnexpectedEnd }
+}
+
+/// Two micro blocks of the same height, and the signatures of both.
+priv fn skip_fork(mut r: std.bytes.Reader) fails { DecodeError } {
+    for _ in 0u64..2 { let _ = read_micro_header(mut r)? }
+    skip_bytes(mut r, 64 + 64)?
+}
+
+/// Two proposals for the same round, and the signatures of both.
+priv fn skip_double_proposal(mut r: std.bytes.Reader) fails { DecodeError } {
+    for _ in 0u64..2 {
+        let _ = read_macro_header(mut r)?
+        // The round, and an earlier one in which the proposal had enough votes.
+        let _ = read_u32(mut r)?
+        if read_option(mut r)? { let _ = read_u32(mut r)? }
+    }
+    skip_bytes(mut r, 64 + 64)?
+}
+
+/// Two votes in the same round, with the signatures of all who voted alike.
+priv fn skip_double_vote(mut r: std.bytes.Reader) fails { DecodeError } {
+    let _ = read_network(mut r)?
+    // The number of the block and the round.
+    for _ in 0u64..2 { let _ = read_u32(mut r)? }
+    // What the vote was for: 2 for a proposal, 3 for the first vote, 4 for the second.
+    let step = read_u8(mut r)?
+    if step < 2 || step > 4 { fail .BadVariant }
+    // The hashes of the proposals. There is none for a vote against all.
+    for _ in 0u64..2 {
+        if read_option(mut r)? { skip_bytes(mut r, 32)? }
+    }
+    skip_bytes(mut r, 95 + 95)?
+    for _ in 0u64..2 { let _ = read_bit_set(mut r)? }
+}

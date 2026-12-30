@@ -248,7 +248,7 @@ priv fn Client.on_peer(mut c: Client, id: u64, move events: Vec<albatross_light.
     let actions: Vec<albatross_light.sync.Action> = []
     for event in move events {
         match move event {
-            .Joined(peer) => {
+            .Joined { id: peer, .. } => {
                 let .Some(i) = c.find(id) else { return }
                 if c.book.is_banned(peer, now) {
                     c.end(id, .Banned, mut news)?
@@ -275,6 +275,7 @@ priv fn Client.on_peer(mut c: Client, id: u64, move events: Vec<albatross_light.
                     for address in contact.addresses { c.book.learn(address, teller, now) }
                 }
             }
+            .Takes(_) => {}
         }
     }
     c.perform(move actions, mut news)?

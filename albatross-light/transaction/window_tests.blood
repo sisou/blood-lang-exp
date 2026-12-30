@@ -1,0 +1,47 @@
+namespace albatross_light.transaction
+
+priv fn check_window(name: str, policy: albatross_light.block.Policy)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad }
+{
+    let raw = albatross_light.testkit.load("validity_$name.json")?
+    let doc = std.json.Cursor.new(raw)
+    assert doc.field("policy")?.as_str()? == name
+    assert doc.field("window_blocks")?.as_u64()? == policy.transaction_validity_window()
+    assert doc.field("blocks_per_batch")?.as_u64()? == policy.blocks_per_batch()
+    let rows = doc.field("rows")?
+    let count: u64 = 0
+    while rows.next_elem()? is .Some(row) {
+        let start = row.field("start")?.as_u64()?.to_u32()
+        let first = first_block(start, policy)
+        let last = last_block(start, policy)
+        for number in row.field("valid")?.decode<Vec<u32>>()? { assert first <= number && number <= last }
+        for number in row.field("invalid")?.decode<Vec<u32>>()? { assert number < first || number > last }
+        count += 1
+    }
+    assert count == 11
+}
+
+test "transactions can get into the same blocks as upstream" {
+    provide { std.sys.SystemFs } {
+        check_window("main", albatross_light.block.Policy.main())?
+        check_window("test", albatross_light.block.Policy.test())?
+        check_window("unit", albatross_light.block.Policy.unit())?
+    }
+}
+
+test "the last block that can have a transaction can be chosen" {
+    for policy in [albatross_light.block.Policy.main(), albatross_light.block.Policy.unit()] {
+        let window = policy.transaction_validity_window()
+        for last in [window - 1, window, window + 1, 3_456_789, std.u32.MAX - 1] {
+            assert last_block(start_for(last, policy), policy) == last
+            assert last_block(start_for(last, policy) + 1, policy) == std.num.min(last + 1, std.u32.MAX - 1)
+        }
+        // There is no earlier start than 0.
+        for last in [0u32, 1, window - 2] {
+            assert start_for(last, policy) == 0
+            assert last_block(0, policy) == window - 1
+        }
+        // The largest number of all is never in the window.
+        assert last_block(start_for(std.u32.MAX, policy), policy) == std.u32.MAX - 1
+    }
+}

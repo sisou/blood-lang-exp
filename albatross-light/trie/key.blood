@@ -1,0 +1,91 @@
+/// The state of the chain, which is all accounts and stakes, and proofs of what is in it. The state is a tree, and the
+/// hash of its root is in the header of every block. Keys lead from the root to the values.
+///
+/// See `primitives/src/key_nibbles.rs` and `primitives/src/trie/`.
+namespace albatross_light.trie
+
+/// The most nibbles that a key can have.
+priv const MAX_NIBBLES: u8 = 126
+
+/// Where a value is in the tree: a string of nibbles, which are half bytes. = `KeyNibbles`
+@derive(Copy, Eq, Ord)
+pub struct Key {
+    /// The first nibble of a byte is its high half. Everything after the last nibble is zero.
+    priv bytes: [u8; 63]
+    /// The number of nibbles.
+    priv len: u8
+}
+
+/// The key of the root.
+priv const ROOT: Key = Key { bytes: [0; 63], len: 0 }
+
+/// The key of an address's account.
+pub fn Key.account(address: albatross_light.account.Address) -> Key {
+    let key = Key { bytes: [0; 63], len: 40 }
+    let _ = std.slice.copy_bytes(mut key.bytes, address.bytes)
+    key
+}
+
+/// The key of an address's stake.
+pub fn Key.staker(address: albatross_light.account.Address) -> Key { in_staking_contract(1, address) }
+
+/// The key of the validator with this address.
+pub fn Key.validator(address: albatross_light.account.Address) -> Key { in_staking_contract(0, address) }
+
+/// The keys that begin with the address of the staking contract, one for each kind of thing that it knows about an
+/// address. See `primitives/account/src/account/staking_contract/store.rs`.
+priv fn in_staking_contract(kind: u8, address: albatross_light.account.Address) -> Key {
+    let key = Key.account(albatross_light.account.STAKING_CONTRACT)
+    key.bytes[20] = kind
+    let _ = std.slice.copy_bytes(mut key.bytes[21..], address.bytes)
+    key.len = 82
+    key
+}
+
+/// How many bytes hold this many nibbles.
+priv fn bytes_for(nibbles: u8) -> u64 { (nibbles.to_u64() + 1) / 2 }
+
+/// Appends the key as it is in messages: the number of nibbles, then the bytes and before them their number.
+pub fn Key.push_to(key: Key, mut out: Vec<u8>) {
+    let used = bytes_for(key.len)
+    out.push(key.len)
+    // There are never more than 63, so the varint is one byte.
+    out.push(used.to_u8())
+    out.push_bytes(key.bytes[..used])
+}
+
+/// These bytes are no key.
+@derive(Copy)
+priv struct BadKey {}
+
+priv fn read_key(mut r: std.bytes.Reader) -> Key fails { BadKey, albatross_light.block.DecodeError } {
+    let key = Key { bytes: [0; 63], len: albatross_light.block.read_u8(mut r)? }
+    let used = albatross_light.block.read_u64(mut r)?
+    if key.len > MAX_NIBBLES || used != bytes_for(key.len) { fail BadKey {} }
+    albatross_light.block.read_bytes(mut r, mut key.bytes[..used])?
+    if key.len % 2 == 1 && key.bytes[used - 1] & 0x0f != 0 { fail BadKey {} }
+    key
+}
+
+/// The nibble with this index, which has to be there.
+priv fn nibble(key: Key, index: u8) -> u8 {
+    let byte = key.bytes[index / 2]
+    if index % 2 == 0 { byte >> 4 } else { byte & 0x0f }
+}
+
+/// The first `len` nibbles of a key that has at least as many.
+priv fn prefix(key: Key, len: u8) -> Key {
+    let out = Key { bytes: [0; 63], len }
+    let _ = std.slice.copy_bytes(mut out.bytes, key.bytes[..bytes_for(len)])
+    if len % 2 == 1 { out.bytes[len / 2] &= 0xf0 }
+    out
+}
+
+/// Whether the first `at` nibbles of `key` are followed by all of `part`.
+priv fn continues_with(key: Key, at: u8, part: Key) -> bool {
+    if part.len > key.len - at { return false }
+    for i in 0..part.len {
+        if nibble(key, at + i) != nibble(part, i) { return false }
+    }
+    true
+}

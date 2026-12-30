@@ -3,9 +3,11 @@
 
 use std::{env, fs, path::Path};
 
+use albatross_light_oracle::{
+    account_chain, accounts, blocks, bodies, crypto, scenarios, transactions, write,
+};
 #[cfg(feature = "network")]
-use albatross_light_oracle::messages;
-use albatross_light_oracle::{blocks, crypto, scenarios, write};
+use albatross_light_oracle::{history, messages};
 use nimiq_genesis::NetworkInfo;
 use nimiq_primitives::{
     networks::NetworkId,
@@ -74,11 +76,13 @@ fn main() {
         "main" => {
             let _ = Policy::get_or_init(MAINNET_POLICY);
             write(&dir.join("policy_main.json"), &policy_table("main")).unwrap();
+            write(&dir.join("validity_main.json"), &transactions::validity("main")).unwrap();
             genesis(dir, "main", NetworkId::MainAlbatross);
         }
         "test" => {
             let _ = Policy::get_or_init(TESTNET_POLICY);
             write(&dir.join("policy_test.json"), &policy_table("test")).unwrap();
+            write(&dir.join("validity_test.json"), &transactions::validity("test")).unwrap();
             genesis(dir, "test", NetworkId::TestAlbatross);
         }
         "crypto" => {
@@ -92,14 +96,34 @@ fn main() {
         "unit" => {
             let _ = Policy::get_or_init(TEST_POLICY);
             write(&dir.join("policy_unit.json"), &policy_table("unit")).unwrap();
+            write(&dir.join("validity_unit.json"), &transactions::validity("unit")).unwrap();
             genesis(dir, "unit", NetworkId::UnitAlbatross);
             write(&dir.join("blocks.json"), &blocks::fixtures()).unwrap();
             scenarios::all(dir);
+        }
+        "accounts" => {
+            let _ = Policy::get_or_init(TEST_POLICY);
+            write(&dir.join("accounts.json"), &accounts::fixtures()).unwrap();
+            let (chain, answers) = account_chain::fixtures();
+            write(&dir.join("chain_accounts.json"), &chain).unwrap();
+            write(&dir.join("account_answers.json"), &answers).unwrap();
+        }
+        "transactions" => {
+            let _ = Policy::get_or_init(TEST_POLICY);
+            write(&dir.join("transactions.json"), &transactions::fixtures()).unwrap();
+            write(&dir.join("bodies.json"), &bodies::fixtures()).unwrap();
         }
         #[cfg(feature = "network")]
         "messages" => {
             let _ = Policy::get_or_init(TEST_POLICY);
             write(&dir.join("messages.json"), &messages::fixtures()).unwrap();
+        }
+        #[cfg(feature = "network")]
+        "history" => {
+            let _ = Policy::get_or_init(TEST_POLICY);
+            let (history, chain) = history::fixtures();
+            write(&dir.join("history.json"), &history).unwrap();
+            write(&dir.join("chain_history.json"), &chain).unwrap();
         }
         other => panic!("unknown part {other}"),
     }

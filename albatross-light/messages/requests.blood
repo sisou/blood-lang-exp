@@ -17,6 +17,29 @@ pub enum Request {
     /// The block `target` and those before it, without their bodies. They go back to the first that
     /// follows one of `locators` or is a macro block, and come in the order of their numbers.
     MissingBlocks { target: albatross_light.block.BlockHash, locators: Vec<albatross_light.block.BlockHash> }
+    /// One micro block with its body, which has the transactions.
+    Body(albatross_light.block.BlockHash)
+    /// What the state has for these keys after the last block of the node's chain, with a proof. At least one key, at
+    /// most 255, and none of them twice.
+    Accounts(Vec<albatross_light.trie.Key>)
+    /// The last transactions of an address that the node knows of, and the rewards that were paid to it, at most `max`
+    /// and never more than `MAX_RECEIPTS`. Failed transactions count too. To get those before them, `after` is the hash
+    /// of the last one in the answer of the same node.
+    Receipts {
+        address: albatross_light.account.Address
+        max: u16
+        after: Option<albatross_light.transaction.TransactionHash>
+    }
+    /// The entries of the history with these hashes, with a proof that leads to a block. At least one hash, at most
+    /// 255, and none of them twice.
+    ///
+    /// `block_number` is the block for the proof, see `albatross_light.history.proving_block`. Without it, the node
+    /// chooses one that suits the first hash. All entries have to be from the epoch of that block, and not after it.
+    Transactions { hashes: Vec<albatross_light.transaction.TransactionHash>, block_number: Option<u32> }
+    /// The blocks that link the election block `head` with each of the older election blocks `blocks`, all given by
+    /// their numbers. See `albatross_light.history.Links`. Genesis can't be one of them. With more than four at once,
+    /// the answer can get too long.
+    Elections { head: u32, blocks: Vec<u32> }
 }
 
 /// The heads of a chain. Nobody signs them, so they are no more than a claim.
@@ -29,7 +52,14 @@ pub struct Heads {
     pub election_head: albatross_light.block.BlockHash
 }
 
-/// What a node answers.
+/// A transaction or a reward that a node knows of. This is a mere claim until it is proven. See `Request.Transactions`.
+@derive(Copy, Eq)
+pub struct Receipt {
+    pub hash: albatross_light.transaction.TransactionHash
+    pub block_number: u32
+}
+
+/// What a node answers. A proof has been checked against what comes with it, but not whether that belongs to the chain.
 pub enum Response {
     Head(Heads)
     MacroChain {
@@ -40,8 +70,32 @@ pub enum Response {
     }
     Block(albatross_light.block.Block)
     MissingBlocks(Vec<albatross_light.block.Block>)
-    /// The node understood the question but can't answer it, mostly because it doesn't know one of
-    /// the hashes.
+    /// A micro block, and the body that belongs to it: it has the hash that is in the block's header. Whether it is the
+    /// block that was asked for, only its own hash tells. The hash covers the header, not the justification.
+    Body { block: albatross_light.block.Block, body: albatross_light.transaction.MicroBody }
+    Accounts {
+        /// The block that the node had as its head.
+        block: albatross_light.block.BlockHash
+        /// The root of the proof. The values are only true if it is that block's `state_root`.
+        root: [u8; 32]
+        /// What is there, in the order of the keys. Nothing means that there is none.
+        values: Vec<Option<Vec<u8>>>
+    }
+    /// At most `MAX_RECEIPTS`, whatever was asked for. Nodes should send the newest first and each only once, but
+    /// nothing of this is checked. The list can be incomplete, and nobody can tell: a node that knows nothing about the
+    /// address answers like this too.
+    Receipts(Vec<Receipt>)
+    Transactions {
+        /// Only its hash tells whether it's in the chain. The hash covers the header, not the justification.
+        block: albatross_light.block.Block
+        /// What has happened up to this block, as far as its producer is right about it: see `Proof.check`. It doesn't
+        /// have to be all that was asked for, and can be something else: compare the hashes.
+        entries: Vec<albatross_light.history.Entry>
+    }
+    /// Election blocks, each of which should be named by an earlier one or by `head`.
+    Elections(Vec<albatross_light.block.MacroBlock>)
+    /// The node understood the question but can't answer it, mostly because it doesn't know what is asked for, or
+    /// because its chain ends elsewhere.
     Unknown
 }
 
@@ -56,6 +110,6 @@ pub enum Failure {
     Ended
     /// The node doesn't speak the protocol for requests.
     NoProtocol
-    /// The answer is no answer to the request, or larger than any can be.
+    /// The answer is no answer to the request, or larger than any can be, or its proof is wrong.
     Garbled
 }

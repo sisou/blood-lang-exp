@@ -5,6 +5,9 @@ priv const SECOND: u64 = 1_000_000_000
 
 priv const PING: str = "/ipfs/ping/1.0.0"
 priv const GOSSIP: str = "/meshsub/1.3.0"
+/// The topics of gossip: new blocks, and what clients publish.
+priv const BLOCKS: str = "block-header"
+priv const TRANSACTIONS: str = "regular-transaction"
 /// The streams that a node opens first, by their numbers.
 priv const PINGS: u32 = 2
 priv const NODE_GOSSIP: u32 = 4
@@ -18,6 +21,16 @@ pub enum Manner {
     Mute
     /// Sends the right micro blocks with signatures that nobody made.
     Forger
+}
+
+/// What a node answers to a request that isn't about its blocks alone: one for bodies, accounts or the history. Both
+/// are given without their lengths.
+pub struct Reply {
+    /// The request, or the bytes with which it begins.
+    pub request: Vec<u8>
+    pub answer: Vec<u8>
+    /// The block that has to be the last one of the node's chain, if the answer depends on it.
+    pub head: Option<albatross_light.block.BlockHash> = .None
 }
 
 @derive(Copy, Eq)
@@ -34,6 +47,15 @@ pub struct Host {
     /// Where its network says that the chain begins.
     pub genesis: albatross_light.block.BlockHash
     pub manner: Manner = .Honest
+    /// What it says that it offers. See `albatross_light.messages.ACCOUNTS_PROOF` and the others.
+    pub services: u32 = albatross_light.messages.ACCOUNTS_PROOF
+    /// Whether it takes transactions. It tells its clients at once if this changes.
+    pub takes: bool = true
+    /// The transactions that clients published while it took them, with all copies.
+    pub transactions: Vec<Vec<u8>> = []
+    /// What it says about accounts, transactions and the like. The first reply that fits counts. If none does, it knows
+    /// nothing about it, or doesn't answer such requests at all if there is no reply to any request of that kind.
+    pub replies: Vec<Reply> = []
     /// What it knows of other nodes. See `contact`.
     pub contacts: Vec<Vec<u8>> = []
     /// When it stops. If this is in the past, it can be started again by putting it into the future.
@@ -60,6 +82,10 @@ priv struct Line {
     node: Node
     /// The client's streams, and the protocol that it speaks on each.
     uses: Vec<(u32, Protocol)> = []
+    /// Whether the client was told that the node takes transactions.
+    said_to_take: bool = false
+    /// The start of a message of gossip.
+    gossip: std.bytes.Bytes = std.bytes.Bytes.new()
     has_joined: bool = false
     ping_at: u64 = std.u64.MAX
     /// When to tell the client of other nodes again.
@@ -217,7 +243,12 @@ priv fn talk(mut h: Host, i: u64, blocks: Vec<albatross_light.block.Block>, heig
     if h.lines[i].ping_at == std.u64.MAX {
         for protocol in [PING, GOSSIP, albatross_light.messages.DISCOVERY] { let _ = h.lines[i].node.open(protocol) }
         h.lines[i].node.send(NODE_DISCOVERY, greeting(h.genesis))
+        h.lines[i].node.send(NODE_GOSSIP, subscription(BLOCKS, true))
         h.lines[i].ping_at = now
+    }
+    if h.lines[i].said_to_take != h.takes {
+        h.lines[i].said_to_take = h.takes
+        h.lines[i].node.send(NODE_GOSSIP, subscription(TRANSACTIONS, h.takes))
     }
     for k in 0..h.lines[i].node.heard.len() {
         let stream = h.lines[i].node.heard[k].stream
@@ -239,9 +270,12 @@ priv fn talk(mut h: Host, i: u64, blocks: Vec<albatross_light.block.Block>, heig
         assert place.is_some()
         match h.lines[i].uses[place ?? 0].1 {
             .Discovery => introduce(mut h, i, bytes, now)
-            .Gossip => {}
+            .Gossip => {
+                let understood: Option<()> = try hear_gossip(mut h, i, bytes)
+                assert understood.is_some()
+            }
             .Request => {
-                let answered: Option<Vec<u8>> = try answer(h.manner, blocks, height, bytes)
+                let answered: Option<Vec<u8>> = try answer(h, blocks, height, bytes)
                 assert answered.is_some()
                 h.lines[i].node.send(stream, answered ?? [])
                 h.lines[i].node.finish(stream)
@@ -260,6 +294,34 @@ priv fn talk(mut h: Host, i: u64, blocks: Vec<albatross_light.block.Block>, heig
         push_contacts(mut body, h.contacts)
         h.lines[i].node.send(NODE_DISCOVERY, discovery_message(body))
     }
+}
+
+/// Keeps the transactions that the client publishes, if the node takes them.
+priv fn hear_gossip(mut h: Host, i: u64, bytes: [u8]) fails { albatross_light.protobuf.Malformed } {
+    h.lines[i].gossip.push_bytes(bytes)
+    while next_rpc(mut h.lines[i].gossip) is .Some(rpc) {
+        let fields = std.bytes.Reader.new(rpc)
+        while albatross_light.protobuf.next_field(mut fields)? is .Some(field) {
+            if field.key != 0x12 { continue }
+            let r = std.bytes.Reader.new(field.bytes)
+            // The data and the topic, and nothing about who made the message.
+            let data = albatross_light.protobuf.next_field(mut r)? ?? fail albatross_light.protobuf.Malformed {}
+            let topic = albatross_light.protobuf.next_field(mut r)? ?? fail albatross_light.protobuf.Malformed {}
+            assert data.key == 0x12 && topic.key == 0x22 && r.is_empty()
+            assert std.bytes.eq(topic.bytes, TRANSACTIONS)
+            if h.takes { h.transactions.push(data.bytes.to_vec()) }
+        }
+    }
+}
+
+/// Takes a whole message of gossip from the input, without its length.
+priv fn next_rpc(mut input: std.bytes.Bytes) -> Option<Vec<u8>> {
+    let r = std.bytes.Reader.new(input)
+    let length: Option<u64> = try albatross_light.block.read_u64(mut r)
+    let .Some(rpc) = r.take(length?) else { return .None }
+    let out = rpc.to_vec()
+    input.consume(r.pos())
+    .Some(out)
 }
 
 /// Reads what the client says about its head.
@@ -294,7 +356,7 @@ priv fn introduce(mut h: Host, i: u64, message: [u8], now: u64) {
     // The nonce of the client follows the address that it dialed.
     let nonce = 14 + message[13].to_u64()
     let body: Vec<u8> = [1]
-    body.push_bytes(contact(h.identity, []))
+    body.push_bytes(contact_of(h.identity, [], h.services))
     body.push_bytes(signature(h.identity, 1, message[nonce..nonce + 32]))
     // It doesn't want to be told of nodes later.
     body.push(0)
@@ -330,6 +392,13 @@ priv fn discovery_message(body: [u8]) -> Vec<u8> {
 pub fn contact(
     identity: albatross_light.noise.Identity, addresses: [albatross_light.transport.Address],
 ) -> Vec<u8> {
+    contact_of(identity, addresses, albatross_light.messages.ACCOUNTS_PROOF)
+}
+
+/// The same for a node that offers these services.
+priv fn contact_of(
+    identity: albatross_light.noise.Identity, addresses: [albatross_light.transport.Address], services: u32,
+) -> Vec<u8> {
     let out: Vec<u8> = []
     albatross_light.block.push_varint(mut out, addresses.len())
     for address in addresses {
@@ -338,8 +407,9 @@ pub fn contact(
         out.push_bytes(bytes)
     }
     out.push_bytes(identity.id().key)
-    // The service of proving what is in an account, no validator, and some time.
-    out.push_bytes([8, 0, 1])
+    albatross_light.block.push_varint(mut out, services.to_u64())
+    // No validator, and some time.
+    out.push_bytes([0, 1])
     let signed = signature(identity, 2, out)
     out.push_bytes(signed)
     out
@@ -355,13 +425,22 @@ priv fn signature(identity: albatross_light.noise.Identity, tag: u8, bytes: [u8]
 }
 
 /// The answer to a request of the client. Both have their length before them.
-priv fn answer(manner: Manner, blocks: Vec<albatross_light.block.Block>, height: u64, request: [u8]) -> Vec<u8>
+priv fn answer(h: Host, blocks: Vec<albatross_light.block.Block>, height: u64, request: [u8]) -> Vec<u8>
     fails { albatross_light.block.DecodeError }
 {
     assert request.len() == 8 + std.bytes.load_u64_be(request, 0)
+    for reply in h.replies {
+        let is_time = if reply.head is .Some(hash) { hash == blocks[height].hash() } else { true }
+        if is_time && request[8..].starts_with(reply.request) { return framed(reply.answer) }
+    }
     let r = std.bytes.Reader.new(request[8..])
     let kind = albatross_light.block.read_u16(mut r)?
     if kind == 421 { return framed(heads_of(blocks, height)) }
+    if kind > 421 {
+        if !h.replies.any({ reply => reply.request.view_of().starts_with(request[8..10]) }) { return framed([1, 1]) }
+        // There is no error for receipts, only an empty list.
+        return if kind == 429 { framed([0, 0]) } else { framed(UNKNOWN) }
+    }
     // Neither the network layer nor the node itself has an objection.
     let out: Vec<u8> = [0, 0]
     if kind == 401 {
@@ -384,11 +463,12 @@ priv fn answer(manner: Manner, blocks: Vec<albatross_light.block.Block>, height:
         let locators = read_hashes(mut r)?
         while !blocks[first].is_macro() && !locators.contains(blocks[first].parent_hash()) { first -= 1 }
         albatross_light.block.push_varint(mut out, last + 1 - first)
-    } else {
-        assert kind == 415
+    } else if albatross_light.block.read_u8(mut r)? == 1 {
+        // It doesn't have the block's body.
+        return framed(UNKNOWN)
     }
     for i in first..last + 1 {
-        out.push_bytes((if manner == .Forger { forged(blocks[i]) } else { blocks[i].clone() }).encode())
+        out.push_bytes((if h.manner == .Forger { forged(blocks[i]) } else { blocks[i].clone() }).encode())
     }
     framed(out)
 }
@@ -464,9 +544,21 @@ priv fn announcement(block: albatross_light.block.Block) -> Vec<u8> {
 priv fn published(data: [u8]) -> Vec<u8> {
     let message: Vec<u8> = []
     albatross_light.protobuf.push_field(mut message, 0x12, data)
-    albatross_light.protobuf.push_field(mut message, 0x22, "block-header")
+    albatross_light.protobuf.push_field(mut message, 0x22, BLOCKS)
+    rpc_of(0x12, message)
+}
+
+/// An RPC, with its length, in which the node says whether it is subscribed to a topic from now on.
+priv fn subscription(topic: str, subscribes: bool) -> Vec<u8> {
+    let change: Vec<u8> = [0x08, if subscribes { 1 } else { 0 }]
+    albatross_light.protobuf.push_field(mut change, 0x12, topic)
+    rpc_of(0x0a, change)
+}
+
+/// An RPC of a single field, with its length.
+priv fn rpc_of(key: u64, value: [u8]) -> Vec<u8> {
     let rpc: Vec<u8> = []
-    albatross_light.protobuf.push_field(mut rpc, 0x12, message)
+    albatross_light.protobuf.push_field(mut rpc, key, value)
     let out: Vec<u8> = []
     albatross_light.block.push_varint(mut out, rpc.len())
     out.push_bytes(rpc)

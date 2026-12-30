@@ -4,14 +4,23 @@ use std::{fs, io, path::Path};
 
 use serde_json::{json, Value};
 
+pub mod account_chain;
+pub mod accounts;
 pub mod blocks;
+pub mod bodies;
 pub mod crypto;
+#[cfg(feature = "network")]
+pub mod history;
+#[cfg(feature = "network")]
+pub mod lookups;
 #[cfg(feature = "network")]
 pub mod messages;
 #[cfg(feature = "network")]
 pub mod network;
 pub mod recorder;
 pub mod scenarios;
+pub mod transactions;
+pub mod trie;
 pub mod world;
 
 /// Writes a fixture, with one JSON value per line inside the top-level arrays, so that diffs stay

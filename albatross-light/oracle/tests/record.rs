@@ -4,6 +4,9 @@
 //!
 //! `RECORDING=file.json` keeps the recording, for `albatross-light replay`.
 
+// Upstream has its own functions for tasks and timers, which also work in browsers. This never runs there.
+#![allow(clippy::disallowed_methods)]
+
 use std::{path::Path, sync::Arc, time::Duration};
 
 use albatross_light_oracle::{

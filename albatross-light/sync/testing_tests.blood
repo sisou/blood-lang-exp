@@ -307,6 +307,11 @@ priv fn act(mut net: Net) needs { std.test.Asserts } {
                     .MacroChain { .. } => 1,
                     .Block(_) => 2,
                     .MissingBlocks { .. } => 3,
+                    // It has no use for anything else.
+                    _ => {
+                        assert false
+                        return
+                    }
                 }
                 let now = net.now
                 assert node < net.nodes.len() && spend(mut net.nodes[node].limits[kind], now)
@@ -425,6 +430,7 @@ priv fn answer_of(mut net: Net, manner: Manner, height: u64, what: albatross_lig
             }
             .Some(.MissingBlocks(blocks))
         }
+        _ => .Some(honest_answer(net, height, what)),
     }
 }
 
@@ -474,6 +480,7 @@ priv fn honest_answer(net: Net, height: u64, what: albatross_light.messages.Requ
             blocks.reverse()
             .MissingBlocks(blocks)
         }
+        _ => .Unknown,
     }
 }
 
@@ -529,6 +536,7 @@ priv fn describe(net: Net, action: Action) -> str {
         }
         .Ask { peer, what: .Block(hash), .. } => "ask $peer: block ${number_of(net, hash)}",
         .Ask { peer, what: .MissingBlocks { target, .. }, .. } => "ask $peer: blocks to ${number_of(net, target)}",
+        .Ask { peer, .. } => "ask $peer: something else",
         .Forget { peer, .. } => "forget $peer",
         .Drop { peer, ban, why } => {
             let fault = match why { .Refused(e) => e.name(), .Failed(failure) => "$failure", _ => "$why" }

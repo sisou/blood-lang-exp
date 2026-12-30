@@ -113,7 +113,7 @@ test "answers are read like upstream does" {
                     }
                     assert content.next_elem()? is .None
                 }
-                .Unknown => assert false,
+                _ => assert false,
             }
         }
         assert (good, bad) == (10, 15)
@@ -146,10 +146,15 @@ test "the largest answer is within the limit" {
         albatross_light.block.push_varint(mut answer, 512)
         for slot in 0u16..512 { push_validator(mut answer, validators.view_of()[0], slot, slot + 1) }
         answer.push_bytes(election[start + old.len()..])
+        let largest = answer.len() - 3
         for _ in 0..59 { answer.push_bytes(skip) }
         let request = sample_requests()?[3].clone()
         assert answer.len() > 200_000 && answer.len() < request.max_answer()
         assert Response.decode(answer, request)? is .MissingBlocks(blocks) && blocks.len() == 60
+
+        // The same block with a proof for a transaction that fills a whole body, and as many blocks as can link two.
+        assert largest + 64 * 32 + 100_000 < sample_requests()?[7].max_answer()
+        assert 32 * largest < sample_requests()?[8].max_answer()
     }
 }
 
@@ -200,6 +205,7 @@ priv fn described_contacts() -> Vec<(Vec<u8>, Option<Contact>)>
         let contact = Contact {
             id
             addresses
+            services: c.field("services")?.as_u64()?.to_u32()
             timestamp: c.field("timestamp")?.as_u64()?
         }
         out.push((bytes_of(c, "bytes")?, if c.field("valid")?.as_bool()? { .Some(contact) } else { .None }))
@@ -229,6 +235,23 @@ test "contacts are read and checked like upstream does" {
             }
         }
         assert (sound, unsound) == (5, 2)
+    }
+}
+
+test "the services have the numbers that upstream gives them" {
+    provide { std.sys.SystemFs } {
+        let known = FULL_BLOCKS | HISTORY | ACCOUNTS_PROOF | MEMPOOL | TRANSACTION_INDEX | PRE_GENESIS_TRANSACTIONS
+        // A light client, a full node, and a validator.
+        for (i, services) in [
+            (0u64, 0u32), (1, FULL_BLOCKS | ACCOUNTS_PROOF | MEMPOOL), (2, FULL_BLOCKS | HISTORY | ACCOUNTS_PROOF)
+        ] {
+            let .Some(contact) = described_contacts()?[i].1 else {
+                assert false
+                return
+            }
+            assert contact.services & known == services
+        }
+        assert PRE_GENESIS_TRANSACTIONS == 256
     }
 }
 
@@ -277,15 +300,16 @@ test "handshakes with upstream's messages" {
                     let d = Discovery.new(we, node.id, genesis, hash_in(c, "answered_nonce")?.bytes, dialed)
                     let reply: Vec<u8> = []
                     assert d.receive(first[joined], 0, mut reply)?.is_empty()
+                    assert d.services() == 0
                     assert d.receive(frame, 0, mut reply)? == known(c, contacts)?
-                    assert d.joined()
+                    assert d.joined() && d.services() == node.services
                     // The node reads ours in the same way.
                     let r = std.bytes.Reader.new(reply[13..])
                     let .Some(ours) = read_contact(mut r)? else {
                         assert false
                         return
                     }
-                    assert ours == Contact { id: we.id(), addresses: [], timestamp: node.timestamp }
+                    assert ours == Contact { id: we.id(), addresses: [], services: 0, timestamp: node.timestamp }
                     // Upstream's light client has no address either, so its contact is the same.
                     if node.timestamp == 1_800_000_000 { assert reply[13..13 + r.pos()] == contacts[0].0[..] }
                     joined += 1

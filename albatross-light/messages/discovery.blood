@@ -55,6 +55,8 @@ pub struct Discovery {
     priv nonce: [u8; 32]
     priv dialed: albatross_light.transport.Address
     priv stage: Stage
+    /// What the node offers. It says so in its last message of the handshake.
+    priv services: u32
     /// The start of a message that hasn't arrived in full.
     priv held: Vec<u8>
 }
@@ -74,6 +76,7 @@ pub fn Discovery.new(
         nonce
         dialed: dialed.clone()
         stage: .Handshake
+        services: 0
         held: []
     }
 }
@@ -116,6 +119,10 @@ pub fn Discovery.receive(mut d: Discovery, bytes: [u8], now: u64, mut reply: Vec
 /// they only disconnect if they don't like it.
 pub fn Discovery.joined(d: Discovery) -> bool { d.stage is .Joined { .. } }
 
+/// What the node offers, by the contact that it signed for itself. See `ACCOUNTS_PROOF` and the others. 0 before the
+/// handshake is complete.
+pub fn Discovery.services(d: Discovery) -> u32 { d.services }
+
 /// How many bytes to hold next: the header, then the message with its header.
 priv fn message_end(held: [u8]) -> u64 fails { DiscoveryError } {
     if held.len() < HEADER_SIZE { return HEADER_SIZE }
@@ -156,6 +163,7 @@ priv fn Discovery.read_message(
             let _ = read_interval(mut r) catch { _ => fail .Garbled }
             read_others(mut r, mut contacts) catch { _ => fail .Garbled }
             d.push_acknowledgement(mut reply, challenge, node.timestamp)
+            d.services = node.services
             d.stage = .Joined { from: now + MIN_INTERVAL }
         }
         .Joined { from } => {

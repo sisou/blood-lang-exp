@@ -20,11 +20,23 @@ pub enum DecodeError {
     BadCoin
     /// The validators claim more than `SLOTS` slots in total.
     TooManySlots
+    /// A transaction's flags have a bit that means nothing.
+    BadFlags
+    /// A transaction has more data than it may have.
+    DataTooLong
+    /// A key or signature can't be one, whatever was signed.
+    BadSignature
+    /// A text is not UTF-8.
+    BadText
+    /// A list has more elements than there can be in an answer to what was asked.
+    TooMany
     /// There are bytes left after the block.
     TrailingBytes
-    /// The block is a micro block that has a body. Light clients ask for blocks without bodies, so
-    /// this port cannot read them, while upstream could.
+    /// The block is a micro block that has a body. Light clients ask for blocks without bodies, but for
+    /// single ones, so this port can't read them here, while upstream could.
     MicroBody
+    /// A stake or a validator belongs to another address than the one that was asked for.
+    WrongAddress
 }
 
 pub fn read_u8(mut r: std.bytes.Reader) -> u8 fails { DecodeError } {

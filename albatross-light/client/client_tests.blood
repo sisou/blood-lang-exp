@@ -33,6 +33,22 @@ test "a client can start from an election block that it trusts" {
     }
 }
 
+test "a client follows the recorded chains that have accounts and transactions" {
+    for (name, head, last, next) in [("accounts", 204u32, 206u32, ["head 205", "head 206"]),
+        ("history", 1167, 1169, ["head 1168", "head 1169"])]
+    {
+        provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+            albatross_light.testkit.found_chain(name, 200, head, head, 3)?
+            let c = client_of(3)?
+            defer c.close()
+            let told = run(mut c, SECOND)?
+            assert told[told.len() - 1] == "head $head" && c.status() == .Synced
+            albatross_light.testkit.Town.change { mut w => w.last = last }
+            assert run(mut c, 20 * SECOND)? == next
+        }
+    }
+}
+
 test "a node that goes away is called until it's back" {
     provide { std.sys.SystemFs, albatross_light.testkit.Network } {
         albatross_light.testkit.found_network(456, 460, 460, 3)?

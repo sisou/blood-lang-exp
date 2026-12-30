@@ -15,9 +15,17 @@ priv const MACRO_CHAIN: u16 = 401
 priv const BLOCK: u16 = 415
 priv const MISSING_BLOCKS: u16 = 419
 priv const HEAD: u16 = 421
+priv const TRANSACTIONS: u16 = 427
+priv const RECEIPTS: u16 = 429
+priv const ACCOUNTS: u16 = 431
+priv const ELECTIONS: u16 = 433
 
 /// How a node says that it was asked too often. = `InboundRequestError::ExceedsRateLimit`
 priv const RATE_LIMITED: u32 = 4
+
+/// The most receipts that a node looks for, however many it is asked for.
+/// = `RequestTransactionReceiptsByAddress::MAX_RECEIPTS`
+pub const MAX_RECEIPTS: u16 = 500
 
 /// The bytes before a message that hold its length.
 priv const LENGTH_SIZE: u64 = 8
@@ -68,7 +76,8 @@ priv fn frame(body: [u8]) -> Vec<u8> {
     out
 }
 
-/// The request with its length, as it goes over the stream. Nodes refuse more than 100 locators.
+/// The request with its length, as it goes over the stream. Nodes refuse more than 100 locators, and what `Request`
+/// excludes.
 pub fn Request.encode(r: Request) -> Vec<u8> {
     let body: Vec<u8> = []
     match r {
@@ -93,6 +102,39 @@ pub fn Request.encode(r: Request) -> Vec<u8> {
             // Backward from the target.
             body.push(1)
         }
+        .Body(hash) => {
+            albatross_light.block.push_varint(mut body, BLOCK.to_u64())
+            body.push_bytes(hash.bytes)
+            // With the block's body.
+            body.push(1)
+        }
+        .Accounts(keys) => {
+            albatross_light.block.push_varint(mut body, ACCOUNTS.to_u64())
+            albatross_light.block.push_varint(mut body, keys.len())
+            for key in keys { key.push_to(mut body) }
+        }
+        .Receipts { address, max, after } => {
+            albatross_light.block.push_varint(mut body, RECEIPTS.to_u64())
+            body.push_bytes(address.bytes)
+            // Without a number, it would be as many as nodes send at most.
+            body.push(1)
+            albatross_light.block.push_varint(mut body, max.to_u64())
+            body.push(if after is .Some(_) { 1 } else { 0 })
+            if after is .Some(hash) { body.push_bytes(hash.bytes) }
+        }
+        .Transactions { hashes, block_number } => {
+            albatross_light.block.push_varint(mut body, TRANSACTIONS.to_u64())
+            albatross_light.block.push_varint(mut body, hashes.len())
+            for hash in hashes { body.push_bytes(hash.bytes) }
+            body.push(if block_number is .Some(_) { 1 } else { 0 })
+            if block_number is .Some(number) { albatross_light.block.push_varint(mut body, number.to_u64()) }
+        }
+        .Elections { head, blocks } => {
+            albatross_light.block.push_varint(mut body, ELECTIONS.to_u64())
+            albatross_light.block.push_varint(mut body, head.to_u64())
+            albatross_light.block.push_varint(mut body, blocks.len())
+            for number in blocks { albatross_light.block.push_varint(mut body, number.to_u64()) }
+        }
     }
     frame(body)
 }
@@ -101,6 +143,16 @@ priv fn push_hashes(mut out: Vec<u8>, hashes: Vec<albatross_light.block.BlockHas
     albatross_light.block.push_varint(mut out, hashes.len())
     for hash in hashes { out.push_bytes(hash.bytes) }
 }
+
+/// The longest answer of any kind, without its length. Nodes accept and send no longer ones. = `MAX_RESPONSE_SIZE`
+priv const MAX_ANSWER: u64 = 10 * 1024 * 1024
+
+/// More than the largest election block has, one with a validator for each slot. That has 177 KB.
+priv const MAX_BLOCK: u64 = 192 * 1024
+
+/// How many election blocks an answer can have for each of those that were asked for. Nodes send no more than the
+/// binary logarithm of the number of epochs.
+priv const MAX_LINKS: u64 = 32
 
 /// The longest answer to a request that is worth reading, without its length. There is room for fields that
 /// later versions may add.
@@ -111,15 +163,24 @@ pub fn Request.max_answer(r: Request) -> u64 {
         // The largest election block, with a validator for each slot, has 177 KB, the micro blocks of a
         // batch have 30 KB in all.
         .Block(_) | .MissingBlocks { .. } => 256 * 1024,
+        // No body has more than 100,000 bytes. = `Policy::MAX_SIZE_MICRO_BODY`
+        .Body(_) => 128 * 1024,
+        // If each node on the way has 16 children, a key needs up to 31 KB, and the way to the stakes, which such keys
+        // have in common, 29 KB.
+        .Accounts(keys) => (keys.len() + 1) * 32 * 1024,
+        .Receipts { .. } => 1024 + 37 * MAX_RECEIPTS.to_u64(),
+        // A transaction can't be larger than the body of a block, and few are larger than 200 bytes.
+        .Transactions { hashes, .. } => std.num.min(MAX_ANSWER, MAX_BLOCK + 128 * 1024 * hashes.len()),
+        .Elections { blocks, .. } => std.num.min(MAX_ANSWER, 1024 + MAX_BLOCK * MAX_LINKS * blocks.len()),
     }
 }
 
 /// The most blocks that lead back to a macro block. No network has longer batches than the main one.
 priv fn max_blocks() -> u64 { albatross_light.block.Policy.main().blocks_per_batch().to_u64() }
 
-/// Reads the answer to `request`. `body` is given without its length. There can't be more hashes or blocks in it
-/// than were asked for, but whether they are the right ones is for the caller to check. Ignores bytes after
-/// the answer, like upstream.
+/// Reads the answer to `request`. `body` is given without its length. There can't be more hashes, blocks or entries in
+/// it than the request allows, but whether they are the right ones is for the caller to check. If there is a proof,
+/// it's checked here, as far as it goes: see `Response`. Ignores bytes after the answer, like upstream.
 pub fn Response.decode(body: [u8], request: Request) -> Response fails { Failure } {
     let r = std.bytes.Reader.new(body)
     let is_error = albatross_light.block.read_variant(mut r, 2) catch { _ => fail .Garbled }
@@ -169,7 +230,56 @@ priv fn read_response(mut r: std.bytes.Reader, request: Request) -> Response
             for _ in 0..count { blocks.push(read_block(mut r)?) }
             .MissingBlocks(blocks)
         }
+        .Body(_) => {
+            if read_error(mut r)? { return .Unknown }
+            read_body(mut r)?
+        }
+        .Accounts(keys) => {
+            if read_error(mut r)? { return .Unknown }
+            let proven = albatross_light.trie.read_proof(mut r, keys) catch { _ => fail Failure.Garbled }
+            .Accounts { block: read_block_hash(mut r)?, root: proven.root, values: proven.values }
+        }
+        .Receipts { .. } => {
+            let count = albatross_light.block.read_u64(mut r)?
+            if count > MAX_RECEIPTS.to_u64() { fail Failure.Garbled }
+            let receipts: Vec<Receipt> = albatross_light.block.claimed_vec(r, count, 33)
+            for _ in 0..count {
+                receipts.push(Receipt {
+                    hash: albatross_light.transaction.TransactionHash { bytes: albatross_light.block.read_hash(mut r)? }
+                    block_number: albatross_light.block.read_u32(mut r)?
+                })
+            }
+            .Receipts(receipts)
+        }
+        .Transactions { hashes, .. } => {
+            if read_error(mut r)? { return .Unknown }
+            let proof = albatross_light.history.read_proof(mut r, hashes.len())?
+            let block = read_block(mut r)?
+            let entries = proof.check(block.history_root()) catch { _ => fail Failure.Garbled }
+            .Transactions { block, entries }
+        }
+        .Elections { blocks: asked, .. } => {
+            if read_error(mut r)? { return .Unknown }
+            let count = albatross_light.block.read_u64(mut r)?
+            if count > MAX_LINKS * asked.len() { fail Failure.Garbled }
+            let blocks: Vec<albatross_light.block.MacroBlock> = []
+            for _ in 0..count { blocks.push(albatross_light.block.read_macro_block(mut r)?) }
+            .Elections(blocks)
+        }
     }
+}
+
+/// Reads a micro block with its body, and checks that they belong together.
+priv fn read_body(mut r: std.bytes.Reader) -> Response fails { Failure, albatross_light.block.DecodeError } {
+    // Macro blocks have no transactions.
+    if albatross_light.block.read_variant(mut r, 2)? == 0 { fail Failure.Garbled }
+    let (block, has_body) = albatross_light.block.read_micro_block_start(mut r)?
+    if !has_body { fail Failure.Garbled }
+    let start = r.pos()
+    let body = albatross_light.transaction.MicroBody.read(mut r)?
+    let root = albatross_light.transaction.body_root(r.view_of()[start..r.pos()])
+    if root != block.header().body_root { fail Failure.Garbled }
+    .Body { block: .Micro(block), body }
 }
 
 /// Whether there is an error instead of data. All of them say about the same, and later versions may add some.

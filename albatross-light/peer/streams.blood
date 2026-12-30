@@ -11,7 +11,7 @@ priv const MAX_ECHO: u64 = 1024
 
 /// How many streams for gossip we open. The node ignores all gossip of a connection after the next one.
 priv const MAX_GOSSIP_STREAMS: u64 = 4
-/// How many bytes of gossip may wait because the node doesn't take them. More are thrown away.
+/// How many bytes of gossip may wait because the node doesn't take them. No more are added then.
 priv const MAX_GOSSIP_UNSENT: u64 = 65536
 
 /// What the node may want on a stream that it opens. After the first three come the versions of gossip.
@@ -208,7 +208,7 @@ priv fn read_discovery(mut p: Peer, bytes: [u8], mut events: Vec<Event>) fails {
     let contacts = p.discovery[0].receive(bytes, p.heard_at, mut reply) catch { error => fail .Discovery(error) }
     p.session.send(p.discovery_stream, reply)
     let has_joined = !was_joined && is_joined(p)
-    if has_joined && p.id() is .Some(id) { events.push(.Joined(id)) }
+    if has_joined && p.id() is .Some(id) { events.push(.Joined { id, services: p.discovery[0].services() }) }
     if !contacts.is_empty() { events.push(.Contacts(contacts)) }
     if has_joined { subscribe(mut p) }
 }
@@ -244,6 +244,7 @@ priv fn read_reply(mut p: Peer, i: u64, bytes: [u8], mut events: Vec<Event>) fai
         albatross_light.multistream.Failure.Broken => return give_up(mut p, i, .Garbled, mut events)?
     }
     if !agreed { return }
+    if p.outbound[i].purpose is .Gossip { p.is_gossip_agreed = true }
     let input = std.mem.take(mut p.outbound[i].input)
     // On the other streams the node has nothing to say.
     if !(p.outbound[i].purpose is .Request { .. }) { return }
@@ -284,6 +285,7 @@ priv fn give_up(
         .Discovery => if !is_joined(p) { fail .NoDiscovery }
         .Gossip => {
             p.gossip_stream = 0
+            p.is_gossip_agreed = false
             subscribe(mut p)
         }
         .Request { number, .. } => events.push(.Failed { request: number, failure })

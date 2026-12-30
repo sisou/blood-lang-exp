@@ -23,10 +23,18 @@ required-features = ["network"]
 network = [
     "clap",
     "futures",
+    "nimiq-blockchain",
     "nimiq-consensus",
+    "nimiq-mmr",
     "nimiq-network-interface",
     "nimiq-network-libp2p",
-    "nimiq-utils",
+    "nimiq-network-mock",
+    "nimiq-test-utils",
+    "nimiq-transaction-builder",
+    "nimiq-utils/libp2p",
+    "nimiq-utils/spawn",
+    "nimiq-utils/tagged-signing",
+    "nimiq-utils/time",
     "tokio/macros",
     "tokio/rt-multi-thread",
     "tokio/signal",
@@ -43,33 +51,40 @@ ark-std = "0.6"
 clap = { version = "4.6", features = ["derive"], optional = true }
 futures = { workspace = true, optional = true }
 hex = "0.4"
+p256 = "0.14"
 parking_lot = "0.13"
 rand = "0.10"
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.52", features = ["sync"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
+nimiq-account = { workspace = true, features = ["accounts", "interaction-traits"] }
 nimiq-block = { workspace = true }
+nimiq-blockchain = { workspace = true, optional = true }
 nimiq-blockchain-interface = { workspace = true }
 nimiq-bls = { workspace = true, features = ["serde-derive"] }
 nimiq-collections = { workspace = true }
-nimiq-consensus = { workspace = true, optional = true }
+nimiq-consensus = { workspace = true, features = ["full"], optional = true }
+nimiq-database = { workspace = true }
 nimiq-genesis = { workspace = true }
 nimiq-hash = { workspace = true }
 nimiq-keys = { workspace = true, features = ["serde-derive"] }
 nimiq-light-blockchain = { workspace = true }
+nimiq-mmr = { workspace = true, optional = true }
 nimiq-network-interface = { workspace = true, optional = true }
 nimiq-network-libp2p = { workspace = true, features = ["kad", "tokio-websocket"], optional = true }
-nimiq-primitives = { workspace = true, features = ["coin", "networks", "policy", "slots", "tendermint"] }
+nimiq-network-mock = { workspace = true, optional = true }
+nimiq-primitives = { workspace = true, features = [
+    "account", "coin", "key-nibbles", "networks", "policy", "slots", "tendermint", "trie",
+] }
 nimiq-serde = { workspace = true }
+nimiq-test-utils = { workspace = true, optional = true }
 nimiq-transaction = { workspace = true }
-nimiq-utils = { workspace = true, features = ["libp2p", "tagged-signing"], optional = true }
+nimiq-transaction-builder = { workspace = true, optional = true }
+nimiq-trie = { workspace = true }
+nimiq-utils = { workspace = true, features = ["merkle"] }
 nimiq-vrf = { workspace = true, features = ["fuzzing", "serde-derive"] }
-
-[dev-dependencies]
-nimiq-database = { workspace = true }
-nimiq-test-utils = { workspace = true }
-nimiq-utils = { workspace = true, features = ["spawn"] }
 
 [lints]
 workspace = true

@@ -1,4 +1,5 @@
-/// The receiving side of gossipsub, for one topic at one node, as a state machine without input or output.
+/// Gossipsub with one node, as a state machine without input or output. It receives the messages of one topic and
+/// publishes on another.
 ///
 /// The protocol is that of the crate `libp2p-gossipsub` 0.50, with Nimiq's settings from
 /// `network-libp2p/src/config.rs`. Each side opens one stream and writes only there. The node pushes new
@@ -6,6 +7,9 @@
 /// others it announces ids now and then (IHAVE), and sends what they ask for (IWANT).
 ///
 /// Messages aren't passed on to other nodes, so there is nothing to tell the node about them.
+///
+/// Publishing on a topic takes no subscription to it on our side, but one on the node's. The node tells its
+/// subscriptions when it opens its first stream, and each change later. It never says what became of a message.
 namespace albatross_light.gossipsub
 
 /// The versions of the protocol, the best first. They differ in nothing that matters here.
@@ -66,6 +70,10 @@ pub struct Subscription {
     priv topic: str
     /// How long a message may be. Longer ones are dropped.
     priv max_message: u64
+    /// The topic that we publish on.
+    priv outlet: str
+    /// Whether the node is subscribed to that one, by the last that it said about it.
+    priv is_outlet_open: bool
     /// What has arrived of the length of the next RPC, and how many bits that is.
     priv length: u64
     priv length_bits: u32
@@ -81,11 +89,13 @@ pub struct Subscription {
     priv graft_at: Option<u64>
 }
 
-/// A subscription whose messages have at most `max_message` bytes.
-pub fn Subscription.new(topic: str, max_message: u64) -> Subscription {
+/// A subscription to `topic`, whose messages have at most `max_message` bytes. What we have to say goes to `outlet`.
+pub fn Subscription.new(topic: str, max_message: u64, outlet: str) -> Subscription {
     Subscription {
         topic: topic.clone()
         max_message
+        outlet: outlet.clone()
+        is_outlet_open: false
         length: 0
         length_bits: 0
         held: std.bytes.Bytes.new()
@@ -133,7 +143,25 @@ priv fn Subscription.push_graft(mut s: Subscription, mut rpc: Vec<u8>) {
     push_control(mut rpc, CONTROL_GRAFT, graft)
 }
 
-/// Prepares for a new stream of the node, which replaces the one before. Forgets a half-read RPC and nothing else.
+/// Whether the node is subscribed to the topic that we publish on. If it isn't, a message is lost, and for a minute it
+/// is of no use to send the same one again, because the node ignores those that it knows.
+pub fn Subscription.takes(s: Subscription) -> bool { s.is_outlet_open }
+
+/// The bytes that publish a message, for our stream after the greeting. They name no author and have no number and no
+/// signature: nodes don't ask for them, and would tell the author to everybody.
+pub fn Subscription.publish(s: Subscription, data: [u8]) -> Vec<u8> {
+    let message: Vec<u8> = []
+    albatross_light.protobuf.push_field(mut message, MESSAGE_DATA, data)
+    albatross_light.protobuf.push_field(mut message, MESSAGE_TOPIC, s.outlet)
+    let rpc: Vec<u8> = []
+    albatross_light.protobuf.push_field(mut rpc, RPC_PUBLISH, message)
+    let out: Vec<u8> = []
+    push_rpc(mut out, rpc)
+    out
+}
+
+/// Prepares for a new stream of the node, which replaces the one before. Forgets a half-read RPC and nothing else:
+/// the node doesn't tell its subscriptions again.
 pub fn Subscription.restart(mut s: Subscription) {
     s.length = 0
     s.length_bits = 0
@@ -202,11 +230,29 @@ priv fn Subscription.read_rpc(
     let r = std.bytes.Reader.new(rpc)
     while albatross_light.protobuf.next_field(mut r)? is .Some(field) {
         match field.key {
+            RPC_SUBSCRIPTION => s.read_subscription(field.bytes)?,
             RPC_PUBLISH => s.read_message(field.bytes, now, mut messages)?,
             RPC_CONTROL => s.read_control(field.bytes, now, mut reply)?,
             _ => {}
         }
     }
+}
+
+/// Notes whether the node subscribes to the topic that we publish on, or ends its subscription. The latter is meant,
+/// too, if it doesn't say which.
+priv fn Subscription.read_subscription(mut s: Subscription, subscription: [u8])
+    fails { albatross_light.protobuf.Malformed }
+{
+    let (is_outlet, is_open) = (false, false)
+    let r = std.bytes.Reader.new(subscription)
+    while albatross_light.protobuf.next_field(mut r)? is .Some(field) {
+        match field.key {
+            SUBSCRIPTION_SUBSCRIBE => is_open = field.number != 0,
+            SUBSCRIPTION_TOPIC => is_outlet = std.bytes.eq(field.bytes, s.outlet),
+            _ => {}
+        }
+    }
+    if is_outlet { s.is_outlet_open = is_open }
 }
 
 /// Hands on a message if it's new, of our topic and not too long.

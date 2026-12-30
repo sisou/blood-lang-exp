@@ -29,6 +29,7 @@ priv fn check_ended(mut l: Line, why: Why) {
     assert (try l.peer.receive("more", l.now, sample_heads(), mut events)) == .Err(why)
     assert (try l.peer.tick(l.now)) == .Err(why)
     l.peer.ask(1, .Head, l.now)
+    assert !l.peer.publish("a transaction")
     let out: Vec<u8> = []
     l.peer.take_output(mut out)
     assert out.is_empty() && events.is_empty()
@@ -220,7 +221,7 @@ test "the keys can be wiped at any time" {
 
 /// Something that a node could send on a stream, or nearly.
 priv fn some_bytes(mut random: std.rand.Rng) -> Vec<u8> {
-    let bytes: Vec<u8> = match random.below(12) {
+    let bytes: Vec<u8> = match random.below(14) {
         0 => albatross_light.multistream.opening(SERVED[random.below(SERVED.len())])
         1 => std.bytes.of_str("\x13/multistream/1.0.0\n\x03na\n")
         2 => unhex(albatross_light.testkit.HANDSHAKE)
@@ -230,6 +231,7 @@ priv fn some_bytes(mut random: std.rand.Rng) -> Vec<u8> {
         6 => framed(all([[0, 7], Vec.filled(96, 8)]))
         7 => unhex("141a1222100a0c626c6f636b2d686561646572183c")
         8 => Vec.filled(random.below(3000), random.below(256).to_u8())
+        9 | 10 => if random.below(3) == 0 { stops_to_take() } else { starts_to_take() }
         _ => Vec.from_fn(random.below(40), { _ => random.below(256).to_u8() })
     }
     // Often in one piece with something else, sometimes cut or changed.
@@ -255,9 +257,16 @@ priv fn act(mut l: Line, mut random: std.rand.Rng) {
 
 test "no node brings the peer down or fills it up" (seed: u64) {
     let random = std.rand.seeded(seed)
-    let (ends, answered): (u64, u64) = (0, 0)
+    let (ends, answered, published): (u64, u64, u64) = (0, 0, 0)
     for _ in 0..40u64 {
-        let l = if random.below(4) == 0 { begun(std.u64.MAX)? } else { joined(std.u64.MAX)? }
+        let takes = random.below(2) == 0
+        let l = if takes {
+            taking(std.u64.MAX)?
+        } else if random.below(2) == 0 {
+            joined(std.u64.MAX)?
+        } else {
+            begun(std.u64.MAX)?
+        }
         l.step = 1 + random.below(4000)
         let was_joined = is_joined(l.peer)
         let open: Set<str> = Set.new()
@@ -272,12 +281,20 @@ test "no node brings the peer down or fills it up" (seed: u64) {
                 l.peer.forget(number)
                 open.remove("$number")
             }
+            if random.below(4) == 0 && l.peer.publish(Vec.filled<u8>(random.below(5000), 3)) {
+                assert takes
+                published += 1
+            }
             let result = if random.below(10) == 0 { try l.wait(l.now + random.below(20 * SECOND)) } else { try l.run() }
             for event in l.take_events() {
                 if event.ends_with("contacts") || event.starts_with("block") { continue }
                 if event.starts_with("joined") {
                     assert !was_joined
                     was_joined = true
+                } else if event.starts_with("takes") {
+                    // Each time it's something new.
+                    assert was_joined && takes != (event == "takes transactions")
+                    takes = !takes
                 } else {
                     // Each request has one end.
                     assert open.remove(event.split(":")[0])
@@ -292,9 +309,10 @@ test "no node brings the peer down or fills it up" (seed: u64) {
             assert l.peer.inbound.len() <= MAX_INBOUND
             assert l.peer.outbound.count({ s => s.purpose is .Request { .. } }) == open.len()
             assert l.peer.outbound.len() <= open.len() + 2
+            assert l.peer.session.unsent(l.peer.gossip_stream) <= 65536 + 3500
             assert l.peer.closing.all({ c => c.until > l.now - STREAM_TIME })
             for s in l.peer.inbound { if s.use_of is .Ping { assert l.peer.session.unsent(s.stream) <= MAX_ECHO } }
         }
     }
-    assert ends > 0 && answered > 0
+    assert ends > 0 && answered > 0 && published > 0
 }

@@ -57,7 +57,14 @@ pub fn NetworkId.name(network: NetworkId) -> str {
     }
 }
 
-priv fn read_network(mut r: std.bytes.Reader) -> NetworkId fails { DecodeError } {
+/// Whether the network runs this protocol. The others are those of the chains before it.
+/// = `NetworkId::is_albatross`
+pub fn NetworkId.is_albatross(network: NetworkId) -> bool {
+    network is .TestAlbatross | .DevAlbatross | .UnitAlbatross | .MainAlbatross
+}
+
+/// A network, by its byte.
+pub fn read_network(mut r: std.bytes.Reader) -> NetworkId fails { DecodeError } {
     let .Some(network) = NetworkId.from_u8(read_u8(mut r)?) else { fail .UnknownNetwork }
     network
 }

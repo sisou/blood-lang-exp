@@ -1,8 +1,20 @@
 /// What nodes tell of themselves and of others. See `network-libp2p/src/discovery/peer_contacts.rs`.
 namespace albatross_light.messages
 
-/// The service of nodes that can prove what is in an account. Those are the nodes that light clients need.
-priv const ACCOUNTS_PROOF: u32 = 8
+// What nodes can offer to others, as the bits of a number. = `Services` in `network-interface/src/peer_info.rs`
+
+/// The latest blocks with all that is in them.
+pub const FULL_BLOCKS: u32 = 1
+/// All transactions since the first block.
+pub const HISTORY: u32 = 2
+/// Proofs of what is in an account. Those are the nodes that light clients need.
+pub const ACCOUNTS_PROOF: u32 = 8
+/// The transactions that wait for a block.
+pub const MEMPOOL: u32 = 32
+/// Finding transactions by their hash or address.
+pub const TRANSACTION_INDEX: u32 = 64
+/// Transactions from before the first block, of the chain that this one took the place of.
+pub const PRE_GENESIS_TRANSACTIONS: u32 = 256
 
 /// The most addresses of a node.
 priv const MAX_ADDRESSES: u64 = 15
@@ -19,6 +31,8 @@ pub struct Contact {
     /// Where it claims to listen for WebSocket connections: up to 15 addresses. Other kinds are left out, so
     /// there may be none.
     pub addresses: Vec<albatross_light.transport.Address>
+    /// What it offers, see `ACCOUNTS_PROOF` and the others. Unknown bits can be set as well.
+    pub services: u32
     /// When it signed this, in seconds since 1970 by its own clock.
     pub timestamp: u64
 }
@@ -34,8 +48,7 @@ priv fn read_contact(mut r: std.bytes.Reader) -> Option<Contact> fails { albatro
         if albatross_light.transport.Address.from_bytes(address) is .Some(known) { addresses.push(known) }
     }
     let id = albatross_light.noise.PeerId { key: albatross_light.block.read_hash(mut r)? }
-    // Bits for what it offers.
-    let _ = albatross_light.block.read_u32(mut r)?
+    let services = albatross_light.block.read_u32(mut r)?
     if albatross_light.block.read_option(mut r)? {
         // The address of its validator, and the validator's signature.
         if r.skip(20) is .None { fail .UnexpectedEnd }
@@ -45,7 +58,7 @@ priv fn read_contact(mut r: std.bytes.Reader) -> Option<Contact> fails { albatro
     let end = r.pos()
     let signature = read_byte_vec(mut r)?
     if count > MAX_ADDRESSES || !is_signed(id, CONTACT_TAG, r.view_of()[start..end], signature) { return .None }
-    .Some(Contact { id, addresses, timestamp })
+    .Some(Contact { id, addresses, services, timestamp })
 }
 
 /// Appends our own contact. We can't be reached and offer nothing.

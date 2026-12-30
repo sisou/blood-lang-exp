@@ -58,12 +58,30 @@ test "recorded rejections of version 2 replay" {
     }
 }
 
+// The chain whose history is in `history.json`.
+@timeout(ms: 120_000)
+test "recorded chain with transactions replays" {
+    provide { std.sys.SystemFs } {
+        let done = replay("history")?
+        assert done == Replayed { pushes: 81, undecodable: 0, events: 93, resets: 0, queries: 0 }
+    }
+}
+
 // The other chains have four or five validators. Here 64 sign, so that the votes are sums of many keys.
 @timeout(ms: 120_000)
 test "recorded votes of many validators replay" {
     provide { std.sys.SystemFs } {
         let done = replay("many_validators")?
         assert done == Replayed { pushes: 8, undecodable: 0, events: 9, resets: 0, queries: 387 }
+    }
+}
+
+// Here the state roots are those of real accounts, for the tests of proofs.
+@timeout(ms: 120_000)
+test "recorded blocks with accounts replay" {
+    provide { std.sys.SystemFs } {
+        let done = replay("accounts")?
+        assert done == Replayed { pushes: 35, undecodable: 0, events: 36, resets: 0, queries: 0 }
     }
 }
 

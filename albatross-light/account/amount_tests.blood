@@ -1,0 +1,25 @@
+namespace albatross_light.account
+
+test "amounts are written as upstream writes them" {
+    for (luna, text) in [
+        (0u64, "0"), (1, "0.00001"), (10, "0.00010"), (99_999, "0.99999"), (100_000, "1"), (100_001, "1.00001"),
+        (150_000, "1.50000"), (123_456_789, "1234.56789"), (2_100_000_000_000_000, "21000000000"),
+        (MAX_AMOUNT, "90071992547.40991"),
+    ] {
+        assert amount_text(luna) == text
+        assert (try parse_amount(text)) == .Ok(luna)
+    }
+}
+
+test "amounts are read with up to five decimal places" {
+    for (text, luna) in [("1.0", 100_000u64), ("1.5", 150_000), ("1.50", 150_000), ("0.12345", 12_345), ("007", 700_000)] {
+        assert (try parse_amount(text)) == .Ok(luna)
+    }
+}
+
+test "other texts are no amounts" {
+    for text in [
+        "", ".", "1.", ".5", "-1", "+1", " 1", "1 ", "1.2.3", "1,5", "1,000.5", "1e3", "0x10", "NIM", "0.000001", "0.123450",
+        "90071992547.40992", "90071992548", "9007199254740992", "18446744073709551617", "184467440737095516160000", "١",
+    ] { assert (try parse_amount(text)) == .Err(BadAmount {}) }
+}

@@ -83,6 +83,7 @@ test "the handshake goes like between upstream's nodes" {
             let end = std.num.min(at + piece, sent.len())
             assert d.receive(sent[at..end], 0, mut reply)?.is_empty()
             assert (d.stage is .Handshake) == (end < first)
+            assert d.services() == (if end < sent.len() { 0 } else { 11 })
             at = end
         }
         assert d.joined()
@@ -99,7 +100,7 @@ test "the contacts of other nodes are handed on" {
         address("/ip4/203.0.113.7/tcp/8443/ws"), address("/ip6/2001:db8::1/tcp/8443/ws"),
         address("/dns4/seed1.example.com/tcp/443/wss"),
     ]
-    assert contacts[0].timestamp == 1_750_000_000
+    assert contacts[0].services == 35 && contacts[0].timestamp == 1_750_000_000
 }
 
 test "contacts of other nodes that aren't sound are skipped" {
@@ -146,7 +147,25 @@ test "a contact can name a validator" {
         let rest = unhex("ffffffff0f 01 ${"07".repeat(20)} $signature ffffffffffffffffff01")?
         let contacts = outcome(halfway(), acknowledgement([signed_contact(we, [], rest)]))?
         assert contacts.len() == 1
-        assert contacts[0].timestamp == std.u64.MAX
+        assert contacts[0].services == std.u32.MAX && contacts[0].timestamp == std.u64.MAX
+    }
+}
+
+test "what the node offers is what its own contact says" {
+    let other = unhex(albatross_light.testkit.CONTACT)?
+    for (services, bytes) in [(0u32, "00"), (507, "fb03"), (std.u32.MAX, "ffffffff0f")] {
+        let message: Vec<u8> = [1]
+        message.push_bytes(signed_contact(node(), [], unhex("$bytes 00 01")?))
+        push_signature(mut message, node(), NONCE_TAG, [0x2a; 32])
+        message.push_bytes([0, 1])
+        message.push_bytes(other)
+        let d = halfway()
+        let reply: Vec<u8> = []
+        assert d.receive(framed(message), 0, mut reply)?[0].services == 35
+        assert d.services() == services
+        // What it says about others later doesn't change that.
+        assert d.receive(update([other.clone()]), MIN_INTERVAL, mut reply)?.len() == 1
+        assert d.services() == services
     }
 }
 

@@ -3,6 +3,9 @@
 //! It uses upstream's network layer, but none of the code that decides what to believe: whatever
 //! peers send is kept as it is, in an order in which a client can take it.
 
+// Upstream has its own functions for tasks and timers, which also work in browsers. This never runs there.
+#![allow(clippy::disallowed_methods)]
+
 use std::{collections::HashSet, num::NonZeroU8, sync::Arc, time::Duration};
 
 use futures::{future::join_all, stream, StreamExt, TryStreamExt};
@@ -133,7 +136,7 @@ impl Collector {
         while let Some(sent) = blocks.try_next().await? {
             self.known.insert(sent.block.hash());
             self.sent.push(sent);
-            if self.sent.len() % 50 == 0 || self.sent.len() == total {
+            if self.sent.len().is_multiple_of(50) || self.sent.len() == total {
                 eprintln!("  {} of {total}", self.sent.len());
             }
         }

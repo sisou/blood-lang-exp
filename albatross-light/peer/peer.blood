@@ -25,8 +25,9 @@ pub struct Setup {
 
 /// What the node did. `Joined` comes before all others.
 pub enum Event {
-    /// The handshakes are done.
-    Joined(albatross_light.noise.PeerId)
+    /// The handshakes are done. `services` is what the node offers, see `albatross_light.messages.ACCOUNTS_PROOF` and
+    /// the others.
+    Joined { id: albatross_light.noise.PeerId, services: u32 }
     /// It announced a block. Nothing about it has been checked.
     Announced(albatross_light.block.Block)
     /// It answered the request with this number. Whether the answer is right hasn't been checked.
@@ -35,6 +36,8 @@ pub enum Event {
     Failed { request: u64, failure: albatross_light.messages.Failure }
     /// It told us of other nodes. Each of them has signed what is said about it.
     Contacts(Vec<albatross_light.messages.Contact>)
+    /// Whether it takes transactions from now on. It doesn't as long as this hasn't come. See `Peer.publish`.
+    Takes(bool)
 }
 
 /// Why the connection has to end.
@@ -72,6 +75,9 @@ priv const TOPIC: str = "block-header"
 /// The longest message there: an election block with a validator for each slot. = `BlockHeaderMessage::MAX_SIZE`
 priv const MAX_ANNOUNCEMENT: u64 = 177_253
 
+/// The topic for transactions between accounts. = `TransactionTopic`
+priv const TRANSACTIONS: str = "regular-transaction"
+
 /// The connection to one node.
 ///
 /// What it holds is limited, whatever the node sends: for each of 32 streams a request of 20 KB, one RPC of
@@ -104,6 +110,10 @@ pub struct Peer {
     priv gossip_stream: u32
     /// How many streams for gossip we have opened so far.
     priv gossip_streams: u64
+    /// Whether the node has agreed to the present one.
+    priv is_gossip_agreed: bool
+    /// Whether the caller was last told that the node takes transactions.
+    priv takes: bool
 
     /// When the handshakes have to be done.
     priv setup_until: u64
@@ -130,10 +140,12 @@ pub fn Peer.open(setup: Setup, now: u64) -> Peer {
         address: setup.address.clone()
         discovery: []
         discovery_stream: 0
-        subscription: albatross_light.gossipsub.Subscription.new(TOPIC, MAX_ANNOUNCEMENT)
+        subscription: albatross_light.gossipsub.Subscription.new(TOPIC, MAX_ANNOUNCEMENT, TRANSACTIONS)
         gossip_protocol: .None
         gossip_stream: 0
         gossip_streams: 0
+        is_gossip_agreed: false
+        takes: false
         setup_until: now + SETUP_TIME
         heard_at: now
         asked_at: now
@@ -172,6 +184,11 @@ priv fn Peer.read(
             .Finished { stream } | .Reset { stream } => end_stream(mut p, stream, mut events)?,
         }
     }
+    let takes = p.is_gossip_agreed && p.subscription.takes()
+    if takes != p.takes {
+        p.takes = takes
+        events.push(.Takes(takes))
+    }
     if split is .Err(violation) { fail .Streams(violation) }
     if decrypted is .Err(error) { fail .Channel(error) }
 }
@@ -195,6 +212,22 @@ pub fn Peer.forget(mut p: Peer, request: u64) {
         p.session.reset(p.outbound[i].stream)
         let _ = p.outbound.try_remove(i)
     }
+}
+
+/// Hands the node a signed transaction, which it passes on to the others if it finds nothing wrong with it. Returns
+/// whether it is on its way. The node never answers, so there is no more to be known from it.
+///
+/// This only works between `Takes(true)` and `Takes(false)`. Otherwise nothing is sent, and nothing is kept for
+/// later. The same happens if too much of what we sent before is still waiting for the node.
+///
+/// `Takes(false)` can also mean that the node gave up our stream for gossip. What was sent last may be lost then, so
+/// it should be sent again after the next `Takes(true)`. That does no harm: nodes ignore what they know already.
+pub fn Peer.publish(mut p: Peer, transaction: [u8]) -> bool {
+    if p.failure is .Some(_) || !p.takes { return false }
+    let rpc = p.subscription.publish(transaction)
+    if p.session.unsent(p.gossip_stream) + rpc.len() > MAX_GOSSIP_UNSENT { return false }
+    p.session.send(p.gossip_stream, rpc)
+    true
 }
 
 /// When to stop waiting for a sign of the node.

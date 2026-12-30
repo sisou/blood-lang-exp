@@ -1,6 +1,7 @@
 namespace albatross_light.gossipsub
 
 priv const TOPIC: str = "block-header"
+priv const OUTLET: str = "regular-transaction"
 priv const MAX_MESSAGE: u64 = 1000
 /// When the tests start.
 priv const START: u64 = 5000 * SECOND
@@ -19,7 +20,7 @@ priv fn Subscription.read(mut s: Subscription, bytes: [u8], now: u64) -> Outcome
     out
 }
 
-priv fn subscribed() -> Subscription { Subscription.new(TOPIC, MAX_MESSAGE) }
+priv fn subscribed() -> Subscription { Subscription.new(TOPIC, MAX_MESSAGE, OUTLET) }
 
 /// A field whose value is made of the given parts.
 priv fn field(key: u64, parts: Vec<Vec<u8>>) -> Vec<u8> {
@@ -86,6 +87,12 @@ priv fn iwant(ids: Vec<Vec<u8>>) -> Vec<u8> {
     rpc([control(CONTROL_IWANT, [field(IWANT_ID, [id.clone()]) for id in ids])])
 }
 
+/// A node's subscription to a topic, or the end of it, without its length.
+priv fn announced(topic: str, subscribes: bool) -> Vec<u8> {
+    let start = number(SUBSCRIPTION_SUBSCRIBE, if subscribes { 1 } else { 0 })
+    field(RPC_SUBSCRIPTION, [start, field(SUBSCRIPTION_TOPIC, [text(topic)])])
+}
+
 priv fn prune(backoff: u64) -> Vec<u8> {
     rpc([control(CONTROL_PRUNE, [our(PRUNE_TOPIC), number(PRUNE_BACKOFF, backoff)])])
 }
@@ -130,6 +137,7 @@ test "a recorded stream reads the same however it is cut" {
         assert whole.reply == iwant(missing)
         assert std.enc.hex_str(whole.reply[..7]) == "481a4612440a20"
         assert s.next_tick() == .Some(START + 62 * SECOND)
+        assert s.takes()
 
         for step in 1..=stream.len() {
             let s = subscribed()
@@ -144,6 +152,7 @@ test "a recorded stream reads the same however it is cut" {
             assert messages == whole.messages
             assert reply == whole.reply
             assert s.next_tick() == .Some(START + 62 * SECOND)
+            assert s.takes()
             assert s.held.is_empty() && s.left == 0
         }
     }
@@ -258,7 +267,7 @@ test "unknown fields and known ones of another type are passed over" {
 }
 
 test "bytes that aren't an RPC are a violation" {
-    for hex in ["03ffffff", "0112", "021205", "03120112", "031a010a", "051a031a010a", "051a0322010a"] {
+    for hex in ["03ffffff", "0112", "021205", "03120112", "031a010a", "051a031a010a", "051a0322010a", "030a0108"] {
         let s = subscribed()
         assert s.read(std.enc.hex_decode_vec(hex)?, START).violation == .Some(.BadRpc)
     }
@@ -430,4 +439,107 @@ test "a greeting doesn't ask for a place in the mesh too early" {
     assert s.next_tick() == .Some(START + 62 * SECOND)
     assert s.greeting(START + 62 * SECOND).len() == 37
     assert s.next_tick() == .None
+}
+
+test "a node says when it starts and stops to take what we publish" {
+    let s = subscribed()
+    assert !s.takes()
+    // Each of these is one RPC. The last change in it counts.
+    let steps: Vec<Vec<bool>> = [[true], [true], [false], [false], [true, false], [false, true]]
+    for changes in steps {
+        assert s.read(rpc([announced(OUTLET, change) for change in changes]), START).violation == .None
+        assert s.takes() == changes[changes.len() - 1]
+    }
+    // A new stream doesn't mean that this has changed.
+    let _ = s.read(b"\x02\x0a", START)
+    s.restart()
+    assert s.takes()
+    assert s.read(rpc([announced(OUTLET, false)]), START).violation == .None && !s.takes()
+}
+
+test "subscriptions to other topics don't count" {
+    let s = subscribed()
+    for topic in [TOPIC, "control-transaction", "regular-transactions", "regular-transactio", ""] {
+        let _ = s.read(rpc([announced(topic, true)]), START)
+        assert !s.takes()
+    }
+    let _ = s.read(rpc([announced(OUTLET, true)]), START)
+    for topic in [TOPIC, "control-transaction", ""] {
+        let _ = s.read(rpc([announced(topic, false)]), START)
+        assert s.takes()
+    }
+}
+
+test "the fields of a subscription can come in any order, repeated, or not at all" {
+    let ours = field(SUBSCRIPTION_TOPIC, [text(OUTLET)])
+    let other = field(SUBSCRIPTION_TOPIC, [text(TOPIC)])
+    let (start, end) = (number(SUBSCRIPTION_SUBSCRIBE, 1), number(SUBSCRIPTION_SUBSCRIBE, 0))
+    // Nodes add two numbers that say that they don't send parts of messages.
+    let extra: Vec<u8> = b"\x18\x00\x20\x00".to_vec()
+    let cases: Vec<(Vec<Vec<u8>>, bool, bool)> = [
+        // What the node says, and whether it takes messages then, if it didn't before and if it did.
+        ([start.clone(), ours.clone(), extra.clone()], true, true)
+        ([extra, ours.clone(), start.clone()], true, true)
+        ([number(SUBSCRIPTION_SUBSCRIBE, 1 << 40), ours.clone()], true, true)
+        ([ours.clone(), end.clone(), start.clone()], true, true)
+        ([other.clone(), start.clone(), ours.clone()], true, true)
+        ([start.clone(), ours.clone(), end], false, false)
+        ([ours.clone()], false, false)
+        ([start.clone(), ours, other], false, true)
+        ([start.clone()], false, true)
+        ([], false, true)
+    ]
+    for (parts, from_closed, from_open) in cases {
+        let said = rpc([field(RPC_SUBSCRIPTION, parts)])
+        for (before, after) in [(false, from_closed), (true, from_open)] {
+            let s = subscribed()
+            let _ = s.read(rpc([announced(OUTLET, before)]), START)
+            assert s.read(said, START).violation == .None
+            assert s.takes() == after
+        }
+    }
+}
+
+test "a subscription that is cut is refused and has no effect" {
+    let whole = number(SUBSCRIPTION_SUBSCRIBE, 1)
+    whole.push_bytes(field(SUBSCRIPTION_TOPIC, [text(OUTLET)]))
+    for to in 0..=whole.len() {
+        let s = subscribed()
+        let out = s.read(rpc([field(RPC_SUBSCRIPTION, [whole[..to].to_vec()])]), START)
+        assert out.violation.is_none() == (to == 0 || to == 2 || to == whole.len())
+        assert s.takes() == (to == whole.len())
+    }
+}
+
+test "messages are published like others that nodes have accepted" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("sending.json")?
+        let cases = std.json.Cursor.new(raw).field("messages")?
+        let (with_author, without): (u64, u64) = (0, 0)
+        while cases.next_elem()? is .Some(c) {
+            let transaction = std.enc.hex_decode_vec(c.field("transaction")?.as_str()?)?
+            let recorded = std.enc.hex_decode_vec(c.field("rpc")?.as_str()?)?
+            let reader = Subscription.new(OUTLET, MAX_MESSAGE, TOPIC)
+            let out = reader.read(recorded, START)
+            assert out.violation == .None && out.messages.len() == 1 && out.messages[0] == transaction
+            // Upstream's clients name themselves as the author.
+            if c.field("note")?.as_str()?.starts_with("without from and seqno") {
+                assert subscribed().publish(transaction) == recorded
+                without += 1
+            } else {
+                assert subscribed().publish(transaction).len() == recorded.len() - 50
+                with_author += 1
+            }
+        }
+        assert (with_author, without) == (2, 2)
+    }
+}
+
+test "what is published can be read" {
+    for len in [0u64, 1, 139, 230, 16_384, 200_000] {
+        let data = Vec.filled<u8>(len, 0x5a)
+        let s = Subscription.new(OUTLET, 200_000, TOPIC)
+        let out = s.read(subscribed().publish(data), START)
+        assert out == Outcome { messages: [data], reply: [], violation: .None }
+    }
 }

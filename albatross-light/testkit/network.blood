@@ -47,8 +47,25 @@ pub fn found_network(first: u32, head: u32, last: u32, nodes: u8)
     needs { std.sys.Fs, Town, std.sim.ClockCtrl }
     fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
 {
-    let blocks = load_blocks("long_chain", first)?
-    let height = (head - first).to_u64()
+    found_chain("long_chain", first, head, last, nodes)?
+}
+
+/// The same for `fixtures/chain_NAME.json`. If there are two blocks with the same number, one after the other, the
+/// network only has the second.
+pub fn found_chain(name: str, first: u32, head: u32, last: u32, nodes: u8)
+    needs { std.sys.Fs, Town, std.sim.ClockCtrl }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
+{
+    let given = load_blocks(name, first)?
+    let blocks: Vec<albatross_light.block.Block> = []
+    for block in move given {
+        let count = blocks.len()
+        if count > 0 && blocks[count - 1].block_number() == block.block_number() { blocks.truncate(count - 1) }
+        blocks.push(block)
+    }
+    let place = blocks.find_index({ block => block.block_number() == head })
+    assert place is .Some(_)
+    let height = place ?? 0
     std.sim.ClockCtrl.set_wall_base(blocks[height].timestamp().to_i64() * 1_000_000)
     Town.change { mut w =>
         w.hosts = [Host.new(n, blocks[0].hash()) for n in 1..nodes + 1]

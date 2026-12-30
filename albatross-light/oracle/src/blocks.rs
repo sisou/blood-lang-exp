@@ -146,7 +146,7 @@ pub fn fixtures() -> Value {
                 _ => bytes.extend([0, 1, 2]),
             }
             let case = match Block::deserialize_take(&bytes) {
-                // Bodies of micro blocks are out of scope: light clients never request them.
+                // `bodies.rs` damages the bodies of micro blocks.
                 Ok((Block::Micro(m), _)) if m.body.is_some() => continue,
                 Ok((block, rest)) => {
                     let used = bytes.len() - rest.len();

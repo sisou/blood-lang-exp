@@ -1,0 +1,237 @@
+/// Transactions: what they say, how they are read and hashed, the signing of transfers, and the bodies of blocks,
+/// which is where transactions are. See `primitives/transaction/src/lib.rs`.
+namespace albatross_light.transaction
+
+/// The hash that names a transaction. It doesn't cover the signature, so a transaction can be in a block with other
+/// bytes than those that were sent. Compare transactions by their hashes and never by their bytes.
+@derive(Copy, Eq)
+pub struct TransactionHash { pub bytes: [u8; 32] }
+
+impl std.Hash for TransactionHash {
+    fn hash(v: Self) -> u64 { std.slice.hash(v.bytes) }
+}
+
+impl std.Show for TransactionHash {
+    fn show(x: Self, mut s: str) { std.enc.push_hex(mut s, x.bytes, 32) }
+}
+
+/// Lowercase hex, as wallets and nodes show it.
+pub fn TransactionHash.to_hex(hash: TransactionHash) -> str { std.enc.hex_str(hash.bytes) }
+
+/// The text is no hash: it isn't 64 hexadecimal digits.
+@derive(Copy, Eq, Show)
+pub struct BadHash {}
+
+/// Reads a hash from its 64 hexadecimal digits, small or capital.
+pub fn TransactionHash.parse(text: str) -> TransactionHash fails { BadHash } {
+    if text.len() != 64 { fail BadHash {} }
+    let hash = TransactionHash { bytes: [0; 32] }
+    let _ = std.enc.hex_decode(text, mut hash.bytes) catch { _ => fail BadHash {} }
+    hash
+}
+
+/// The flag of a transaction that makes a contract, whose address is its recipient.
+/// = `TransactionFlags::CONTRACT_CREATION`
+priv const CREATES_CONTRACT: u8 = 1
+/// The flag of a transaction that only tells a contract something and moves no coins.
+/// = `TransactionFlags::SIGNALING`
+priv const SIGNALS: u8 = 2
+
+/// A transaction of any kind. The proof that the sender wants it, usually a signature, is left out: the validators have
+/// checked it for every transaction in a block.
+@derive(Eq)
+pub struct Transaction {
+    pub sender: albatross_light.account.Address
+    pub sender_type: albatross_light.account.AccountType
+    /// At most one byte. Only the staking contract has a use for it.
+    pub sender_data: Vec<u8>
+    pub recipient: albatross_light.account.Address
+    pub recipient_type: albatross_light.account.AccountType
+    /// The message, if the recipient is a basic account. Contracts are told here what to do.
+    pub recipient_data: Vec<u8>
+    /// In luna.
+    pub value: u64
+    /// In luna. The sender pays it on top of the value.
+    pub fee: u64
+    /// Together with the network's rules this says which blocks can have the transaction, see `last_block`.
+    pub validity_start: u32
+    pub network: albatross_light.block.NetworkId
+    /// What `creates_contract` and `is_signaling` tell. No other bits are set.
+    pub flags: u8
+}
+
+/// Whether the transaction makes a contract.
+pub fn Transaction.creates_contract(t: Transaction) -> bool { t.flags & CREATES_CONTRACT != 0 }
+
+/// Whether the transaction only tells a contract something and moves no coins.
+pub fn Transaction.is_signaling(t: Transaction) -> bool { t.flags & SIGNALS != 0 }
+
+/// The transaction's hash, by which everybody knows it. Whether it succeeded doesn't matter, and neither does the
+/// form in which it was sent.
+pub fn Transaction.hash(t: Transaction) -> TransactionHash {
+    TransactionHash { bytes: albatross_light.block.blake2b_256(content(t)) }
+}
+
+/// How many bytes `content` has besides the data.
+priv const CONTENT_SIZE: u64 = 67
+
+/// The bytes that are hashed, and that the sender signs. = `SerializeContent for Transaction`
+priv fn content(t: Transaction) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(CONTENT_SIZE + t.recipient_data.len() + t.sender_data.len())
+    out.push_u16_be(t.recipient_data.len().to_u16())
+    out.push_bytes(t.recipient_data)
+    out.push_bytes(t.sender.bytes)
+    out.push(t.sender_type.to_u8())
+    out.push_bytes(t.recipient.bytes)
+    out.push(t.recipient_type.to_u8())
+    out.push_u64_be(t.value)
+    out.push_u64_be(t.fee)
+    out.push_u32_be(t.validity_start)
+    out.push(t.network.to_u8())
+    out.push(t.flags)
+    // The networks from before this protocol knew no such data.
+    if t.network.is_albatross() {
+        albatross_light.block.push_varint(mut out, t.sender_data.len())
+        out.push_bytes(t.sender_data)
+    }
+    out
+}
+
+/// Reads a transaction in either of its two forms.
+pub fn Transaction.decode(mut r: std.bytes.Reader) -> Transaction fails { albatross_light.block.DecodeError } {
+    match albatross_light.block.read_variant(mut r, 2)? {
+        0 => read_basic(mut r)?,
+        _ => read_extended(mut r)?,
+    }
+}
+
+/// The size of the smallest transaction, one in the extended form without any data and proof.
+priv const MIN_SIZE: u64 = 68
+
+/// The bit that tells that a signature comes with what a browser signed around the transaction.
+/// = `SignatureProofFlags::WEBAUTHN_FIELDS`
+priv const WEBAUTHN: u8 = 0x10
+
+/// The form for transfers without a message that one key has signed. The sender isn't named: it's the address of the
+/// key. = `BasicTransactionVisitor`
+priv fn read_basic(mut r: std.bytes.Reader) -> Transaction fails { albatross_light.block.DecodeError } {
+    let proof = albatross_light.block.read_u8(mut r)?
+    // The lower half is the kind of key. Of the upper half only one bit has a meaning, and the others are ignored.
+    let is_es256 = match proof & 0x0f {
+        0 => false,
+        1 => true,
+        _ => fail .BadVariant,
+    }
+    let key = take(mut r, if is_es256 { 33 } else { 32 })?
+    // A point in one of the three short forms of SEC 1. Nobody checks before the signature whether it's on the curve.
+    if is_es256 && key[0] != 2 && key[0] != 3 && key[0] != 5 { fail .BadSignature }
+    let t = Transaction {
+        sender: albatross_light.account.Address.of_key(key)
+        sender_type: .Basic
+        sender_data: []
+        recipient: read_address(mut r)?
+        recipient_type: .Basic
+        recipient_data: []
+        value: albatross_light.block.read_coin(mut r)?
+        fee: albatross_light.block.read_coin(mut r)?
+        validity_start: read_start(mut r)?
+        network: albatross_light.block.read_network(mut r)?
+        flags: 0
+    }
+    let signature = take(mut r, 64)?
+    if is_es256 && !(is_es256_scalar(signature[..32]) && is_es256_scalar(signature[32..])) { fail .BadSignature }
+    if proof & WEBAUTHN != 0 { skip_webauthn_fields(mut r)? }
+    t
+}
+
+/// The form for everything else. = `ExtendedTransactionVisitor`
+priv fn read_extended(mut r: std.bytes.Reader) -> Transaction fails { albatross_light.block.DecodeError } {
+    // Fields are read in the order in which they are written here.
+    let t = Transaction {
+        sender: read_address(mut r)?
+        sender_type: read_account_type(mut r)?
+        sender_data: read_data(mut r, MAX_SENDER_DATA)?
+        recipient: read_address(mut r)?
+        recipient_type: read_account_type(mut r)?
+        recipient_data: read_data(mut r, MAX_RECIPIENT_DATA)?
+        value: albatross_light.block.read_coin(mut r)?
+        fee: albatross_light.block.read_coin(mut r)?
+        validity_start: read_start(mut r)?
+        network: albatross_light.block.read_network(mut r)?
+        flags: albatross_light.block.read_u8(mut r)?
+    }
+    if t.flags & ~(CREATES_CONTRACT | SIGNALS) != 0 { fail .BadFlags }
+    // The proof can have any form here, even a wrong one.
+    let _ = take_counted(mut r)?
+    t
+}
+
+/// = `Policy::MAX_TX_SENDER_DATA_SIZE`
+priv const MAX_SENDER_DATA: u64 = 1
+/// = `Policy::MAX_TX_RECIPIENT_DATA_SIZE`
+priv const MAX_RECIPIENT_DATA: u64 = 2112
+
+priv fn read_data(mut r: std.bytes.Reader, most: u64) -> Vec<u8> fails { albatross_light.block.DecodeError } {
+    let data = take_counted(mut r)?
+    if data.len() > most { fail .DataTooLong }
+    data.to_vec()
+}
+
+priv fn read_address(mut r: std.bytes.Reader) -> albatross_light.account.Address
+    fails { albatross_light.block.DecodeError }
+{
+    let address = albatross_light.account.Address { bytes: [0; 20] }
+    albatross_light.block.read_bytes(mut r, mut address.bytes)?
+    address
+}
+
+priv fn read_account_type(mut r: std.bytes.Reader) -> albatross_light.account.AccountType
+    fails { albatross_light.block.DecodeError }
+{
+    let index = albatross_light.block.read_variant(mut r, 4)?
+    let .Some(kind) = albatross_light.account.AccountType.of(index.to_u8()) else { fail .BadVariant }
+    kind
+}
+
+/// The only number of a block that is neither a varint nor an amount.
+priv fn read_start(mut r: std.bytes.Reader) -> u32 fails { albatross_light.block.DecodeError } {
+    let .Some(start) = r.u32_be() else { fail .UnexpectedEnd }
+    start
+}
+
+/// What has to be known to check a signature that a browser made. = `WebauthnExtraFields`
+priv fn skip_webauthn_fields(mut r: std.bytes.Reader) fails { albatross_light.block.DecodeError } {
+    // The page's address.
+    skip_text(mut r)?
+    // Whether there was a word about other pages.
+    if albatross_light.block.read_u8(mut r)? > 1 { fail .BadVariant }
+    // Further parts of what was signed.
+    skip_text(mut r)?
+    let _ = take_counted(mut r)?
+}
+
+priv fn skip_text(mut r: std.bytes.Reader) fails { albatross_light.block.DecodeError } {
+    if !std.bytes.is_valid_utf8(take_counted(mut r)?) { fail .BadText }
+}
+
+priv fn take(mut r: std.bytes.Reader, count: u64) -> [u8] fails { albatross_light.block.DecodeError } {
+    let .Some(bytes) = r.take(count) else { fail .UnexpectedEnd }
+    bytes
+}
+
+/// Bytes that come after their number.
+priv fn take_counted(mut r: std.bytes.Reader) -> [u8] fails { albatross_light.block.DecodeError } {
+    let count = albatross_light.block.read_u64(mut r)?
+    take(mut r, count)?
+}
+
+/// The number of points of the curve P-256, big-endian.
+priv const ES256_ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7,
+    0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+]
+
+/// Whether these 32 bytes can be half of an ES256 signature: a number above 0 and below the order.
+priv fn is_es256_scalar(half: [u8]) -> bool {
+    half.any({ byte => byte != 0 }) && std.bytes.cmp(half, ES256_ORDER) == .Less
+}

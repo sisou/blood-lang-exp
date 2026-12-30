@@ -1,0 +1,126 @@
+/// Against keys, nodes and proofs that upstream's Rust code made, or refused.
+namespace albatross_light.trie
+
+test "accounts, stakes and validators have the same keys as upstream" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("accounts.json")?
+        let rows = std.json.Cursor.new(raw).field("addresses")?
+        let count: u64 = 0
+        while rows.next_elem()? is .Some(row) {
+            let address = albatross_light.account.Address { bytes: [0; 20] }
+            albatross_light.testkit.unhex_into(text_of(row, "address")?, mut address.bytes)?
+            assert Key.account(address) == key_of(text_of(row, "account")?)?
+            assert Key.staker(address) == key_of(text_of(row, "staker")?)?
+            assert Key.validator(address) == key_of(text_of(row, "validator")?)?
+            // What is left of a validator that was deleted.
+            assert in_staking_contract(2, address) == key_of(text_of(row, "tombstone")?)?
+            count += 1
+        }
+        assert count == 4
+    }
+}
+
+test "keys are read and written like upstream does" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("accounts.json")?
+        let rows = std.json.Cursor.new(raw).field("keys")?
+        let (written, good, bad): (u64, u64, u64) = (0, 0, 0)
+        while rows.next_elem()? is .Some(row) {
+            let bytes = bytes_of(row, "bytes")?
+            let r = std.bytes.Reader.new(bytes)
+            let read: Option<Key> = try read_key(mut r)
+            if row.opt_str("key")? is .Some(text) {
+                let key = key_of(text)?
+                assert read == .Some(key) && r.is_empty()
+                let out: Vec<u8> = []
+                key.push_to(mut out)
+                assert out == bytes
+                written += 1
+            } else {
+                std.test.assert_eq(text_of(row, "note")?, read.is_some(), row.field("ok")?.as_bool()?)
+                if read.is_some() { good += 1 } else { bad += 1 }
+            }
+        }
+        assert (written, good, bad) == (8, 1, 6)
+    }
+}
+
+test "nodes are read and hashed like upstream does" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("accounts.json")?
+        let rows = std.json.Cursor.new(raw).field("nodes")?
+        let count: u64 = 0
+        while rows.next_elem()? is .Some(row) {
+            let bytes = bytes_of(row, "bytes")?
+            let r = std.bytes.Reader.new(bytes)
+            let node = read_node(mut r)?
+            assert r.is_empty()
+            assert node.key == key_of(text_of(row, "key")?)?
+            assert std.enc.hex_str(node.hash) == text_of(row, "hash")?
+            assert node.hash == albatross_light.block.blake2b_256(bytes_of(row, "hashed")?)
+            let kind = match node.value {
+                .Missing => "none",
+                .Known(_) => if node.children.is_empty() { "leaf" } else { "hybrid" },
+                .Withheld => "hash",
+            }
+            assert kind == text_of(row, "value")?
+            let children = row.field("children")?
+            for child in node.children {
+                let .Some(described) = children.next_elem()? else { fail std.NotFound {} }
+                assert child.slot.to_u64() == described.index(0)?.as_u64()?
+                assert child.suffix == key_of(described.index(1)?.as_str()?)?
+                assert std.enc.hex_str(child.hash) == described.index(2)?.as_str()?
+            }
+            assert children.next_elem()? is .None
+            count += 1
+        }
+        assert count == 12
+    }
+}
+
+test "proofs show what is in the state and what isn't" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("accounts.json")?
+        let doc = std.json.Cursor.new(raw)
+        // Everything that there is in the two states that the proofs are about.
+        let entries: Map<str, Vec<u8>> = Map.new()
+        for (state, field) in [("accounts", "entries"), ("small", "small_entries")] {
+            let rows = doc.field(field)?
+            while rows.next_elem()? is .Some(row) {
+                entries.insert(name_in(state, key_of(text_of(row, "key")?)?), bytes_of(row, "bytes")?)
+            }
+        }
+        assert entries.len() == 68 + 8
+        let (good, bad): (u64, u64) = (0, 0)
+        for e in examples()? {
+            let proven = prove(e.proof, e.keys)
+            let outcome = match proven {
+                .Ok(p) => if p.root == e.root { "Ok" } else { "wrong hash" },
+                .Err(.Unreadable) => "undecodable",
+                // The value counts as a part of the way.
+                .Err(.Incomplete) => if e.walk.ends_with(" is missing") { e.walk.clone() } else { "incomplete" },
+                .Err(.WrongHash) => "wrong hash",
+                .Err(.Malformed) => "malformed",
+            }
+            std.test.assert_eq(e.note, outcome, e.walk)
+            if outcome != "Ok" {
+                assert e.upstream != "Ok" && e.values is .None
+                bad += 1
+                continue
+            }
+            let .Ok(p) = proven else { fail std.NotFound {} }
+            assert e.values is .Some(values) && p.values == values
+            assert p.values.len() == e.keys.len()
+            for i in 0..e.keys.len() { assert p.values[i] == entries.get_cloned(name_in(e.state, e.keys[i])) }
+            good += 1
+        }
+        assert (good, bad) == (40, 17)
+    }
+}
+
+/// A name for a key that tells the keys of different states apart.
+priv fn name_in(state: str, key: Key) -> str {
+    let encoded: Vec<u8> = []
+    key.push_to(mut encoded)
+    "$state ${std.enc.hex_str(encoded)}"
+}

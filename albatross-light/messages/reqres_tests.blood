@@ -63,23 +63,89 @@ priv fn sample_heads() -> Heads fails { std.Malformed } {
     }
 }
 
+/// A reward, as upstream writes it into the history, its hash, and its hash in the tree of the history.
+priv const REWARD: str = """
+    07 8802 c0fe82a7ae34 01 768b095754b8bbee5ce5808162bc33489400fc27 a5570f220b65a314b8ad147fdf4f72838fb87d72
+    00000000075bcd15
+    """
+priv const REWARD_HASH: str = "d94af4206301e55407aeb91acb472c99b53cbe4ff2ecfcb7c39332ef0376655a"
+priv const REWARD_LEAF: str = "b2e2a59dc27644b0d1977702ceaf6b408f4544986448560c24404f59f3b03e5a"
+
+priv fn transaction_of(text: str) -> albatross_light.transaction.TransactionHash fails { std.Malformed } {
+    albatross_light.transaction.TransactionHash { bytes: albatross_light.testkit.unhex_32(text)? }
+}
+
+/// The keys of the account, the stake and the validator of an address.
+priv fn keys_of(address: albatross_light.account.Address) -> Vec<albatross_light.trie.Key> {
+    [
+        albatross_light.trie.Key.account(address), albatross_light.trie.Key.staker(address),
+        albatross_light.trie.Key.validator(address),
+    ]
+}
+
+/// The block `MICRO`, but with other contents: `change` changes its header.
+priv fn micro_block(change: (mut albatross_light.block.MicroHeader) -> ()) -> albatross_light.block.Block
+    fails { std.Malformed, albatross_light.block.DecodeError }
+{
+    match albatross_light.block.Block.decode(unhex(MICRO_BLOCK)?)? {
+        .Micro(m) => {
+            let header = m.header().to_owned()
+            change(mut header)
+            .Micro(albatross_light.block.MicroBlock.new(header, m.justification.clone()))
+        }
+        block => block.clone(),
+    }
+}
+
+/// An answer to a request for a body. The block has this hash for it.
+priv fn answer_with_body(body: [u8], root: [u8; 32]) -> Vec<u8>
+    fails { std.Malformed, albatross_light.block.DecodeError }
+{
+    let answer: Vec<u8> = [0, 0]
+    answer.push_bytes(micro_block() { mut header => header.body_root = root }?.encode())
+    // At the end is whether there is a body.
+    answer[answer.len() - 1] = 1
+    answer.push_bytes(body)
+    answer
+}
+
 /// One request of each kind.
 priv fn sample_requests() -> Vec<Request> fails { std.Malformed } {
+    let address = albatross_light.account.Address { bytes: [9; 20] }
     [
         .Head,
         .MacroChain { locators: [hash_of(GENESIS)?], max_epochs: 3 },
         .Block(hash_of(MICRO)?),
         .MissingBlocks { target: hash_of(MICRO)?, locators: [hash_of(MICRO_PARENT)?] },
+        .Body(hash_of(MICRO)?),
+        .Accounts(keys_of(address)),
+        .Receipts { address, max: 2, after: .None },
+        .Transactions { hashes: [transaction_of(REWARD_HASH)?], block_number: .Some(3_032_584) },
+        .Elections { head: 3_118_410, blocks: [3_075_210] },
     ]
 }
 
 /// A good answer to each of `sample_requests`, of which one more byte would be too many.
-priv fn sample_answers() -> Vec<Vec<u8>> fails { std.Malformed } {
+priv fn sample_answers() -> Vec<Vec<u8>> fails { std.Malformed, albatross_light.block.DecodeError } {
+    // The reward is all that is in the history. Then its leaf is the root.
+    let proof = unhex("00 00 01 00 01 00 01 $REWARD")?
+    let leaf = albatross_light.testkit.unhex_32(REWARD_LEAF)?
+    proof.push_bytes(micro_block() { mut header => header.history_root = leaf }?.encode())
+    let election = unhex("00 00 01")?
+    // These come without the byte that tells the kind of block.
+    election.push_bytes(unhex(CHECKPOINT_BLOCK)?[1..])
     [
         unhex(HEADS)?,
         unhex("00 00 03 $GENESIS $MICRO $MICRO_PARENT 01 ba89b901 $CHECKPOINT")?,
         unhex("00 00 $CHECKPOINT_BLOCK")?,
         unhex("00 00 02 $CHECKPOINT_BLOCK $MICRO_BLOCK")?,
+        // No proofs and no transactions.
+        answer_with_body([0, 0], albatross_light.transaction.EMPTY_BODY_ROOT)?,
+        // A state without anything: only a root, with no value and no children.
+        unhex("00 00 01 0000 00 ${"00".repeat(16)} 00 $MICRO")?,
+        unhex("00 02 $REWARD_HASH 8802 $GENESIS 07")?,
+        proof,
+        election,
     ]
 }
 
@@ -98,10 +164,30 @@ test "requests are written like upstream" {
         == unhex("0000000000000045 a303 $MICRO 00 01 $MICRO_PARENT 01")?
     assert Request.MissingBlocks { target: micro, locators: [] }.encode()
         == unhex("0000000000000025 a303 $MICRO 00 00 01")?
-    // As many locators as nodes take.
+    assert Request.Body(micro).encode() == unhex("0000000000000023 9f03 $MICRO 01")?
+    let address = albatross_light.account.Address { bytes: [9; 20] }
+    let (nibbles, contract) = ("09".repeat(20), "${"00".repeat(19)}01")
+    assert Request.Accounts(keys_of(address)).encode() == unhex("""
+        000000000000006f af03 03 28 14 $nibbles 52 29 $contract 01 $nibbles 52 29 $contract 00 $nibbles
+        """)?
+    assert Request.Receipts { address, max: 300, after: .None }.encode()
+        == unhex("000000000000001a ad03 $nibbles 01 ac02 00")?
+    assert Request.Receipts { address, max: 0, after: .Some(transaction_of(REWARD_HASH)?) }.encode()
+        == unhex("0000000000000039 ad03 $nibbles 01 00 01 $REWARD_HASH")?
+    let reward = transaction_of(REWARD_HASH)?
+    let hashes: Vec<albatross_light.transaction.TransactionHash> = [reward, transaction_of(MICRO)?]
+    assert Request.Transactions { hashes, block_number: .Some(264) }.encode()
+        == unhex("0000000000000046 ab03 02 $REWARD_HASH $MICRO 01 8802")?
+    assert Request.Transactions { hashes: [], block_number: .None }.encode() == unhex("0000000000000004 ab03 00 00")?
+    assert Request.Elections { head: 1096, blocks: [328, 3_032_010] }.encode()
+        == unhex("000000000000000b b103 c808 02 c802 ca87b901")?
+    // As much as nodes take.
     for r in [
         Request.MacroChain { locators: Vec.filled(100, micro), max_epochs: std.u16.MAX },
         Request.MissingBlocks { target: micro, locators: Vec.filled(100, micro) },
+        Request.Accounts(Vec.filled(255, albatross_light.trie.Key.staker(address))),
+        Request.Transactions { hashes: Vec.filled(255, reward), block_number: .Some(std.u32.MAX) },
+        Request.Elections { head: std.u32.MAX, blocks: Vec.filled(255, std.u32.MAX) },
     ] {
         assert r.encode().len() <= MAX_REQUEST
     }
@@ -134,6 +220,30 @@ test "answers are read" {
     assert [b.hash() for b in blocks] == [hash_of(CHECKPOINT)?, hash_of(MICRO)?]
     let none = Response.decode(unhex("00 00 00")?, requests[3])?
     assert none is .MissingBlocks(blocks) && blocks.is_empty()
+
+    let body = Response.decode(sample_answers()?[4], requests[4])?
+    assert body is .Body { block, body } && block.hash() == hash_of(MICRO)? && body.transactions.is_empty()
+
+    let nothing = Response.decode(sample_answers()?[5], requests[5])?
+    assert nothing is .Accounts { block, root, values } && block == hash_of(MICRO)? && values == [.None, .None, .None]
+        && std.enc.hex_str(root) == "12c8268a6118e47e1764c6a432873593c79170d45546462d575f54be3fc99fd8"
+
+    let receipts = Response.decode(sample_answers()?[6], requests[6])?
+    assert receipts is .Receipts(found) && found == [
+        Receipt { hash: transaction_of(REWARD_HASH)?, block_number: 264 },
+        Receipt { hash: transaction_of(GENESIS)?, block_number: 7 },
+    ]
+    let empty = Response.decode(unhex("00 00")?, requests[6])?
+    assert empty is .Receipts(found) && found.is_empty()
+
+    let proven = Response.decode(sample_answers()?[7], requests[7])?
+    assert proven is .Transactions { block, entries } && block.block_number() == 3_032_584 && entries.len() == 1
+        && entries[0].hash() == transaction_of(REWARD_HASH)? && entries[0].what is .Reward { value: 123_456_789, .. }
+
+    let elections = Response.decode(sample_answers()?[8], requests[8])?
+    assert elections is .Elections(found) && found.len() == 1 && found[0].hash() == hash_of(CHECKPOINT)?
+    let direct = Response.decode(unhex("00 00 00")?, requests[8])?
+    assert direct is .Elections(found) && found.is_empty()
 }
 
 test "nodes say why there is no answer" {
@@ -146,7 +256,8 @@ test "nodes say why there is no answer" {
         for text in ["", "01", "01 80", "02", "00", "00 02", "00 80"] {
             assert (try Response.decode(unhex(text)?, request)) is .Err(.Garbled)
         }
-        if request is .Head { continue }
+        // These have no errors of their own.
+        if request is .Head | .Receipts { .. } { continue }
         for text in ["00 01 00", "00 01 01", "00 01 05", "00 01 ffffffff0f"] {
             assert Response.decode(unhex(text)?, request)? is .Unknown
         }

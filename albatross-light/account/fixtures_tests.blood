@@ -1,0 +1,251 @@
+/// Against the accounts, stakes and contracts of a state that upstream's Rust code made.
+namespace albatross_light.account
+
+test "the addresses in a state are written like upstream does" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("accounts.json")?
+        let rows = std.json.Cursor.new(raw).field("addresses")?
+        let count: u64 = 0
+        while rows.next_elem()? is .Some(row) {
+            let address = address_of(text_of(row, "address")?)?
+            assert address.to_text() == text_of(row, "text")?
+            assert (try Address.parse(text_of(row, "text")?)) == .Ok(address)
+            count += 1
+        }
+        assert count == 4
+    }
+}
+
+test "typed addresses are read like upstream does, but also in small letters" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("accounts.json")?
+        let rows = std.json.Cursor.new(raw).field("typed_addresses")?
+        let (good, small, bad): (u64, u64, u64) = (0, 0, 0)
+        while rows.next_elem()? is .Some(row) {
+            let address = try Address.parse(text_of(row, "text")?)
+            let expected = match row.opt_str("error")? {
+                .None => {
+                    assert address == .Ok(address_of(text_of(row, "address")?)?)
+                    good += 1
+                    continue
+                }
+                .Some(error) => error,
+            }
+            if text_of(row, "note")?.starts_with("small letters") {
+                assert address == .Ok(address_of("3cd424817b06cd5ecff39d522152caf4f0f1b7df")?)
+                small += 1
+                continue
+            }
+            let why: BadAddress = match expected {
+                "WrongLength" => .WrongLength,
+                "WrongCountryCode" => .WrongStart,
+                "UnknownFormat" => .WrongCharacter,
+                "InvalidChecksum" => .WrongCheck,
+                _ => fail std.NotFound {},
+            }
+            assert address == .Err(why)
+            bad += 1
+        }
+        assert (good, small, bad) == (3, 2, 10)
+    }
+}
+
+/// Compares an account with what upstream says about it.
+priv fn check_account(account: Account, c: std.json.Cursor) fails { std.json.Bad, std.Malformed } {
+    assert account.balance() == number_of(c, "balance")?
+    match account {
+        .Basic { .. } => assert text_of(c, "type")? == "basic",
+        .Vesting(contract) => {
+            assert text_of(c, "type")? == "vesting"
+            assert contract.owner == address_of(text_of(c, "owner")?)?
+            assert "${contract.start_time}" == text_of(c, "start_time")?
+            assert "${contract.time_step}" == text_of(c, "time_step")?
+            assert contract.step_amount == number_of(c, "step_amount")?
+            assert contract.total_amount == number_of(c, "total_amount")?
+        }
+        .Htlc(contract) => {
+            assert text_of(c, "type")? == "htlc"
+            assert contract.sender == address_of(text_of(c, "sender")?)?
+            assert contract.recipient == address_of(text_of(c, "recipient")?)?
+            let algorithm = match contract.hash_algorithm {
+                .Blake2b => "blake2b",
+                .Sha256 => "sha256",
+                .Sha512 => "sha512",
+            }
+            assert algorithm == text_of(c, "hash_algorithm")?
+            assert contract.hash_root == bytes_of(c, "hash_root")?
+            assert contract.hash_count.to_u64() == number_of(c, "hash_count")?
+            assert "${contract.timeout}" == text_of(c, "timeout")?
+            assert contract.total_amount == number_of(c, "total_amount")?
+        }
+    }
+}
+
+priv fn check_staker(staker: Staker, c: std.json.Cursor) fails { std.json.Bad, std.Malformed } {
+    assert staker.address == address_of(text_of(c, "address")?)?
+    assert staker.active == number_of(c, "active_balance")?
+    assert staker.inactive == number_of(c, "inactive_balance")?
+    assert staker.inactive_from == block_in(c, "inactive_from")?
+    assert staker.retired == number_of(c, "retired_balance")?
+    match c.opt_str("delegation")? {
+        .Some(address) => assert staker.delegation == .Some(address_of(address)?),
+        .None => assert staker.delegation is .None,
+    }
+}
+
+priv fn check_validator(validator: Validator, c: std.json.Cursor) fails { std.json.Bad, std.Malformed } {
+    assert validator.address == address_of(text_of(c, "address")?)?
+    assert validator.reward_address == address_of(text_of(c, "reward_address")?)?
+    assert validator.total_stake == number_of(c, "total_stake")?
+    assert validator.deposit == number_of(c, "deposit")?
+    assert validator.stakers == number_of(c, "num_stakers")?
+    assert validator.inactive_from == block_in(c, "inactive_from")?
+    assert validator.jailed_from == block_in(c, "jailed_from")?
+    assert validator.retired == c.field("retired")?.as_bool()?
+}
+
+test "accounts, stakes and validators are read like upstream does" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("accounts.json")?
+        let rows = std.json.Cursor.new(raw).field("entries")?
+        let (accounts, stakers, validators, others): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        while rows.next_elem()? is .Some(row) {
+            let value = row.field("value")?
+            let kind = text_of(value, "type")?
+            match read_value(place_of(text_of(row, "key")?)?, bytes_of(row, "bytes")?)? {
+                .Some(.Account(account)) => {
+                    check_account(account, value)?
+                    accounts += 1
+                }
+                .Some(.Staker(staker)) => {
+                    assert kind == "staker"
+                    check_staker(staker, value)?
+                    stakers += 1
+                }
+                .Some(.Validator(validator)) => {
+                    assert kind == "validator"
+                    check_validator(validator, value)?
+                    validators += 1
+                }
+                .None => {
+                    assert kind == "staking" || kind == "tombstone"
+                    others += 1
+                }
+            }
+        }
+        assert (accounts, stakers, validators, others) == (55, 6, 5, 2)
+    }
+}
+
+test "the staking contract isn't read as an account" {
+    provide { std.sys.SystemFs } {
+        let bytes = value_at(state()?, "0000000000000000000000000000000000000001")?
+        assert bytes[0] == 3
+        assert (try Account.decode(bytes)) is .Err(.BadVariant)
+    }
+}
+
+test "damaged values are refused like upstream's strict reader does" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("accounts.json")?
+        let rows = std.json.Cursor.new(raw).field("damaged_values")?
+        let (good, bad): (u64, u64) = (0, 0)
+        while rows.next_elem()? is .Some(row) {
+            let bytes = bytes_of(row, "bytes")?
+            let place: Place = match text_of(row, "type")? {
+                "account" => .Account,
+                // Both begin with their address.
+                "staker" => .Staker(address_of(std.enc.hex_str(bytes[..20]))?),
+                _ => .Validator(address_of(std.enc.hex_str(bytes[..20]))?),
+            }
+            let why = refusal(place, bytes)
+            let note = text_of(row, "note")?
+            std.test.assert_eq(note, why is .None, row.field("complete")?.as_bool()?)
+            // Upstream has another reader, which ignores what is left over.
+            assert (why == .Some(.TrailingBytes)) == (note == "a byte too many")
+            if why is .None { good += 1 } else { bad += 1 }
+        }
+        assert (good, bad) == (3, 13)
+    }
+}
+
+test "what a vesting contract releases, at many times" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("accounts.json")?
+        let state = state()?
+        let rows = std.json.Cursor.new(raw).field("vesting")?
+        let count: u64 = 0
+        while rows.next_elem()? is .Some(row) {
+            let .Vesting(contract) = Account.decode(value_at(state, text_of(row, "key")?)?)? else {
+                fail std.NotFound {}
+            }
+            let times = row.field("available")?
+            while times.next_elem()? is .Some(pair) {
+                let time = std.num.parse_u64(pair.index(0)?.as_str()?)?
+                assert contract.available(time) == pair.index(1)?.as_u64()?
+                count += 1
+            }
+        }
+        assert count == 85
+    }
+}
+
+test "who can take how much from a contract with a secret, and when" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("accounts.json")?
+        let state = state()?
+        let rows = std.json.Cursor.new(raw).field("htlc")?
+        let count: u64 = 0
+        while rows.next_elem()? is .Some(row) {
+            let .Htlc(contract) = Account.decode(value_at(state, text_of(row, "key")?)?)? else {
+                fail std.NotFound {}
+            }
+            let expired = contract.has_expired(std.num.parse_u64(text_of(row, "time")?)?)
+            let who = text_of(row, "who")?
+            let available: Option<u64> = if who == "both" {
+                .Some(contract.balance)
+            } else if who == "sender" {
+                if expired { .Some(contract.balance) } else { .None }
+            } else {
+                let secret = std.num.parse_u64(who.replace("recipient ", ""))?
+                if expired { .None } else { .Some(contract.released_by(secret.to_u8())) }
+            }
+            assert available == row.opt_u64("available")?
+            count += 1
+        }
+        assert count == 51
+    }
+}
+
+test "inactive stake is released in the same block as upstream" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("accounts.json")?
+        let state = state()?
+        let rows = std.json.Cursor.new(raw).field("releases")?
+        let policy = albatross_light.block.Policy.unit()
+        let (stakers, validators): (u64, u64) = (0, 0)
+        while rows.next_elem()? is .Some(row) {
+            let numbers = row.field("policy")?.decode<Vec<u32>>()?
+            assert numbers == [policy.genesis_block_number(), policy.blocks_per_epoch(), JAIL_EPOCHS]
+            let key = text_of(row, "staker")?
+            let staker = Staker.decode(value_at(state, key)?, address_of(key[42..])?)?
+            assert staker.inactive_from == block_in(row, "inactive_from")?
+            let validator: Option<Validator> = .None
+            if row.opt_str("validator")? is .Some(key) {
+                // One of them doesn't exist any more.
+                if (try value_at(state, key)) is .Ok(bytes) {
+                    validator = .Some(Validator.decode(bytes, address_of(key[42..])?)?)
+                    validators += 1
+                }
+            }
+            let jailed_from: Option<u32> = if validator is .Some(v) { v.jailed_from } else { .None }
+            assert jailed_from == block_in(row, "jailed_from")?
+            // Upstream was asked for every block from number 200 on.
+            let release = staker.release(validator, policy)
+            assert (release ?? 200).to_u64() == number_of(row, "first_block")?
+            assert release.is_none() == staker.delegation.is_none()
+            stakers += 1
+        }
+        assert (stakers, validators) == (4, 2)
+    }
+}

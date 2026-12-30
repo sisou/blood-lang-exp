@@ -1,6 +1,6 @@
 //! What goes over the network: encoded, framed and signed by the code that upstream's nodes use.
 
-use std::io;
+use std::{io, slice};
 
 use futures::{FutureExt, SinkExt};
 use nimiq_block::{Block, MacroBody, MicroBody};
@@ -110,14 +110,21 @@ fn describe_block(block: &Block) -> Value {
 
 // Request and response
 
-fn request<R: RequestCommon>(request: R) -> Value {
+/// The type, content and encoding of a request.
+pub fn describe_request<R: RequestCommon>(request: &R) -> Value {
     let payload = request.serialize_request();
     assert_eq!(R::deserialize_request(&payload).unwrap().serialize_request(), payload);
-    let mut frame = vec![];
-    finish(MessageCodec.write_request(&PROTOCOL, &mut frame, Some(payload.clone())));
     json!({"type": R::type_name::<R>(), "type_id": R::TYPE_ID,
         "marker": RequestType::from_request::<R>().0,
-        "content": request, "payload": hex::encode(payload), "frame": hex::encode(frame)})
+        "content": request, "payload": hex::encode(payload)})
+}
+
+fn request<R: RequestCommon>(request: R) -> Value {
+    let mut frame = vec![];
+    finish(MessageCodec.write_request(&PROTOCOL, &mut frame, Some(request.serialize_request())));
+    let mut v = describe_request(&request);
+    v["frame"] = json!(hex::encode(frame));
+    v
 }
 
 fn requests(w: &mut World, chain: &Chain) -> Vec<Value> {
@@ -151,12 +158,16 @@ fn response_frame(payload: &[u8]) -> String {
 }
 
 /// An answer to `R`, in the wrapper that it gets from `respond` in `network-libp2p/src/network.rs`.
+pub fn response_payload<R: RequestCommon>(response: &R::Response) -> Vec<u8> {
+    Ok::<_, InboundRequestError>(response).serialize_to_vec()
+}
+
 fn response<R: RequestCommon>(note: &str, response: R::Response, content: Content<R>) -> Value {
-    read_response::<R>(note, Ok::<_, InboundRequestError>(response).serialize_to_vec(), content)
+    read_response::<R>(note, response_payload::<R>(&response), content)
 }
 
 /// The content of a response, or the name of its error.
-type Content<R> = fn(<R as RequestCommon>::Response) -> Result<Value, String>;
+pub type Content<R> = fn(<R as RequestCommon>::Response) -> Result<Value, String>;
 
 /// What upstream reads in `payload` when it is the answer to `R`.
 fn read_response<R: RequestCommon>(note: &str, payload: Vec<u8>, content: Content<R>) -> Value {
@@ -220,7 +231,7 @@ fn responses(chain: &Chain) -> Vec<Value> {
     for (note, list) in [
         ("no blocks", vec![]),
         ("micro blocks and a skip block", chain.tail.clone()),
-        ("a checkpoint block first", [&[chain.checkpoint.clone()], &chain.tail[..]].concat()),
+        ("a checkpoint block first", [slice::from_ref(&chain.checkpoint), &chain.tail].concat()),
     ] {
         let answer = Ok(ResponseBlocks { blocks: list });
         out.push(response::<RequestMissingBlocks>(note, answer, blocks));

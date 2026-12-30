@@ -26,6 +26,7 @@ pub struct Policy {
     priv genesis_block_number: u32
     priv blocks_per_batch: u32
     priv batches_per_epoch: u32
+    priv transaction_validity_window: u32
     priv max_supported_version: u16
 }
 
@@ -33,7 +34,7 @@ pub struct Policy {
 pub fn Policy.main() -> Policy {
     Policy {
         genesis_block_number: 3_456_000, blocks_per_batch: 60, batches_per_epoch: 720,
-        max_supported_version: 2,
+        transaction_validity_window: 7200, max_supported_version: 2,
     }
 }
 
@@ -44,7 +45,7 @@ pub fn Policy.test() -> Policy { Policy { genesis_block_number: 3_032_010, ..Pol
 pub fn Policy.unit() -> Policy {
     Policy {
         genesis_block_number: 200, blocks_per_batch: 32, batches_per_epoch: 4,
-        max_supported_version: 5,
+        transaction_validity_window: 64, max_supported_version: 5,
     }
 }
 
@@ -65,6 +66,10 @@ pub fn Policy.blocks_per_batch(p: Policy) -> u32 { p.blocks_per_batch }
 
 /// The length of an epoch, including the election block that ends it.
 pub fn Policy.blocks_per_epoch(p: Policy) -> u32 { p.blocks_per_batch * p.batches_per_epoch }
+
+/// For how many blocks a transaction can get into the chain, counted from its validity start.
+/// = `Policy::transaction_validity_window_blocks`
+pub fn Policy.transaction_validity_window(p: Policy) -> u32 { p.transaction_validity_window }
 
 /// Blocks of a later protocol version are refused.
 pub fn Policy.max_supported_version(p: Policy) -> u16 { p.max_supported_version }

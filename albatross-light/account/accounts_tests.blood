@@ -1,0 +1,107 @@
+namespace albatross_light.account
+
+test "an account says what kind it is" {
+    provide { std.sys.SystemFs } {
+        let count: u64 = 0
+        for (key, bytes) in state()? {
+            if place_of(key)? != .Account { continue }
+            assert Account.decode(bytes)?.account_type().to_u8() == bytes[0]
+            count += 1
+        }
+        assert count == 55
+    }
+}
+
+test "values can't be cut or extended" {
+    provide { std.sys.SystemFs } {
+        let count: u64 = 0
+        for (key, bytes) in state()? {
+            let place = place_of(key)?
+            if place == .Other { continue }
+            for len in 0..bytes.len() { assert refusal(place, bytes.view_of()[..len]) == .Some(.UnexpectedEnd) }
+            let longer = bytes.clone()
+            longer.push(0)
+            assert refusal(place, longer) == .Some(.TrailingBytes)
+            count += 1
+        }
+        assert count == 66
+    }
+}
+
+/// All amounts that are in a value.
+priv fn amounts(value: Value) -> Vec<u64> {
+    match value {
+        .Account(.Basic { balance }) => [balance],
+        .Account(.Vesting(c)) => [c.balance, c.step_amount, c.total_amount],
+        .Account(.Htlc(c)) => [c.balance, c.total_amount],
+        .Staker(s) => [s.active, s.inactive, s.retired],
+        .Validator(v) => [v.total_stake, v.deposit],
+    }
+}
+
+test "whatever byte is changed, amounts stay within their limit and addresses are compared" {
+    provide { std.sys.SystemFs } {
+        let policy = albatross_light.block.Policy.main()
+        // One value of each kind.
+        let (seen, read, refused): (Vec<u64>, u64, u64) = ([], 0, 0)
+        for (key, bytes) in state()? {
+            let place = place_of(key)?
+            let kind: u64 = match place {
+                .Account => bytes[0].to_u64(),
+                .Staker(_) => 3,
+                .Validator(_) => 4,
+                .Other => continue,
+            }
+            if seen.contains(kind) { continue }
+            seen.push(kind)
+            let changed = bytes.clone()
+            for i in 0..bytes.len() {
+                for new in 0u8..=255 {
+                    if new == bytes[i] { continue }
+                    changed[i] = new
+                    let value = match try read_value(place, changed) {
+                        .Ok(.Some(value)) => value,
+                        .Err(why) => {
+                            assert (why == .WrongAddress) == (kind >= 3 && i < 20)
+                            refused += 1
+                            continue
+                        }
+                        .Ok(.None) => fail std.NotFound {},
+                    }
+                    read += 1
+                    assert i >= 20 || kind < 3
+                    assert !amounts(value).any({ amount => amount > MAX_AMOUNT })
+                    match value {
+                        .Account(.Vesting(c)) => assert c.available(std.u64.MAX) <= c.balance,
+                        .Account(.Htlc(c)) => assert c.released_by(0) <= c.balance && c.released_by(255) <= c.balance,
+                        .Account(.Basic { .. }) => {}
+                        .Staker(s) => assert (s.release(.None, policy) ?? 1) > 0,
+                        .Validator(v) => assert (v.end_of_jail(policy) ?? 1) > 0,
+                    }
+                }
+                changed[i] = bytes[i]
+            }
+        }
+        assert seen.len() == 5 && read > 0 && refused > 0
+    }
+}
+
+test "stakes and validators have to be those that were asked for" {
+    provide { std.sys.SystemFs } {
+        let (stakers, validators): (u64, u64) = (0, 0)
+        for (key, bytes) in state()? {
+            match place_of(key)? {
+                .Staker(_) => {
+                    assert (try Staker.decode(bytes, STAKING_CONTRACT)) is .Err(.WrongAddress)
+                    stakers += 1
+                }
+                .Validator(_) => {
+                    assert (try Validator.decode(bytes, STAKING_CONTRACT)) is .Err(.WrongAddress)
+                    validators += 1
+                }
+                _ => {}
+            }
+        }
+        assert (stakers, validators) == (6, 5)
+    }
+}

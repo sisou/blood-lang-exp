@@ -1,0 +1,134 @@
+namespace albatross_light.transaction
+
+/// The longest message that a transfer can have, in bytes. = `Policy::MAX_BASIC_TX_RECIPIENT_DATA_SIZE`
+pub const MAX_MESSAGE: u64 = 64
+
+/// How many luna there will ever be. = `Policy::TOTAL_SUPPLY`
+priv const TOTAL_SUPPLY: u64 = 2_100_000_000_000_000
+
+/// A transfer between two basic accounts that hasn't been signed. Two transfers with the same content are one and the
+/// same transaction, which the chain accepts once. To pay the same again, use another validity start.
+pub struct Transfer {
+    pub sender: albatross_light.account.Address
+    pub recipient: albatross_light.account.Address
+    /// In luna.
+    pub value: u64
+    /// In luna. It can be 0.
+    pub fee: u64
+    /// Any bytes. Wallets show them as text.
+    pub message: Vec<u8>
+    /// See `start_for`.
+    pub validity_start: u32
+    pub network: albatross_light.block.NetworkId
+}
+
+/// Why a transfer isn't signed.
+@derive(Copy, Eq, Show)
+pub enum BadTransfer {
+    /// The sender is the recipient.
+    ToSender
+    /// The recipient is the staking contract. A plain transfer to it gets into a block, fails, and costs the fee.
+    ToStakingContract
+    /// The network doesn't run this protocol.
+    WrongNetwork
+    /// The value is 0.
+    NoValue
+    /// The value and the fee together are more than all coins that there will ever be.
+    TooMuch
+    /// The message has more than `MAX_MESSAGE` bytes.
+    MessageTooLong
+    /// The key isn't that of the sender.
+    WrongKey
+    /// The new signature is wrong, so something is broken: this program or the computer.
+    BadSignature
+}
+
+/// Whether the transfer can be valid, as far as it can be told from itself. Balances and the kinds of the two accounts
+/// are for the caller to look up. = `Transaction::verify`
+pub fn Transfer.check(t: Transfer) fails { BadTransfer } {
+    if t.sender == t.recipient { fail .ToSender }
+    if t.recipient == albatross_light.account.STAKING_CONTRACT { fail .ToStakingContract }
+    if !t.network.is_albatross() { fail .WrongNetwork }
+    if t.value == 0 { fail .NoValue }
+    // The sum of any two amounts might not fit into 64 bits.
+    if t.value > TOTAL_SUPPLY || t.fee > TOTAL_SUPPLY - t.value { fail .TooMuch }
+    if t.message.len() > MAX_MESSAGE { fail .MessageTooLong }
+}
+
+/// The hash that the transfer will have as a transaction. It's known before anybody signs.
+pub fn Transfer.hash(t: Transfer) -> TransactionHash { to_transaction(t).hash() }
+
+priv fn to_transaction(t: Transfer) -> Transaction {
+    Transaction {
+        sender: t.sender, sender_type: .Basic, sender_data: [],
+        recipient: t.recipient, recipient_type: .Basic, recipient_data: t.message.clone(),
+        value: t.value, fee: t.fee, validity_start: t.validity_start, network: t.network, flags: 0,
+    }
+}
+
+/// A transfer that can be sent.
+pub struct Signed {
+    pub hash: TransactionHash
+    /// What nodes are sent. Whoever has these bytes can make the payment happen until the last block that can have it.
+    pub bytes: Vec<u8>
+    pub transfer: Transfer
+}
+
+/// Signs the transfer with the sender's key, which is given by its secret seed. The same transfer always gets the same
+/// signature.
+pub fn Transfer.sign(t: Transfer, seed: [u8; 32]) -> Signed fails { BadTransfer } {
+    t.check()?
+    let key = std.crypto.ed25519_public(seed)
+    if albatross_light.account.Address.of_key(key) != t.sender { fail .WrongKey }
+    finish(t, key, std.crypto.ed25519_sign_bytes(seed, content(to_transaction(t))))?
+}
+
+/// Puts a transfer and its signature together, if the signature is right.
+priv fn finish(t: Transfer, key: [u8; 32], signature: [u8; 64]) -> Signed fails { BadTransfer } {
+    let signed = content(to_transaction(t))
+    if !albatross_light.curve25519.ed25519_verify(key, signature, signed) { fail .BadSignature }
+    Signed { hash: t.hash(), bytes: encode(t, key, signature), transfer: t.clone() }
+}
+
+/// The size of a proof with one Ed25519 signature: one byte for the kind of key, the key, one byte for the other keys
+/// of the address, of which there are none, and the signature.
+priv const PROOF_SIZE: u64 = 1 + 32 + 1 + 64
+
+/// The transaction as it is sent and as it is in blocks. = `serde::Serialize for Transaction`
+priv fn encode(t: Transfer, key: [u8; 32], signature: [u8; 64]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(MIN_SIZE + t.message.len() + PROOF_SIZE)
+    if t.message.is_empty() {
+        // The basic form, then the kind of key.
+        out.push_bytes([0, 0])
+        out.push_bytes(key)
+        out.push_bytes(t.recipient.bytes)
+        push_terms(mut out, t)
+        out.push_bytes(signature)
+    } else {
+        out.push(1)
+        out.push_bytes(t.sender.bytes)
+        // A basic account, without sender data.
+        out.push_bytes([0, 0])
+        out.push_bytes(t.recipient.bytes)
+        out.push(0)
+        albatross_light.block.push_varint(mut out, t.message.len())
+        out.push_bytes(t.message)
+        push_terms(mut out, t)
+        // No flags.
+        out.push(0)
+        albatross_light.block.push_varint(mut out, PROOF_SIZE)
+        out.push(0)
+        out.push_bytes(key)
+        out.push(0)
+        out.push_bytes(signature)
+    }
+    out
+}
+
+/// The part that both forms have in common.
+priv fn push_terms(mut out: Vec<u8>, t: Transfer) {
+    out.push_u64_be(t.value)
+    out.push_u64_be(t.fee)
+    out.push_u32_be(t.validity_start)
+    out.push(t.network.to_u8())
+}

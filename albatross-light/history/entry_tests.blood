@@ -1,0 +1,259 @@
+namespace albatross_light.history
+
+test "entries of every kind are read and hashed as upstream does it" {
+    provide { std.sys.SystemFs } {
+        let kinds: [u64; 5] = [0; 5]
+        for sample in samples()? {
+            let (entry, used) = parse(sample.bytes)?
+            assert used == sample.bytes.len()
+            assert entry == sample.entry
+            assert entry.hash().to_hex() == sample.hash
+            assert leaf(sample.bytes) == sample.leaf
+            let kind: u64 = match entry.what {
+                .Transaction(_) => 0,
+                .Reward { .. } => 1,
+                .Penalty { .. } => 2,
+                .Jail { .. } => 3,
+                .Equivocation { .. } => 4,
+            }
+            kinds[kind] += 1
+        }
+        assert kinds == [16, 4, 1, 2, 4]
+    }
+}
+
+test "a transaction that failed has the same hash as one that succeeded, but isn't the same leaf" {
+    provide { std.sys.SystemFs } {
+        let all = samples()?
+        assert all[0].note == "a payment" && all[1].note == "the same payment, but it failed"
+        for (i, ok) in [(0u64, true), (1, false)] {
+            assert all[i].entry.what is .Transaction(executed) && executed.succeeded == ok
+        }
+        assert all[0].entry.hash() == all[1].entry.hash()
+        assert all[0].leaf != all[1].leaf
+    }
+}
+
+priv const SOMEBODY: albatross_light.account.Address = albatross_light.account.Address { bytes: [0xaa; 20] }
+
+/// Something that happened in block 330 of the unit test network.
+priv fn event(move what: What) -> Entry {
+    Entry { network: .UnitAlbatross, block_number: 330, block_time: 1_799_136_330_000, what }
+}
+
+test "only offenses have the same hash in every block" {
+    let slots = Slots { first: 100, end: 228 }
+    let whats: Vec<(What, bool)> = [
+        (.Reward { validator: SOMEBODY, recipient: SOMEBODY, value: 7 }, false),
+        (.Penalty { validator: SOMEBODY, slot: 100, offense_block: 330 }, false),
+        (.Jail { validator: SOMEBODY, slots, offense_block: 325, new_epoch_slots: .None }, false),
+        (.Equivocation { validator: SOMEBODY, offense_block: 325, offense: .Fork }, true),
+    ]
+    for (what, same) in whats {
+        let entry = event(what.clone())
+        let later = Entry { block_number: 331, block_time: 1_799_136_331_000, ..entry.clone() }
+        assert (entry.hash() == later.hash()) == same
+        // The time isn't hashed. It follows from the block.
+        assert entry.hash() == Entry { block_time: 0, ..entry.clone() }.hash()
+        assert entry.hash() != Entry { network: .TestAlbatross, ..entry.clone() }.hash()
+    }
+}
+
+test "every part of an event counts for its hash" {
+    let other = albatross_light.account.Address { bytes: [0xab; 20] }
+    let slots = Slots { first: 100, end: 228 }
+    let from_99 = Slots { first: 99, end: 228 }
+    let to_229 = Slots { first: 100, end: 229 }
+    let whats: Vec<What> = [
+        .Reward { validator: SOMEBODY, recipient: SOMEBODY, value: 7 },
+        .Reward { validator: other, recipient: SOMEBODY, value: 7 },
+        .Reward { validator: SOMEBODY, recipient: other, value: 7 },
+        .Reward { validator: SOMEBODY, recipient: SOMEBODY, value: 8 },
+        .Penalty { validator: SOMEBODY, slot: 100, offense_block: 330 },
+        .Penalty { validator: other, slot: 100, offense_block: 330 },
+        .Penalty { validator: SOMEBODY, slot: 101, offense_block: 330 },
+        .Penalty { validator: SOMEBODY, slot: 100, offense_block: 329 },
+        .Jail { validator: SOMEBODY, slots, offense_block: 325, new_epoch_slots: .None },
+        .Jail { validator: other, slots, offense_block: 325, new_epoch_slots: .None },
+        .Jail { validator: SOMEBODY, slots: from_99, offense_block: 325, new_epoch_slots: .None },
+        .Jail { validator: SOMEBODY, slots: to_229, offense_block: 325, new_epoch_slots: .None },
+        .Jail { validator: SOMEBODY, slots, offense_block: 324, new_epoch_slots: .None },
+        .Jail { validator: SOMEBODY, slots, offense_block: 325, new_epoch_slots: .Some(slots) },
+        .Equivocation { validator: SOMEBODY, offense_block: 325, offense: .Fork },
+        .Equivocation { validator: other, offense_block: 325, offense: .Fork },
+        .Equivocation { validator: SOMEBODY, offense_block: 326, offense: .Fork },
+        .Equivocation { validator: SOMEBODY, offense_block: 325, offense: .DoubleProposal(1) },
+        .Equivocation { validator: SOMEBODY, offense_block: 325, offense: .DoubleProposal(2) },
+        .Equivocation { validator: SOMEBODY, offense_block: 325, offense: .DoubleVote { round: 1, step: .Prevote } },
+        .Equivocation { validator: SOMEBODY, offense_block: 325, offense: .DoubleVote { round: 2, step: .Prevote } },
+        .Equivocation { validator: SOMEBODY, offense_block: 325, offense: .DoubleVote { round: 1, step: .Precommit } },
+        .Equivocation { validator: SOMEBODY, offense_block: 325, offense: .DoubleVote { round: 1, step: .Propose } },
+    ]
+    let hashes: Set<albatross_light.transaction.TransactionHash> = Set.new()
+    for what in whats { assert hashes.insert(event(what.clone()).hash()) }
+    assert hashes.len() == 23
+}
+
+test "an entry that was cut anywhere is refused" {
+    provide { std.sys.SystemFs } {
+        for sample in samples()? {
+            for len in 0..sample.bytes.len() { assert parse(sample.bytes.view_of()[..len]) is .Err(.UnexpectedEnd) }
+        }
+    }
+}
+
+test "an entry with any byte changed is read or refused, and nothing else happens" {
+    provide { std.sys.SystemFs } {
+        let good: u64 = 0
+        let bad: u64 = 0
+        let all = samples()?
+        for sample in mut all {
+            for at in 0..sample.bytes.len() {
+                let kept = sample.bytes[at]
+                for value in [0u8, 1, 2, 3, 4, 5, 0x10, 0x7f, 0x80, 0xff, kept ^ 1, kept ^ 0x10, kept ^ 0x80] {
+                    sample.bytes[at] = value
+                    if parse(sample.bytes) is .Ok((entry, used)) {
+                        assert used >= MIN_ENTRY_SIZE && used <= sample.bytes.len()
+                        // Everything that can be read can be hashed.
+                        let _ = entry.hash()
+                        good += 1
+                    } else { bad += 1 }
+                }
+                sample.bytes[at] = kept
+            }
+        }
+        assert good > 10_000 && bad > 1000
+    }
+}
+
+/// Reads an entry about somebody. `before` is what comes before the address, from the kind of the entry on, and
+/// `after` what comes after it.
+priv fn parse_event(before: [u8], after: [u8]) -> Result<(Entry, u64), albatross_light.block.DecodeError> {
+    let bytes: Vec<u8> = b"\x07\xca\x02\xe8\x07"
+    bytes.push_bytes(before)
+    bytes.push_bytes(SOMEBODY.bytes)
+    bytes.push_bytes(after)
+    parse(bytes)
+}
+
+/// Whether the entry was read to its end and says this about block 330.
+priv fn says(result: Result<(Entry, u64), albatross_light.block.DecodeError>, what: What) -> bool {
+    result is .Ok((entry, _))
+        && entry == Entry { network: .UnitAlbatross, block_number: 330, block_time: 1000, what: what.clone() }
+}
+
+test "the hash of an event covers everything after the time as it's written" {
+    // The kind and what comes before the address, what comes after it, and the block number that is hashed.
+    let events: Vec<(Vec<u8>, Vec<u8>, [u8; 2])> = [
+        ([1], Vec.filled(28, 0), [0xca, 0x02]),
+        ([2], [0xff, 0x03, 0xca, 0x02], [0xca, 0x02]),
+        ([3], [0x80, 0x01, 0xff, 0x03, 9, 0], [0xca, 0x02]),
+        ([3], [5, 6, 0x80, 0x80, 0x01, 1, 7, 0x80, 0x04], [0xca, 0x02]),
+    ]
+    for (before, after, number) in events { check_event(before, after, number) }
+    for (before, after) in [
+        ([4u8, 0], [9u8].to_vec()), ([4, 1], [9, 0x80, 0x01]), ([4, 2], [9, 7, 2]), ([4, 2], [9, 7, 3]),
+        ([4, 2], [0x80, 0x01, 0x81, 0x01, 4]),
+    ] { check_event(before, after, [0]) }
+}
+
+priv fn check_event(before: [u8], after: [u8], number: [u8]) {
+    let hashed: Vec<u8> = Vec.filled(22, 0)
+    hashed.push_bytes([0xff, 7])
+    hashed.push_bytes(number)
+    hashed.push_bytes(before)
+    hashed.push_bytes(SOMEBODY.bytes)
+    hashed.push_bytes(after)
+    let hash = albatross_light.block.blake2b_256(albatross_light.block.blake2b_256(hashed))
+    assert parse_event(before, after) is .Ok((entry, _)) && entry.hash().bytes == hash
+}
+
+test "kinds of entries, results and offenses that don't exist are refused" {
+    let fork: What = .Equivocation { validator: SOMEBODY, offense_block: 9, offense: .Fork }
+    assert says(parse_event([4, 0], [9]), fork)
+    for kind in 5u8..0x80 { assert parse_event([kind], [0; 60]) is .Err(.BadVariant) }
+    // After the address comes what a vote needs.
+    assert parse_event([4, 2], [9, 7, 3]).is_ok()
+    for offense in 3u8..0x80 { assert parse_event([4, offense], [9, 7, 3]) is .Err(.BadVariant) }
+    // 260 and 256, whose lowest bytes are a kind and an offense.
+    assert parse_event([0x84, 2, 0], [9]) is .Err(.BadVariant)
+    assert parse_event([4, 0x80, 2], [9]) is .Err(.BadVariant)
+    // A transaction neither succeeded nor failed.
+    assert parse_event([0, 2, 0], [0; 200]) is .Err(.BadVariant)
+}
+
+test "votes for steps that don't exist are refused" {
+    for step in 0u64..256 {
+        let result = parse_event([4, 2], [9, 7, step.to_u8()])
+        let expected: Option<Step> = match step {
+            2 => .Some(.Propose),
+            3 => .Some(.Prevote),
+            4 => .Some(.Precommit),
+            _ => .None,
+        }
+        if expected is .Some(name) {
+            let vote: Offense = .DoubleVote { round: 7, step: name }
+            assert says(result, .Equivocation { validator: SOMEBODY, offense_block: 9, offense: vote })
+        } else {
+            assert result is .Err(.BadVariant)
+        }
+    }
+}
+
+test "networks that don't exist are refused" {
+    let known: Vec<u64> = []
+    for network in 0u64..256 {
+        let bytes: Vec<u8> = [network.to_u8(), 1, 1, 4, 0]
+        bytes.push_bytes([0; 21])
+        if parse(bytes) is .Ok((entry, _)) {
+            assert entry.network.to_u8() == network
+            known.push(network)
+        } else {
+            assert parse(bytes) is .Err(.UnknownNetwork)
+        }
+    }
+    assert known == [1, 2, 3, 4, 5, 6, 7, 24, 42]
+}
+
+test "numbers too large for their place are refused" {
+    // Slots have 16 bits, blocks and rounds 32.
+    let most: What = .Penalty { validator: SOMEBODY, slot: 65_535, offense_block: std.u32.MAX }
+    assert says(parse_event([2], b"\xff\xff\x03\xff\xff\xff\xff\x0f"), most)
+    assert parse_event([2], b"\xff\xff\x04\xff\xff\xff\xff\x0f") is .Err(.BadVarint)
+    assert parse_event([2], b"\xff\xff\x03\xff\xff\xff\xff\x10") is .Err(.BadVarint)
+    assert parse_event([3], b"\x00\xff\xff\x04\x00\x00") is .Err(.BadVarint)
+    assert parse_event([3], b"\x00\x00\x00\x01\xff\xff\x04\x00") is .Err(.BadVarint)
+    assert parse_event([4, 1], b"\x00\xff\xff\xff\xff\x10") is .Err(.BadVarint)
+    // The number of the block and its time.
+    assert parse(b"\x07\xff\xff\xff\xff\x10\x00") is .Err(.BadVarint)
+    assert parse(b"\x07\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02") is .Err(.BadVarint)
+    // The most luna that there can be, and one more.
+    let reward = SOMEBODY.bytes.to_vec()
+    reward.push_u64_be(9_007_199_254_740_991)
+    let paid: What = .Reward { validator: SOMEBODY, recipient: SOMEBODY, value: 9_007_199_254_740_991 }
+    assert says(parse_event([1], reward), paid)
+    reward.truncate(20)
+    reward.push_u64_be(9_007_199_254_740_992)
+    assert parse_event([1], reward) is .Err(.BadCoin)
+}
+
+test "the slots in the new epoch are there or not" {
+    let jail: fn(Option<Slots>) -> What = { new_epoch_slots =>
+        .Jail { validator: SOMEBODY, slots: Slots { first: 1, end: 3 }, offense_block: 9, new_epoch_slots }
+    }
+    assert says(parse_event([3], [1, 3, 9, 0]), jail(.None))
+    // Slots can be written the wrong way round.
+    assert says(parse_event([3], [1, 3, 9, 1, 8, 5]), jail(.Some(Slots { first: 8, end: 5 })))
+    for byte in 2u64..256 { assert parse_event([3], [1, 3, 9, byte.to_u8(), 8, 5]) is .Err(.BadOption) }
+}
+
+test "an entry written with more bytes than it needs keeps its hash, but isn't the same leaf" {
+    let short = b"\x07\x0a\x01\x04\x00AAAAAAAAAAAAAAAAAAAA\x09"
+    let long = b"\x07\x8a\x00\x81\x00\x84\x00\x80\x00AAAAAAAAAAAAAAAAAAAA\x89\x80\x00"
+    // It's also the shortest that there can be.
+    assert short.len() == MIN_ENTRY_SIZE
+    let (entry, _) = parse(short)?
+    let (same, used) = parse(long)?
+    assert used == long.len() && same == entry && same.hash() == entry.hash()
+    assert leaf(short) != leaf(long)
+}

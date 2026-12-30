@@ -102,4 +102,5 @@ test "only known networks decode" {
         }
     }
     assert known == [1, 2, 3, 4, 5, 6, 7, 24, 42]
+    assert [byte for byte in known if NetworkId.from_u8(byte) is .Some(n) && n.is_albatross()] == [5, 6, 7, 24]
 }

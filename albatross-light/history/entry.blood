@@ -1,0 +1,201 @@
+/// The history: what happened in the blocks of the chain, and proofs that it did.
+///
+/// Each epoch has a tree of hashes whose leaves are the transactions, rewards and punishments of its blocks. Each
+/// block has the root of that tree as it was after the block, so one block is enough to prove everything that has
+/// happened in its epoch until then. How much the root is worth depends on the block, see `Proof.check`.
+namespace albatross_light.history
+
+/// Something that happened in a block, if it was in a proof and `Proof.check` accepts that.
+///
+/// A proof shows that an entry is in the chain, not that it's the one that was asked for: compare its hash.
+/// = `HistoricTransaction`, see `primitives/transaction/src/historic_transaction.rs`
+@derive(Eq)
+pub struct Entry {
+    /// The network that the chain belonged to at that time. Before genesis it was another one.
+    pub network: albatross_light.block.NetworkId
+    pub block_number: u32
+    /// The time of the block: Unix time in milliseconds.
+    pub block_time: u64
+    pub what: What
+}
+
+/// What happened.
+@derive(Eq)
+pub enum What {
+    /// A transaction, which can have failed.
+    Transaction(albatross_light.transaction.Executed)
+    /// A validator was paid for the batch before. Only macro blocks have this. If both addresses are all zeros, the
+    /// coins were burned instead.
+    Reward {
+        validator: albatross_light.account.Address
+        recipient: albatross_light.account.Address
+        /// In luna.
+        value: u64
+    }
+    /// A validator was punished because it didn't make its block in time and a skip block took the place.
+    Penalty {
+        validator: albatross_light.account.Address
+        slot: u16
+        /// The number of the skip block.
+        offense_block: u32
+    }
+    /// A validator was punished because it broke the rules.
+    Jail {
+        validator: albatross_light.account.Address
+        /// All of its slots in the epoch in which it did that.
+        slots: Slots
+        /// The number of the block for which it did that.
+        offense_block: u32
+        /// Its slots in the epoch of the punishment, if that is a later one in which it has some.
+        new_epoch_slots: Option<Slots>
+    }
+    /// It was proven that a validator broke the rules.
+    Equivocation {
+        validator: albatross_light.account.Address
+        /// The number of the block for which it did that.
+        offense_block: u32
+        offense: Offense
+    }
+}
+
+/// Slots of a validator, from `first` up to but not including `end`.
+@derive(Copy, Eq, Show)
+pub struct Slots { pub first: u16, pub end: u16 }
+
+/// How a validator broke the rules. = `EquivocationLocator`
+@derive(Copy, Eq, Show)
+pub enum Offense {
+    /// It made two micro blocks with the same number.
+    Fork
+    /// It proposed two macro blocks in the same round.
+    DoubleProposal { round: u32 }
+    /// It voted twice in the same round.
+    DoubleVote { round: u32, step: Step }
+}
+
+/// A part of a round in which the validators agree on a macro block.
+@derive(Copy, Eq, Show)
+pub enum Step { Propose, Prevote, Precommit }
+
+/// The byte that stands for the step. = `TendermintStep`
+priv fn step_byte(step: Step) -> u8 {
+    match step { .Propose => 2, .Prevote => 3, .Precommit => 4 }
+}
+
+/// The hash by which everybody knows this. That of a transaction is the transaction's own, whether it succeeded or not.
+/// = `HistoricTransaction::tx_hash`
+pub fn Entry.hash(e: Entry) -> albatross_light.transaction.TransactionHash {
+    // Up to the type of the sender, these are the bytes of a transaction. No sender has this type, so no transaction
+    // has the same hash.
+    let out: Vec<u8> = Vec.filled(22, 0)
+    out.push(0xff)
+    out.push(e.network.to_u8())
+    // An offense has the same hash in whichever block it was proven.
+    let number = if e.what is .Equivocation { .. } { 0 } else { e.block_number }
+    albatross_light.block.push_varint(mut out, number.to_u64())
+    match e.what {
+        .Transaction(executed) => return executed.transaction.hash(),
+        .Reward { validator, recipient, value } => {
+            out.push(1)
+            out.push_bytes(validator.bytes)
+            out.push_bytes(recipient.bytes)
+            out.push_u64_be(value)
+        }
+        .Penalty { validator, slot, offense_block } => {
+            out.push(2)
+            out.push_bytes(validator.bytes)
+            albatross_light.block.push_varint(mut out, slot.to_u64())
+            albatross_light.block.push_varint(mut out, offense_block.to_u64())
+        }
+        .Jail { validator, slots, offense_block, new_epoch_slots } => {
+            out.push(3)
+            out.push_bytes(validator.bytes)
+            push_slots(mut out, slots)
+            albatross_light.block.push_varint(mut out, offense_block.to_u64())
+            out.push(if new_epoch_slots is .Some(_) { 1 } else { 0 })
+            if new_epoch_slots is .Some(new) { push_slots(mut out, new) }
+        }
+        .Equivocation { validator, offense_block, offense } => {
+            out.push(4)
+            out.push(match offense { .Fork => 0, .DoubleProposal(_) => 1, .DoubleVote { .. } => 2 })
+            out.push_bytes(validator.bytes)
+            albatross_light.block.push_varint(mut out, offense_block.to_u64())
+            if offense is .DoubleProposal(round) | .DoubleVote { round, .. } {
+                albatross_light.block.push_varint(mut out, round.to_u64())
+            }
+            if offense is .DoubleVote { step, .. } { out.push(step_byte(step)) }
+        }
+    }
+    // Hashed twice, unlike a transaction.
+    let once = albatross_light.block.blake2b_256(out)
+    albatross_light.transaction.TransactionHash { bytes: albatross_light.block.blake2b_256(once) }
+}
+
+priv fn push_slots(mut out: Vec<u8>, slots: Slots) {
+    albatross_light.block.push_varint(mut out, slots.first.to_u64())
+    albatross_light.block.push_varint(mut out, slots.end.to_u64())
+}
+
+/// The size of the smallest entry, one about a fork or a penalty.
+priv const MIN_ENTRY_SIZE: u64 = 26
+
+/// Reads an entry. Bytes after it are left in `r`.
+pub fn Entry.decode(mut r: std.bytes.Reader) -> Entry fails { albatross_light.block.DecodeError } {
+    // Fields are read in the order in which they are written here.
+    Entry {
+        network: albatross_light.block.read_network(mut r)?
+        block_number: albatross_light.block.read_u32(mut r)?
+        block_time: albatross_light.block.read_u64(mut r)?
+        what: read_what(mut r)?
+    }
+}
+
+/// = `HistoricTransactionData`
+priv fn read_what(mut r: std.bytes.Reader) -> What fails { albatross_light.block.DecodeError } {
+    match albatross_light.block.read_variant(mut r, 5)? {
+        0 => .Transaction(albatross_light.transaction.Executed.decode(mut r)?),
+        1 => .Reward {
+            validator: albatross_light.account.read_address(mut r)?
+            recipient: albatross_light.account.read_address(mut r)?
+            value: albatross_light.block.read_coin(mut r)?
+        },
+        2 => .Penalty {
+            validator: albatross_light.account.read_address(mut r)?
+            slot: albatross_light.block.read_u16(mut r)?
+            offense_block: albatross_light.block.read_u32(mut r)?
+        },
+        3 => .Jail {
+            validator: albatross_light.account.read_address(mut r)?
+            slots: read_slots(mut r)?
+            offense_block: albatross_light.block.read_u32(mut r)?
+            new_epoch_slots:
+                if albatross_light.block.read_option(mut r)? { .Some(read_slots(mut r)?) } else { .None }
+        },
+        _ => read_equivocation(mut r)?,
+    }
+}
+
+priv fn read_slots(mut r: std.bytes.Reader) -> Slots fails { albatross_light.block.DecodeError } {
+    Slots { first: albatross_light.block.read_u16(mut r)?, end: albatross_light.block.read_u16(mut r)? }
+}
+
+priv fn read_equivocation(mut r: std.bytes.Reader) -> What fails { albatross_light.block.DecodeError } {
+    let kind = albatross_light.block.read_variant(mut r, 3)?
+    let validator = albatross_light.account.read_address(mut r)?
+    let offense_block = albatross_light.block.read_u32(mut r)?
+    let offense: Offense = match kind {
+        0 => .Fork,
+        1 => .DoubleProposal(albatross_light.block.read_u32(mut r)?),
+        _ => .DoubleVote { round: albatross_light.block.read_u32(mut r)?, step: read_step(mut r)? },
+    }
+    .Equivocation { validator, offense_block, offense }
+}
+
+priv fn read_step(mut r: std.bytes.Reader) -> Step fails { albatross_light.block.DecodeError } {
+    match albatross_light.block.read_u8(mut r)? {
+        2 => .Propose,
+        3 => .Prevote,
+        4 => .Precommit,
+        _ => fail .BadVariant,
+    }
+}
