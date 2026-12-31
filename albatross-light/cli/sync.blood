@@ -4,7 +4,7 @@ namespace albatross_light.cli
 /// The arguments of `sync`.
 @derive(cli.Command)
 priv struct Follow {
-    @cli.Command(positional: true, default: "main", help: "The network")
+    @cli.Command(positional: true, default: "mainnet", help: "The network")
     network: Network
     reach: Reach
     @cli.Command(help: "Stop as soon as the client is up to date")
@@ -50,7 +50,7 @@ priv fn watch(mut s: Session, plan: Follow) -> u8
         let is_lost = false
         for item in news {
             match item {
-                .Interrupted => {
+                .Interrupted(_) => {
                     write_down(mut s.saved, s.client.chain(), false, std.u64.MAX)
                     say("stopped at ${head_text(s.client.chain())}")?
                     return if plan.once { 1 } else { 0 }
@@ -125,7 +125,7 @@ priv fn news_lines(
         .Lost { address, why, nodes } => ["lost ${address.name()}, ${counted(nodes, "node")} left: ${end_text(why)}"],
         .Unreachable { address, why } => ["no connection to ${address.name()}: ${end_text(why)}"],
         .Doubt(doubt) => ["warning: ${doubt_text(doubt)}"],
-        .Interrupted | .Found { .. } => [],
+        .Interrupted(_) | .Found { .. } => [],
         .Chain(event) => match event {
             .Fork(proof) => {
                 // There can be any number of blocks, but one line says it all.

@@ -18,8 +18,10 @@ pub struct World {
     /// The number of the last block that will ever come.
     pub last: u32 = std.u32.MAX
     pub hosts: Vec<Host> = []
-    /// When the user presses Ctrl-C.
+    /// When the user presses Ctrl-C, or somebody ends the program.
     pub interrupt_at: Option<u64> = .None
+    /// The signal that comes then.
+    pub signal: std.sys.Signal = .Int
     /// Whether the client's sockets take no bytes.
     pub is_clogged: bool = false
 }
@@ -172,16 +174,18 @@ pub layer Town.Poll: std.sys.Poll needs { std.sys.Poll, Town, std.sim.ClockCtrl,
     ..
 }
 
-/// Has the signal of Ctrl-C arrive when its time has come.
+/// Has the signal arrive when its time has come.
 pub layer Town.Signals: std.sys.Signals needs { std.sys.Signals, Town, std.sim.ClockCtrl } {
     fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
         let now = std.sim.ClockCtrl.peek_ns()
-        let is_interrupted = false
+        let came: Option<std.sys.Signal> = .None
         Town.change { mut world =>
-            is_interrupted = world.interrupt_at is .Some(at) && at <= now
-            if is_interrupted { world.interrupt_at = .None }
+            if world.interrupt_at is .Some(at) && at <= now {
+                world.interrupt_at = .None
+                came = .Some(world.signal)
+            }
         }
-        if is_interrupted { .Some(.Int) } else { std.sys.Signals.try_recv(w)? }
+        if came is .Some(_) { came } else { std.sys.Signals.try_recv(w)? }
     }
     ..
 }

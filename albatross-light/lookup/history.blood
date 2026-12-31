@@ -59,7 +59,14 @@ priv struct Namer {
 
 /// All in a finding that can change.
 @derive(Eq)
-priv struct Listing { entries: Vec<Shown>, unproven: u64, lost: u64, has_more: bool, is_last: bool }
+priv struct Listing {
+    entries: Vec<Shown>
+    unproven: u64
+    lost: u64
+    has_more: bool
+    is_growing: bool
+    is_last: bool
+}
 
 priv fn new_history_question(address: albatross_light.account.Address, count: u64) -> HistoryQuestion {
     HistoryQuestion {
@@ -314,7 +321,8 @@ priv fn tell_history(
         q.unsettled_at = .Some(c.awake)
     }
     let listing = Listing {
-        entries: [], unproven: 0, lost: 0, has_more: order.len() > q.count, is_last: is_settled && !is_waiting
+        entries: [], unproven: 0, lost: 0, has_more: order.len() > q.count, is_growing: is_waiting
+        is_last: is_settled && !is_waiting
     }
     for place in order {
         if listing.entries.len() == q.count { break }
@@ -335,10 +343,12 @@ priv fn tell_history(
         }
     }
     if q.told is .Some(told) && told == listing && q.revoked is .None { return }
-    let Listing { entries, unproven, lost, has_more, is_last } = listing.clone()
+    let Listing { entries, unproven, lost, has_more, is_growing, is_last } = listing.clone()
     q.told = .Some(listing)
     q.revoked = .None
-    found.push(.History { address: q.address, entries, nodes: q.namers.len(), unproven, lost, has_more, is_last })
+    found.push(.History {
+        address: q.address, entries, nodes: q.namers.len(), unproven, lost, has_more, is_growing, is_last
+    })
 }
 
 /// Counts what isn't in the list although nodes have named it: what was given up, and what is still pursued.

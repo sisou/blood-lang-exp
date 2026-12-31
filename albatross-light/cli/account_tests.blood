@@ -408,7 +408,7 @@ test "if a block is replaced or was missed, account says so, and what is true or
             defer s.client.close()
             // The first question of a client has this number.
             s.found = [(1, finding.clone()) for finding in findings]
-            assert tell_accounts(mut s, [someone(1)])? == status
+            assert tell_accounts(mut s, [someone(1)], true)? == status
             assert std.sys.Stdio.Capture.stdout_text()? == out
             let synced = "synced: block 204 in epoch 1\n"
             assert std.sys.Stdio.Capture.stderr_text()? == "$synced$complaint"
@@ -430,7 +430,7 @@ test "Ctrl-C ends account with a failure if what was shown doesn't count any mor
             defer s.client.close()
             // The first question of a client has this number.
             s.found = [(1, first.clone()), (1, .Revoked { number: 1000, is_replaced })]
-            let status = tell_accounts(mut s, [someone(1)]) catch { Stop.Interrupted => 1, _ => ? }
+            let status = tell_accounts(mut s, [someone(1)], true) catch { Stop.Interrupted => 1, _ => ? }
             assert status == 1
             assert std.sys.Stdio.Capture.stderr_text()? == """
                 synced: block 204 in epoch 1

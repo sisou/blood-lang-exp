@@ -3,10 +3,10 @@ namespace albatross_light.cli
 test "sync names what is wrong with its arguments" {
     provide { Sandbox } {
         for (args, complaint) in [
-            ("sync moon", "expected one of: main, test, unit"),
-            ("sync test unit", "unexpected argument 'unit'"),
-            ("sync test --node", "a value is required for '--node <ADDRESS>'"),
-            ("sync test --twice", "unexpected argument '--twice'"),
+            ("sync moon", "expected one of: mainnet, testnet, unit"),
+            ("sync testnet unit", "unexpected argument 'unit'"),
+            ("sync testnet --node", "a value is required for '--node <ADDRESS>'"),
+            ("sync testnet --twice", "unexpected argument '--twice'"),
         ] {
             let ran = run(args.split(" "))?
             assert ran.status == 2 && ran.out == "" && ran.err.contains(complaint)
@@ -27,14 +27,15 @@ test "sync names what is wrong with addresses and files" {
         std.sys.write_text("cut.pem", "-----BEGIN CERTIFICATE-----\nMII")?
         for (args, complaint) in [
             ("unit", "no nodes of UnitAlbatross are known: name some with --node"),
-            ("test --node localhost:8443", "localhost:8443: not an address like /dns4/seed.example.com/tcp/443/wss"),
-            ("test --genesis nowhere.dat", "nowhere.dat: No such file or directory"),
-            ("test --genesis text.txt", "text.txt: not a block: it is neither the bytes of one nor whole bytes in hex"),
+            ("testnet --node localhost:8443", "localhost:8443: not an address like /dns4/seed.example.com/tcp/443/wss"),
+            ("testnet --genesis nowhere.dat", "nowhere.dat: No such file or directory"),
+            ("testnet --genesis text.txt",
+                "text.txt: not a block: it is neither the bytes of one nor whole bytes in hex"),
             ("unit --genesis micro.dat", "micro.dat: not an election block"),
             ("unit --genesis checkpoint.dat", "no chain of UnitAlbatross can start from this block"),
-            ("test --roots nowhere.pem", "nowhere.pem: No such file or directory"),
-            ("test --roots text.txt", "text.txt: no certificates"),
-            ("test --roots cut.pem", "cut.pem: no certificates: the certificate isn't valid"),
+            ("testnet --roots nowhere.pem", "nowhere.pem: No such file or directory"),
+            ("testnet --roots text.txt", "text.txt: no certificates"),
+            ("testnet --roots cut.pem", "cut.pem: no certificates: the certificate isn't valid"),
         ] {
             albatross_light.testkit.Town.change { mut w => w.interrupt_at = .Some(SECOND) }
             let ran = run("sync $args".split(" "))?
@@ -252,7 +253,7 @@ test "sync calls the built-in nodes if there are no others" {
     provide { Sandbox } {
         for (args, line) in [
             ("sync", "MainAlbatross from block 67953600, 14 known nodes")
-            ("sync test", "TestAlbatross from block 3032010, 4 known nodes")
+            ("sync testnet", "TestAlbatross from block 3032010, 4 known nodes")
         ] {
             albatross_light.testkit.Town.change { mut w => w.interrupt_at = .Some(0) }
             let ran = run(args.split(" "))?
@@ -269,7 +270,7 @@ test "sync calls the built-in nodes if there are no others" {
 
 test "sync can't go on if nobody can read what it says" {
     provide { std.sys.Env.Test, std.sys.Stdio.Full, std.sys.MemFs, Offline } {
-        assert perform(cli.parse<Args>(["sync", "test"])?) == 1
+        assert perform(cli.parse<Args>(["sync", "testnet"])?) == 1
     }
 }
 
@@ -297,7 +298,7 @@ test "news are told in a line each" {
                 "no connection to [::1]:8443: it sent false blocks a while ago")
             (.Doubt(.Version),
                 "warning: the blocks of several nodes have a version that this program doesn't know: it may be too old")
-            (.Interrupted, "")
+            (.Interrupted(.Int), "")
             (.Chain(.Fork(fork)),
                 "the validator NQ07 0000 0000 0000 0000 0000 0000 0000 0000 made two blocks for one slot")
             (.Chain(.ProtocolUpgrade { hash: election, version: 3 }),

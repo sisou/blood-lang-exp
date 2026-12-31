@@ -7,7 +7,7 @@ test "a command that needs the network names what is wrong with its options" {
     provide { Sandbox } {
         for (args, complaint) in [
             ("account unit $ALICE", "no nodes of UnitAlbatross are known: name some with --node")
-            ("account test $ALICE --node localhost:8443",
+            ("account testnet $ALICE --node localhost:8443",
                 "localhost:8443: not an address like /dns4/seed.example.com/tcp/443/wss")
             ("$ACCOUNT $NODE_1 $ALICE", "genesis.dat: No such file or directory")
         ] {
@@ -169,14 +169,15 @@ priv layer Background(from: u64, to: u64): std.sys.Poll needs { std.sys.Poll, st
 }
 
 test "a question waits until the program is in the foreground" {
-    provide { Sandbox, Keyboard(0), Background(0, 5 * SECOND) } {
+    // The first answer is meant for somebody else.
+    let steps: Vec<(u64, Step)> = [(SECOND, .Type("yes\n")), (5 * SECOND + 3 * GLANCE, .Type("no\n"))]
+    provide { Sandbox, ConsoleInput, Script(steps), Background(0, 5 * SECOND) } {
         found_accounts(1, 204, 100 * SECOND)?
         give_terminal(7)?
         let s = session_among(1)?
         defer s.client.close()
-        std.sys.Stdio.Capture.feed_text("yes\n")
-        assert ask_user(mut s, "Well? ")? == "yes"
-        assert std.sys.Clock.now() >= 5 * SECOND && std.sys.Clock.now() < 5 * SECOND + 4 * GLANCE
+        assert ask_user(mut s, "Well? ")? == "no"
+        assert std.sys.Clock.now() >= 5 * SECOND && std.sys.Clock.now() < 5 * SECOND + 5 * GLANCE
         assert std.sys.Stdio.Capture.stderr_text()? == """
             this runs in the background, and has a question once it doesn't
             synced: block 204 in epoch 1
@@ -199,20 +200,20 @@ test "a question waits until the program is in the foreground" {
 
 test "nothing is read in the background, and the question is asked again after that" {
     for end in [7 * SECOND, 4 * SECOND] {
-        provide { Sandbox, Keyboard(3 * SECOND), Background(3 * SECOND, 6 * SECOND) } {
+        // At first, this is meant for somebody else.
+        let steps: Vec<(u64, Step)> = [(7 * SECOND / 2, .Type("yes\n")), (13 * SECOND / 2, .Type("no\n"))]
+        provide { Sandbox, ConsoleInput, Script(steps), Background(3 * SECOND, 6 * SECOND) } {
             found_payments(1, 462, end)?
             let s = session_among(1)?
             defer s.client.close()
             catch_up(mut s)?
             std.sys.Stdio.Capture.clear_stderr()
-            // At first, this is meant for somebody else.
-            std.sys.Stdio.Capture.feed_text("yes\n")
             let answer = ask_user(mut s, "Well? ") catch { Stop.Interrupted => "ended", _ => ? }
             let told = std.sys.Stdio.Capture.stderr_text()?
             let line = "Well? this runs in the background, and has a question once it doesn't\n"
             let now = std.sys.Clock.now()
             if end > 6 * SECOND {
-                assert answer == "yes" && told == "${line}Well? " && now >= 6 * SECOND && now < end
+                assert answer == "no" && told == "${line}Well? " && now >= 6 * SECOND && now < end
                 assert head_number(s) >= 468
             } else {
                 assert answer == "ended" && told == line && now == end
@@ -236,15 +237,71 @@ priv layer Stopped(from: u64, to: u64, is_waiting: bool): std.sys.Poll
     ..
 }
 
-test "if the program was stopped at a question, it catches up and asks again" {
-    provide { Sandbox, Keyboard(2 * SECOND), Stopped(SECOND, 80 * SECOND, true) } {
+test "nothing of a long text that was pasted before a question is an answer to it" {
+    // The terminal takes the rest of it bit by bit, and it doesn't end with Enter.
+    let steps: Vec<(u64, Step)> = [
+        (0, .Type("yes\nyes\n")), (GLANCE / 2, .Type("yes\nye")), (GLANCE * 6 / 5, .Type("s\nyes\nyes"))
+        (GLANCE * 5 / 2, .Type("ye")), (2 * SECOND, .Type("no\n"))
+    ]
+    provide { Sandbox, ConsoleInput, Script(steps) } {
         found_accounts(1, 204, 100 * SECOND)?
         let s = session_among(1)?
         defer s.client.close()
         catch_up(mut s)?
         std.sys.Stdio.Capture.clear_stderr()
-        std.sys.Stdio.Capture.feed_text("yes\n")
-        assert ask_user(mut s, "Well? ")? == "yes"
+        assert ask_user(mut s, "Well? ")? == "no"
+        assert std.sys.Clock.now() >= 2 * SECOND && std.sys.Stdio.Capture.stderr_text()? == "Well? "
+    }
+}
+
+test "the question isn't asked if the last node leaves right before it" {
+    provide { Sandbox, ConsoleInput, Script([]) } {
+        found_accounts(1, 204, 5 * SECOND)?
+        let s = session_among(1)?
+        defer s.client.close()
+        catch_up(mut s)?
+        let end = std.sys.Clock.now() + GLANCE / 2
+        albatross_light.testkit.Town.change { mut w => w.hosts[0].until = end }
+        let answer: Option<str> = try ask_user(mut s, "Well? ")
+        assert answer is .None && !std.sys.Stdio.Capture.stderr_text()?.contains("Well? ")
+    }
+}
+
+test "the question isn't asked if the program goes to the background right before it" {
+    let steps: Vec<(u64, Step)> = [(4 * SECOND, .Type("no\n"))]
+    provide { Sandbox, ConsoleInput, Script(steps), Background(GLANCE / 2, 3 * SECOND) } {
+        found_accounts(1, 204, std.u64.MAX)?
+        give_terminal(42)?
+        let s = session_among(1)?
+        defer s.client.close()
+        catch_up(mut s)?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert ask_user(mut s, "Well? ")? == "no"
+        let away = "this runs in the background, and has a question once it doesn't\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "${away}Well? "
+    }
+}
+
+test "if there is a second signal at once, nothing that is still to be told gets lost" {
+    provide { Sandbox } {
+        found_accounts(1, 204, 0)?
+        let s = session_among(1)?
+        defer s.client.close()
+        s.untold = ["lost it, the last node"]
+        let lines: Option<Vec<str>> = try advance(mut s, .Some(0))
+        assert lines is .None && s.untold == ["lost it, the last node"]
+    }
+}
+
+test "if the program was stopped at a question, it catches up and asks again" {
+    let steps: Vec<(u64, Step)> = [(2 * SECOND, .Type("yes\n")), (161 * SECOND / 2, .Type("no\n"))]
+    provide { Sandbox, ConsoleInput, Script(steps), Stopped(SECOND, 80 * SECOND, true) } {
+        found_accounts(1, 204, 100 * SECOND)?
+        let s = session_among(1)?
+        defer s.client.close()
+        catch_up(mut s)?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert ask_user(mut s, "Well? ")? == "no"
         assert std.sys.Clock.now() >= 80 * SECOND && std.sys.Clock.now() < 81 * SECOND
         assert s.client.status() == .Synced && std.sys.Stdio.Capture.stderr_text()?.ends_with("Well? ")
         assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Well? ")
@@ -297,9 +354,22 @@ test "what a session is told goes to the user only if it matters" {
         for (item, line) in move cases { assert std.text.join(take_news(mut s, [item])?, "\n") == line }
         assert s.found == [(7, .NotFound(3))]
         // What comes together with Ctrl-C isn't lost.
-        let both: Vec<albatross_light.client.News> = [.Interrupted, .Found { question: 8, finding: .NotFound(4) }]
+        let both: Vec<albatross_light.client.News> = [.Interrupted(.Int), .Found { question: 8, finding: .NotFound(4) }]
         assert (try take_news(mut s, both)) is .Err(.Interrupted)
         assert s.found == [(7, .NotFound(3)), (8, .NotFound(4))]
+        // Neither is what there is to tell, and the client starts again nevertheless.
+        s.start = albatross_light.block.Checkpoint { block_number: 584, hash }
+        let news: Vec<albatross_light.client.News> = [
+            .Doubt(.Start), .Doubt(.Clock), .Interrupted(.Int), .Interrupted(.Term), .Interrupted(.Int)
+        ]
+        assert (try take_news(mut s, news)) is .Err(.Interrupted) && s.signal == .Some(.Term)
+        assert s.start == s.trusted && s.untold.len() == 3 && s.untold[0].starts_with("warning: ")
+        let lines = advance(mut s, .Some(0))?
+        assert lines[..3] == [
+            s.untold.get_cloned(0) ?? lines[0].clone(), "the nodes don't have block 584, which the last run got to"
+            "starting again from block 200"
+        ]
+        assert s.untold.is_empty()
         // As long as others help, it doesn't matter that one can't be reached.
         catch_up(mut s)?
         assert take_news(mut s, [.Unreachable { address, why: .Banned }])?.is_empty()
@@ -309,7 +379,7 @@ test "what a session is told goes to the user only if it matters" {
         assert next_finding(mut s, 7)? == .NotFound(3) && s.found.is_empty()
         // The same goes for what comes together with a wrong chain.
         let all: Vec<albatross_light.client.News> = [
-            .Interrupted, .Chain(.CheckpointMismatch(hash)), .Interrupted
+            .Interrupted(.Int), .Chain(.CheckpointMismatch(hash)), .Interrupted(.Int)
             .Found { question: 9, finding: .NotFound(6) }
         ]
         assert (try take_news(mut s, all)) is .Err(.WrongChain(other)) && other == hash

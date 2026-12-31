@@ -19,10 +19,10 @@ test "genesis blocks are shown" {
 
             """
 
-        // The main network is what you get without asking for one. The addresses and slots are from
+        // Mainnet is what you get without asking for one. The addresses and slots are from
         // `genesis/src/genesis/main-albatross.toml`.
         let main_network = run(["genesis"])?
-        assert main_network.out == run(["genesis", "main"])?.out
+        assert main_network.out == run(["genesis", "mainnet"])?.out
         for line in [
             "number            3456000",
             "checkpoint        67953600 f4cb12d4d526bcc70d2d7a3565bc3aad41e85814ef60e5eee479ee6ed348bd0d",
@@ -31,7 +31,7 @@ test "genesis blocks are shown" {
         ] {
             assert main_network.out.contains("$line\n")
         }
-        let test_network = run(["genesis", "test"])?.out
+        let test_network = run(["genesis", "testnet"])?.out
         assert test_network.starts_with("genesis block of TestAlbatross\n")
         assert test_network.contains("\nvalidators        14\n")
     }

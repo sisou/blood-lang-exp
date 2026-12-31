@@ -15,7 +15,7 @@ It connects to Nimiq's nodes by itself, catches up and follows the chain live. N
 - **Shows what an address owns**: its coins, its contract, its stake, and what kind of validator it is. Nodes have to prove all of it for a block that the client has checked itself.
 - **Shows what has happened** to an address: payments, stakes, contracts and rewards, or a single transaction by its hash. Each comes with a proof that it is in the chain.
 - **Sends payments**: it signs them itself, hands them to nodes, and tells whether they have arrived or never will.
-- **Decodes and hashes blocks** of the Albatross protocol, for the main network, the test network and upstream's unit test network, including their genesis blocks.
+- **Decodes and hashes blocks** of the Albatross protocol, for mainnet, testnet and upstream's unit test network, including their genesis blocks.
 - **Checks them** as upstream does: the rules for each block and its place in the chain, the proposer's signature, the random seed, and the votes for macro blocks and skip blocks.
 - **Follows the chain**: forks, changes of branch, validator elections, protocol upgrades, proofs that a proposer made two blocks for one slot, and forgetting old blocks.
 - **Catches up** by jumping from macro block to macro block (`push_macro`), or straight to an election block that the caller trusts (`push_pico_election`).
@@ -36,20 +36,21 @@ Install [Blood](https://blood-lang.org) 0.0.26, then:
 
 ```sh
 ./build.sh                                      # makes ./albatross-light
-./albatross-light sync test                     # follow the test network until Ctrl-C
-./albatross-light account test NQ07 0000 0000 0000 0000 0000 0000 0000 0000
-./albatross-light history test NQ07 0000 0000 0000 0000 0000 0000 0000 0000
-./albatross-light transaction test HASH         # what became of the transaction with this hash
+./albatross-light sync testnet                  # follow testnet until Ctrl-C
+./albatross-light account testnet NQ07 0000 0000 0000 0000 0000 0000 0000 0000
+./albatross-light history testnet NQ07 0000 0000 0000 0000 0000 0000 0000 0000
+./albatross-light transaction testnet HASH      # what became of the transaction with this hash
+./albatross-light shell testnet                 # stay connected and type such commands one after the other
 ./albatross-light keygen ~/nimiq.key            # make a new key and show its address
 ./albatross-light address ~/nimiq.key           # show it again
-./albatross-light send test --key ~/nimiq.key --to 'NQ..' --amount 12.5 --message 'Thank you!'
-./albatross-light genesis main                  # the first block of the main network and its validators
+./albatross-light send testnet --key ~/nimiq.key --to 'NQ..' --amount 12.5 --message 'Thank you!'
+./albatross-light genesis mainnet               # the first block of mainnet and its validators
 ./albatross-light block fixtures/genesis_test.dat
 ./albatross-light replay fixtures/chain_*.json  # push recorded blocks and compare with upstream
 blood test                                      # a few minutes, or half a minute with --release
 ```
 
-`sync` calls the seed nodes that upstream has in its configuration. `--node` calls others, `--once` stops as soon as the client is up to date, and `sync --help` shows the rest. The client only calls itself up to date if it is connected to three nodes, if two thirds of them agree with it, and if the latest block is less than a minute old. If it knows fewer nodes, it has to be connected to all; one that others told it only counts once a connection has worked. The clock of the computer has to be right. For the main network it starts from the election block that upstream's release trusts too, for the test network from the first block.
+`sync` calls the seed nodes that upstream has in its configuration. `--node` calls others, `--once` stops as soon as the client is up to date, and `sync --help` shows the rest. The client only calls itself up to date if it is connected to three nodes, if two thirds of them agree with it, and if the latest block is less than a minute old. If it knows fewer nodes, it has to be connected to all; one that others told it only counts once a connection has worked. The clock of the computer has to be right. On mainnet it starts from the election block that upstream's release trusts too, on testnet from the first block.
 
 So that the next run doesn't start from there again, the client keeps the number and hash of the last election block that it got to, in a small file in `~/.local/state/albatross-light` (or `$XDG_STATE_HOME/albatross-light`). Nothing else is stored. The next run trusts that block, so whoever can change the file can lead the client to another chain. If the nodes don't have the block, the client starts from the first known one again, and `--fresh` makes it do so in any case.
 
@@ -67,8 +68,8 @@ The nodes see the internet address of your computer, as they do with any client.
 `history` shows the latest 20 things that have happened to an address, or up to 500 with `--count`, and `transaction` shows a single one by its hash. The examples come from a local network:
 
 ```
-$ ./albatross-light transaction test 74631ac4e9a51bc0063c9fe712058f5f7b30896366c86d29b83b5a63d4056cdc
-connecting to test, catching up ...
+$ ./albatross-light transaction testnet 74631ac4e9a51bc0063c9fe712058f5f7b30896366c86d29b83b5a63d4056cdc
+connecting to testnet, catching up ...
 synced: block 3034383 in epoch 1
 from              NQ02 1PF8 XJUU TXMU ETJB 2GYH CPYB GNP8 KX2N
 to                NQ24 8AAM K52E PS4K 6VPE BKA1 BE9Y ANBV E307
@@ -92,11 +93,11 @@ The nodes that are asked learn that somebody at your computer's internet address
 `send` pays with such a key:
 
 ```
-$ ./albatross-light send test --key ~/nimiq.key --to 'NQ24 8AAM K52E PS4K 6VPE BKA1 BE9Y ANBV E307' \
+$ ./albatross-light send testnet --key ~/nimiq.key --to 'NQ24 8AAM K52E PS4K 6VPE BKA1 BE9Y ANBV E307' \
     --amount 12.5 --fee 0.00138 --message 'Thank you!'
-connecting to test, catching up ...
+connecting to testnet, catching up ...
 synced: block 3034275 in epoch 1
-network           test: its coins are worth nothing
+network           testnet: its coins are worth nothing
 from              NQ02 1PF8 XJUU TXMU ETJB 2GYH CPYB GNP8 KX2N
 to                NQ24 8AAM K52E PS4K 6VPE BKA1 BE9Y ANBV E307
 amount            12.50000 NIM
@@ -117,13 +118,38 @@ final             it has arrived in block 3034277
 
 What you should know before you use it:
 
-- **Try it on the test network first.** So far, `send` has only paid in local networks of upstream's nodes. For the main network it wants `--real-money`, because nobody has audited this program.
+- **Try it on testnet first.** So far, `send` has only paid in local networks of upstream's nodes. For mainnet it wants `--real-money`, because nobody has audited this program.
 - A payment can't be taken back. Before it asks, `send` refuses what would fail or can't be meant: an address whose check digits are wrong, NQ07 0000 0000 0000 0000 0000 0000 0000 0000, which nobody has the key of, a contract, more than the balance, more than five decimal places, or a fee of more than 10 NIM. It can't know whether an address belongs to whom you think.
 - **Don't send a payment again before the first one is final or has expired**, or both can be paid. A payment is signed for the next 600 blocks only. If it isn't in the chain when the last one of them is final, it never will be. `send` waits for that, also if the connection is lost for a while. A block should come every second, but nobody can promise that, so go by the numbers of the blocks and not by the clock.
 - If `send` is ended earlier, or if no node can show what has become of the payment, it names the last block that can have it, and the command that looks it up, and its exit status is 3. The status is 0 only if the payment has arrived for good, and 1 if it hasn't been sent, has failed or never will arrive. If `transaction` finds nothing, it names the last final block. Once that is the last block of the payment or a later one, the payment can't get into the chain any more, and `account` shows whether the money is still there.
 - `send` keeps no list of payments. If you have lost the hash, for example because the terminal was closed, let `sync` tell you the number of the present block. Once a block that is 700 higher is final, the payment can't get into the chain any more. Then look at the `history` of your own address, and with `account` at what it still has: nodes can keep a payment back, but not what it took from the balance.
 - Two payments of the same amount to the same address with the same fee and message are one and the same if they are signed after the same block. If you want to pay twice, wait for the first one, or use different messages.
 - Everybody can see payments and their messages for ever. The nodes that get a payment first also see the internet address of your computer.
+
+`shell` connects and catches up once, and then does what you type:
+
+```
+$ ./albatross-light shell testnet
+connecting to testnet, catching up ...
+synced: block 3077494 in epoch 2
+help shows what you can ask here, and quit or Ctrl-D ends this
+
+testnet> account NQ05 B6A9 UJP1 PGPK P8U9 68M9 X4D1 HP8M CQS2
+NQ05 B6A9 UJP1 PGPK P8U9 68M9 X4D1 HP8M CQS2
+account           basic
+balance           1 NIM
+
+as of             block 3077496, 2026-12-31 08:40:58 UTC
+                  not final yet, no other validator has built on it so far
+
+testnet> quit
+```
+
+- `account`, `history`, `transaction` and `send` are as above, but without the network and options like `--node`. `status` shows how far the client is, `help` shows all commands, and `help send` what one of them can do.
+- The first three return as soon as there is a proven answer. It says so if it isn't final yet. With `--wait` they wait for that, as outside. If nodes already know of something in a block that the client doesn't have yet, `history` waits for that in any case, but no more than twenty seconds, and shows a new list then.
+- Ctrl-C ends a command early, and the client stays connected. Lines that were typed or pasted for later are forgotten then, and also when `send` asks its question. `quit` or Ctrl-D ends the shell. Don't paste more than 4096 characters at a time: until the shell has read them, the terminal takes nothing else, not even Ctrl-C. Use a file for long lists. For a payment, the same rules hold as above: after Ctrl-C it can still arrive, so don't send it again before the block that `send` names is final.
+- To get back earlier lines with the arrow keys and to edit them, start it with [`rlwrap`](https://github.com/hanslub42/rlwrap): `rlwrap ./albatross-light shell testnet`. There, Ctrl-Z only stops `rlwrap`: the shell goes on with the lines that you have entered already. Ctrl-C ends them.
+- The lines can also come from a file or another program. Then there is no prompt, lines that begin with `#` are skipped, `send` needs `--yes`, Ctrl-C ends all of it, and the lines after a command that has failed are done nevertheless. The exit status is the highest one of all commands.
 
 As a library, the whole client:
 
@@ -160,11 +186,11 @@ During development the port was also compared with upstream on random chains (mo
 
 The client as a whole is tested in a simulated network whose nodes go away, fall silent or send false blocks. It has also followed local networks of upstream's own nodes for hours, through broken connections, slow lines and validator elections. There, what `account` shows for 44 addresses of all kinds was the same as what the nodes themselves say for the same block, while payments went on. So was the `history` of 104 addresses, with 2,619 entries. `send` paid there while connections broke, while blocks were replaced, while all nodes were started again and while validators were elected, and what it said about payments that arrived, failed or expired was what the nodes say.
 
-On Nimiq's public test network, only `sync` was tried. **Nothing was tried on the main network yet.**
+On Nimiq's public testnet, only `sync` was tried. **Nothing was tried on mainnet yet.**
 
 ### Blocks of the real network
 
-[`fixtures/chain_testnet.json`](fixtures/chain_testnet.json) is a recording of Nimiq's public test network from 30 December 2026. It has all 408 election blocks since genesis on 10 June, among them the change to version 2 of the protocol, the last checkpoint block, and each of the 209 blocks after it. The port does the same as upstream with all 618, and needs 5 seconds for it. There are no forks or skip blocks in it; only the made-up chains cover those.
+[`fixtures/chain_testnet.json`](fixtures/chain_testnet.json) is a recording of Nimiq's public testnet from 30 December 2026. It has all 408 election blocks since genesis on 10 June, among them the change to version 2 of the protocol, the last checkpoint block, and each of the 209 blocks after it. The port does the same as upstream with all 618, and needs 5 seconds for it. There are no forks or skip blocks in it; only the made-up chains cover those.
 
 To make another recording and compare the two clients on it:
 
@@ -173,7 +199,7 @@ oracle/record.sh testnet.json
 ./albatross-light replay testnet.json
 ```
 
-The recorder uses upstream's network code. It downloads every election block since genesis and the last checkpoint block, follows the chain for three minutes, then gives all of it to upstream's light client and writes down each block and what came of it. `oracle/record.sh --help` lists the options, such as `--network main`.
+The recorder uses upstream's network code. It downloads every election block since genesis and the last checkpoint block, follows the chain for three minutes, then gives all of it to upstream's light client and writes down each block and what came of it. `oracle/record.sh --help` lists the options, such as `--network mainnet`.
 
 It needs Git, Perl, Rust 1.97.1 or newer, [the packages that upstream is built with](https://github.com/nimiq/core-rs-albatross#installation), and a network that allows WebSocket connections. The build takes minutes and 5 GB in a temporary folder. To record more than once, set `CARGO_TARGET_DIR` to a folder that keeps most of it.
 

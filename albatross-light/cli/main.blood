@@ -13,7 +13,7 @@ replaced any more, later ones can.
 
 account, history and transaction show what nodes can prove. The first answer can depend on the latest
 blocks, which can still be replaced, so these commands wait until that is ruled out, or until Ctrl-C.
-On main and test, every 60th block makes itself and all blocks before it final. Blocks that have come by
+On mainnet and testnet, every 60th block makes itself and all blocks before it final. Blocks that have come by
 then can have changed something again. Nobody can prove that history has found everything.
 
 These commands and send need nodes, and wait for them until Ctrl-C if they can't reach any or if too few
@@ -31,6 +31,19 @@ payment was sent and it isn't certain yet what becomes of it.
 priv enum Args {
     /// Connect to a network and follow its chain
     Sync(Follow)
+    @cli.Command(help: """
+        Stay connected, and do what is typed line by line
+
+        Each line is a command: account, history, transaction and send are as outside, but
+        without the network and how to get there. The first three don't wait until an answer
+        is final unless there is a --wait. help shows all of it.
+
+        Ctrl-C ends a command early, but not the shell. That is done by quit, or by Ctrl-D.
+
+        The lines can also come from a file or another program. Then Ctrl-C ends all of it.
+        The exit status is the highest one of all commands.
+        """)
+    Shell(Visit)
     /// Show what addresses own, with a proof for everything
     Account(Owned)
     /// Show what has happened to an address, with a proof for everything
@@ -63,7 +76,7 @@ priv enum Args {
     }
     /// Show the genesis block that a client of a network starts from
     Genesis {
-        @cli.Command(positional: true, default: "main", help: "The network")
+        @cli.Command(positional: true, default: "mainnet", help: "The network")
         network: Network
     }
     /// Decode a block and check what can be checked without its chain
@@ -82,10 +95,10 @@ priv enum Args {
 
 /// The networks whose genesis block is built in.
 @derive(Copy, Eq, cli.Value)
-priv enum Network { Main, Test, Unit }
+priv enum Network { Mainnet, Testnet, Unit }
 
 priv fn network_id(network: Network) -> albatross_light.block.NetworkId {
-    match network { .Main => .MainAlbatross, .Test => .TestAlbatross, .Unit => .UnitAlbatross }
+    match network { .Mainnet => .MainAlbatross, .Testnet => .TestAlbatross, .Unit => .UnitAlbatross }
 }
 
 /// The program.
@@ -119,6 +132,7 @@ priv fn perform(args: Args) -> u8 needs { System } {
     try {
         match args {
             .Sync(plan) => follow(plan)?,
+            .Shell(plan) => open_shell(plan)?,
             .Account(plan) => show_accounts(plan)?,
             .History(plan) => show_history(plan)?,
             .Transaction(plan) => show_transaction(plan)?,

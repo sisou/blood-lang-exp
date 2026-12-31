@@ -85,7 +85,7 @@ priv fn words(item: News, chain: albatross_light.chain.Blockchain) -> str {
         .Chain(_) => "something else",
         .Doubt(doubt) => "$doubt",
         .Found { question, finding } => "answer $question: ${in_words(finding)}",
-        .Interrupted => "interrupted",
+        .Interrupted(_) => "interrupted",
     }
 }
 

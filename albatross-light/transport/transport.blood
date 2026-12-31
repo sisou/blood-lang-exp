@@ -41,8 +41,8 @@ pub enum Event {
     /// There is room again after `send` refused.
     Drained { id: u64 }
     Closed { id: u64, why: Why }
-    /// The user pressed Ctrl-C, or the program was asked to end.
-    Interrupted
+    /// The user pressed Ctrl-C, which is `Int`, or the program was asked to end.
+    Interrupted(std.sys.Signal)
 }
 
 priv const SECOND: u64 = 1_000_000_000
@@ -222,7 +222,7 @@ pub fn Transport.poll(mut t: Transport, mut events: Vec<Event>, until: Option<u6
         if t.find(event.token.raw) is .Some(i) { t.on_ready(i, event) }
     }
     t.ready = move ready
-    while std.sys.Signals.try_recv(t.signals)? is .Some(_) { t.early.push(.Interrupted) }
+    while std.sys.Signals.try_recv(t.signals)? is .Some(signal) { t.early.push(.Interrupted(signal)) }
     t.end_lookups()
     t.expire()
     events.append_move(std.mem.take(mut t.early))

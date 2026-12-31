@@ -249,7 +249,8 @@ test "history fails if something isn't proven any more at the end, however it en
     let list: Vec<albatross_light.lookup.Shown> = [paid(payment([]), true)]
     let hint = "albatross-light: what isn't proven any more can be in the chain all the same: look it up again\n"
     for (lost, is_last, status, complaint) in [
-        (0u64, true, 0u8, ""), (0, false, 0, ""), (2, true, 1, hint.clone()), (2, false, 1, hint)
+        (0u64, true, 0u8, ""), (0, false, 0, ""), (2, true, 1, hint.clone())
+        (2, false, 1, "albatross-light: stopped\n$hint")
     ] {
         provide { Sandbox } {
             found_accounts(1, 204, 5 * SECOND)?
@@ -257,9 +258,10 @@ test "history fails if something isn't proven any more at the end, however it en
             defer s.client.close()
             // The first question of a client has this number.
             s.found = [(1, .History {
-                address: someone(1), entries: list.clone(), nodes: 1, unproven: 0, lost, has_more: false, is_last
+                address: someone(1), entries: list.clone(), nodes: 1, unproven: 0, lost, has_more: false
+                is_growing: false, is_last
             })]
-            assert tell_history(mut s, someone(1), 20)? == status
+            assert tell_history(mut s, someone(1), 20, true)? == status
             assert std.sys.Stdio.Capture.stderr_text()? == "synced: block 204 in epoch 1\n$complaint"
             // Without a last word, only Ctrl-C ends it.
             assert (std.sys.Clock.now() == 5 * SECOND) != is_last
@@ -267,10 +269,85 @@ test "history fails if something isn't proven any more at the end, however it en
     }
 }
 
+test "a session that doesn't wait until a history is final still waits for blocks that nodes have named" {
+    let list = two_payments(false)
+    for (growing, count) in [([false, false], 1u64), ([true, false], 2), ([true, true], 2)] {
+        provide { Sandbox } {
+            found_accounts(1, 204, std.u64.MAX)?
+            let s = session_among(1)?
+            defer s.client.close()
+            s.found = []
+            for i in 0..2u64 {
+                // The first question of a client has this number.
+                s.found.push((1, .History {
+                    address: someone(1), entries: list[1 - i..].to_vec(), nodes: 1, unproven: 0, lost: 0
+                    has_more: false, is_growing: growing[i], is_last: false
+                }))
+            }
+            assert tell_history(mut s, someone(1), 20, false)? == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.split("All of this is proven.").len() == count + 1
+            // Nobody waits for ever for them.
+            assert (std.sys.Clock.now() >= 20 * SECOND) == growing[1] && std.sys.Clock.now() < 21 * SECOND
+        }
+    }
+}
+
+/// Takes fifteen seconds for each output.
+priv layer Slow: std.sys.Stdio needs { std.sys.Stdio, std.sim.ClockCtrl } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sim.ClockCtrl.advance(15 * SECOND)
+        std.sys.Stdio.write_out(bytes)?
+    }
+    ..
+}
+
+test "a session doesn't wait longer for a history because there is always something new" {
+    let list = two_payments(false)
+    provide { Sandbox, Slow } {
+        found_accounts(1, 204, std.u64.MAX)?
+        let s = session_among(1)?
+        defer s.client.close()
+        s.found = []
+        for i in 0..2u64 {
+            // The first question of a client has this number.
+            s.found.push((1, .History {
+                address: someone(1), entries: list[1 - i..].to_vec(), nodes: 1, unproven: 0, lost: 0
+                has_more: false, is_growing: true, is_last: false
+            }))
+        }
+        assert tell_history(mut s, someone(1), 20, false)? == 0
+        // Twenty seconds from the first list on.
+        assert std.sys.Clock.now() / SECOND == 35
+    }
+}
+
+test "if the blocks that nodes have named don't come, history still says what isn't proven any more" {
+    provide { Sandbox } {
+        found_accounts(1, 204, std.u64.MAX)?
+        let s = session_among(1)?
+        defer s.client.close()
+        // The first question of a client has this number.
+        s.found = [
+            (1, .History {
+                address: someone(1), entries: two_payments(false), nodes: 1, unproven: 0, lost: 0, has_more: false
+                is_growing: true, is_last: false
+            })
+            (1, .Revoked { number: 900, is_replaced: true })
+        ]
+        assert tell_history(mut s, someone(1), 20, false)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == """
+            synced: block 204 in epoch 1
+            albatross-light: ${fate_text(900, true)}, so not all that was shown is proven any more
+            albatross-light: what isn't proven any more can be in the chain all the same: look it up again
+
+            """
+    }
+}
+
 test "Ctrl-C ends history with a failure if something that was shown isn't proven any more, and says why" {
     let shown = albatross_light.lookup.Finding.History {
         address: someone(1), entries: two_payments(false), nodes: 3, unproven: 0, lost: 0, has_more: false
-        is_last: false
+        is_growing: false, is_last: false
     }
     let replaced: albatross_light.lookup.Finding = .Revoked { number: 900, is_replaced: true }
     let missed: albatross_light.lookup.Finding = .Revoked { number: 900, is_replaced: false }
@@ -298,7 +375,7 @@ test "Ctrl-C ends history with a failure if something that was shown isn't prove
             defer s.client.close()
             // The first question of a client has this number.
             s.found = [(1, finding.clone()) for finding in findings]
-            assert tell_history(mut s, someone(1), 20)? == if complaint == "" { 0u8 } else { 1 }
+            assert tell_history(mut s, someone(1), 20, true)? == if complaint == "" { 0u8 } else { 1 }
             assert std.sys.Stdio.Capture.stderr_text()? == "synced: block 204 in epoch 1\n$complaint"
             let list = Listed {
                 entries: two_payments(false), nodes: 3, unproven: 0, lost: 0, has_more: false, count: 20
@@ -360,7 +437,7 @@ test "a transaction that isn't proven any more is no success, and it's said to b
             defer s.client.close()
             // The first question of a client has this number.
             s.found = [(1, finding.clone()) for finding in findings]
-            assert tell_transaction(mut s, payment([]).hash())? == 1
+            assert tell_transaction(mut s, payment([]).hash(), true)? == 1
             assert std.sys.Stdio.Capture.stderr_text()? == "synced: block 204 in epoch 1\n$complaint"
         }
     }

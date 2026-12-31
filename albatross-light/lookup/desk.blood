@@ -55,6 +55,9 @@ pub enum Finding {
         /// Whether there can be more: nodes have named things that nobody was asked for, or may know of more than they
         /// could name.
         has_more: bool
+        /// Whether nodes have named something in a block that our chain doesn't have yet. It isn't counted. Within
+        /// twenty seconds, either the block comes or nobody waits for it any more, and then this is told again.
+        is_growing: bool
         is_last: bool
     }
     /// A transaction, or something else with a hash. This comes as soon as it's proven, and again after `Revoked`,
@@ -326,9 +329,11 @@ priv fn Desk.open(mut d: Desk, move topic: Topic) -> u64 {
     d.last_question
 }
 
-/// Ends a question before its last finding.
-pub fn Desk.close(mut d: Desk, question: u64, mut actions: Vec<Action>) {
+/// Ends a question before its last finding. Returns whether nodes may have got the payment that it is about.
+pub fn Desk.close(mut d: Desk, question: u64, mut actions: Vec<Action>) -> bool {
+    let is_out = d.courier.publications.any { p => p.question == question && p.nodes > 0 }
     d.questions.retain { q => q.number != question }
     end_question(mut d.courier, question)
     actions.append_move(std.mem.take(mut d.courier.actions))
+    is_out
 }

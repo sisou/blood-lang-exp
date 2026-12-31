@@ -24,7 +24,7 @@ use nimiq_primitives::{networks::NetworkId, policy::Policy};
 struct Args {
     /// The file to write
     file: PathBuf,
-    #[arg(long, value_enum, default_value = "test")]
+    #[arg(long, value_enum, default_value = "testnet")]
     network: Net,
     /// How long to follow the chain. A batch takes a minute
     #[arg(long, default_value_t = 180)]
@@ -39,28 +39,28 @@ struct Args {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Net {
-    Test,
-    Main,
+    Testnet,
+    Mainnet,
 }
 
 impl Net {
     fn id(self) -> NetworkId {
         match self {
-            Net::Test => NetworkId::TestAlbatross,
-            Net::Main => NetworkId::MainAlbatross,
+            Net::Testnet => NetworkId::TestAlbatross,
+            Net::Mainnet => NetworkId::MainAlbatross,
         }
     }
 
     /// From `lib/src/config/config_file/client.example.toml`.
     fn seeds(self) -> Vec<Multiaddr> {
         let seeds: &[&str] = match self {
-            Net::Test => &[
+            Net::Testnet => &[
                 "/dns4/seed1.pos.nimiq-testnet.com/tcp/8443/wss",
                 "/dns4/seed2.pos.nimiq-testnet.com/tcp/8443/wss",
                 "/dns4/seed3.pos.nimiq-testnet.com/tcp/8443/wss",
                 "/dns4/seed4.pos.nimiq-testnet.com/tcp/8443/wss",
             ],
-            Net::Main => &[
+            Net::Mainnet => &[
                 "/dns4/aurora.seed.nimiq.com/tcp/443/wss",
                 "/dns4/catalyst.seed.nimiq.network/tcp/443/wss",
                 "/dns4/cipher.seed.nimiq-network.com/tcp/443/wss",
@@ -145,8 +145,8 @@ async fn run(args: Args) -> Result<(), String> {
         last.block.block_number()
     );
     let name = match args.network {
-        Net::Test => "testnet",
-        Net::Main => "mainnet",
+        Net::Testnet => "testnet",
+        Net::Mainnet => "mainnet",
     };
     let recording = collector.record(network).await.finish(name);
     let mut results = BTreeMap::new();

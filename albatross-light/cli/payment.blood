@@ -34,39 +34,46 @@ priv fn follow_payment(
     let hash = signed.hash
     let last = albatross_light.transaction.last_block(signed.transfer.validity_start, s.client.chain().policy())
     let question = s.client.pay(signed, head)
+    defer s.client.forget_question(question)
     let p = Followed { question, fee: plan.fee, last, due: std.sys.Clock.now() + GRACE }
     let status = try { watch_payment(mut s, mut p)? } catch {
         std.sys.IoError { kind, .. } => {
             complain("cannot go on: ${kind.message()}")
             // The client doesn't say any more whether a node has got it.
             p.is_sent = true
-            return leave_open(s, plan, hash, p)
+            // A session doesn't get far after that either.
+            return leave_open(s, plan, hash, p, false)
         }
         why => {
             // The last things that the client has found out may be all that there is to know.
-            tell_findings(mut s, mut p) ?? {
+            let end = tell_findings(mut s, mut p)
+            if end is .Some(status) && status != 0 { complain("stopped") }
+            end ?? {
                 end_early(mut s, why)
-                return leave_open(s, plan, hash, p)
+                // Unless the program ends now, a node gets what is on its way to it, also if that wasn't told yet.
+                let is_out = s.client.forget_question(question)
+                if is_out && (why != .Interrupted || goes_on(s)) { p.is_sent = true }
+                return leave_open(s, plan, hash, p, goes_on(s))
             }
         }
     }
     if status == UNSURE {
         complain("don't send it again before you know what became of it. This looks it up:")
-        insist("${search_command(plan, hash)}\n")
+        insist("${search_command(plan, hash, goes_on(s))}\n")
     }
     status
 }
 
-/// Tells what the user has to know if the program ends before it's certain what becomes of the payment. Returns the
-/// exit status.
-priv fn leave_open(s: Session, plan: Plan, hash: albatross_light.transaction.TransactionHash, p: Followed) -> u8
-    needs { std.sys.Stdio, std.sys.Env }
-{
+/// Tells what the user has to know if `send` ends before it's certain what becomes of the payment. Returns the exit
+/// status. `is_inside` is about the command that looks it up, see `search_command`.
+priv fn leave_open(
+    s: Session, plan: Plan, hash: albatross_light.transaction.TransactionHash, p: Followed, is_inside: bool,
+) -> u8 needs { std.sys.Stdio, std.sys.Env } {
     // Only this program has it, and forgets it now.
     if !p.is_sent && p.place is .None { return refuse("no node has got the payment") }
     complain(open_text(p.place, p.last, s.client.chain().macro_head().header().block_number))
     complain("don't send it again before block ${p.last} is final, and only if this doesn't find it then:")
-    insist("${search_command(plan, hash)}\n")
+    insist("${search_command(plan, hash, is_inside)}\n")
     UNSURE
 }
 
@@ -83,14 +90,18 @@ priv fn open_text(place: Option<u32>, last: u32, final_head: u32) -> str {
     }
 }
 
-/// The command that shows what became of a payment, for the shell that has started this program. It has the options
-/// that lead to the same network.
-priv fn search_command(plan: Plan, hash: albatross_light.transaction.TransactionHash) -> str needs { std.sys.Env } {
+/// The command that shows what became of a payment. If the session goes on, it is one for its prompt. Otherwise, it's
+/// for the shell that has started this program, with the options that lead to the same network.
+priv fn search_command(plan: Plan, hash: albatross_light.transaction.TransactionHash, is_inside: bool) -> str
+    needs { std.sys.Env }
+{
+    if is_inside { return "transaction ${hash.to_hex()}" }
+    let reach = plan.reach
     let words: Vec<str> = ["albatross-light", "transaction", network_word(plan.network), hash.to_hex()]
     if std.sys.Env.arg0_bytes() is .Some(name) { words[0] = shell_word(name) }
-    for node in plan.reach.node { words.push("--node=${shell_word(std.bytes.of_str(node))}") }
-    if plan.reach.genesis is .Some(path) { words.push("--genesis=${shell_word(path.view_of())}") }
-    if plan.reach.roots is .Some(path) { words.push("--roots=${shell_word(path.view_of())}") }
+    for node in reach.node { words.push("--node=${shell_word(std.bytes.of_str(node))}") }
+    if reach.genesis is .Some(path) { words.push("--genesis=${shell_word(path.view_of())}") }
+    if reach.roots is .Some(path) { words.push("--roots=${shell_word(path.view_of())}") }
     std.text.join(words, " ")
 }
 

@@ -16,7 +16,7 @@ priv fn told_histories(mut s: Scene) -> Vec<str> fails { std.NotFound } {
             told.push(finding_name(finding))
             continue
         }
-        let .History { address, entries, nodes, unproven, lost, has_more, is_last } = finding else {
+        let .History { address, entries, nodes, unproven, lost, has_more, is_growing, is_last } = finding else {
             fail std.NotFound {}
         }
         assert address == person(1)
@@ -29,6 +29,7 @@ priv fn told_histories(mut s: Scene) -> Vec<str> fails { std.NotFound } {
         if unproven > 0 { words.push("without $unproven") }
         if lost > 0 { words.push("$lost lost") }
         if has_more { words.push("and more") }
+        if is_growing { words.push("and soon more") }
         if is_last { words.push("final") }
         told.push(std.text.join(words, " "))
     }
@@ -139,7 +140,8 @@ test "an empty history is an answer" {
         look(mut s)
         for peer in 1u64..=3 { answer_truly(mut s, past, peer)? }
         assert take_findings(mut s) == [Finding.History {
-            address: person(77), entries: [], nodes: 3, unproven: 0, lost: 0, has_more: false, is_last: true
+            address: person(77), entries: [], nodes: 3, unproven: 0, lost: 0, has_more: false
+            is_growing: false, is_last: true
         }]
         assert s.ended == [question]
     }
@@ -539,13 +541,13 @@ test "something in a block that hasn't come yet is told when the block comes, or
             reply(mut s, 1, receipts_at(past, hash_at(later, 1167)?, person(1), 24))?
             answer_all(mut s, past, 1)?
             // There are two more, but nobody waits for them with the rest.
-            assert told_histories(mut s)? == ["1160 1133 1128 1101 by 1 and more"] && s.ended.is_empty()
+            assert told_histories(mut s)? == ["1160 1133 1128 1101 by 1 and more and soon more"] && s.ended.is_empty()
             if comes {
                 play(mut s)?
                 play(mut s)?
                 assert proofs_asked(s) == "1: 1 at 1162"
                 answer_all(mut s, past, 1)?
-                assert told_histories(mut s)? == ["1162? 1160 1133 1128 by 1 and more"]
+                assert told_histories(mut s)? == ["1162? 1160 1133 1128 by 1 and more and soon more"]
             } else {
                 pass(mut s, 20 * SECOND - 1)
                 assert take_findings(mut s).is_empty()
@@ -554,6 +556,23 @@ test "something in a block that hasn't come yet is told when the block comes, or
                 assert told_histories(mut s)? == ["1160 1133 1128 1101 by 1 and more final"]
             }
         }
+    }
+}
+
+test "if not all is proven after ten seconds, the list says as well that there is something in later blocks" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = quiet_scene(1160)?
+        for _ in 0..2 { let _ = join(mut s, OLD_INDEX) }
+        let (later, _) = quiet_scene(1167)?
+        let _ = ask_history_of(mut s, 4)
+        // The first node says nothing more after this. The other one knows of two things in blocks that are to come.
+        reply(mut s, 1, invented(1160, 0, 25, 1))?
+        reply(mut s, 2, receipts_at(past, hash_at(later, 1167)?, person(1), 24))?
+        pass(mut s, 5 * SECOND)
+        for _ in 0..3 { answer_all(mut s, past, 2)? }
+        pass(mut s, 10 * SECOND)
+        let told = told_histories(mut s)?
+        assert told.len() == 1 && told[0].contains(" without ") && told[0].ends_with(" and soon more")
     }
 }
 

@@ -5,20 +5,20 @@ priv bundle Asking = {
     std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, ConsoleStore, ConsoleMode
 }
 
-/// Asks something, and lets the user type these things one after the other, each a moment after the last look. Returns
-/// what comes back, and after how many of them.
+/// Lets the user type these things one after the other, each a moment after the last look. Returns what comes back, and
+/// after how many of them.
 priv fn type_in(parts: Vec<str>) -> (str, u64)
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Tty, std.sys.Stdio.CaptureControl }
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Stdio.CaptureControl }
     fails { std.sys.IoError, std.NotFound }
 {
-    let prompt = open_prompt("Well? ")?
+    let prompt = open_input()?
     defer close_prompt(mut prompt)
     let count: u64 = 0
     for part in parts {
-        if read_line(mut prompt)? is .Some(_) { fail std.NotFound {} }
+        if answer_in(read_typed(mut prompt)?) is .Some(_) { fail std.NotFound {} }
         std.sys.Stdio.Capture.feed_text(part)
         count += 1
-        if read_line(mut prompt)? is .Some(line) { return (line, count) }
+        if answer_in(read_typed(mut prompt)?) is .Some(line) { return (line, count) }
         // Whatever comes before Enter, not all of it is kept.
         if prompt.typed.len() > MAX_LINE { fail std.NotFound {} }
     }
@@ -26,8 +26,8 @@ priv fn type_in(parts: Vec<str>) -> (str, u64)
 }
 
 test "an answer is what the user types before Enter" {
-    let long = "y".repeat(MAX_LINE)
-    let longest = "y".repeat(MAX_LINE - 1)
+    let long = "y".repeat(MAX_LINE + 1)
+    let longest = "y".repeat(MAX_LINE)
     let cases: Vec<(Vec<str>, str, u64)> = [
         (["yes\n"], "yes", 1), (["yes\r\n"], "yes", 1), (["\n"], "", 1), (["ye", "s", "\n"], "yes", 3)
         (["  yes \n"], "  yes ", 1), (["yes\n\n"], "yes", 1), (["no\nyes\n"], "no", 1), (["y", "\r", "\n"], "y", 3)
@@ -38,17 +38,21 @@ test "an answer is what the user types before Enter" {
     for (parts, line, count) in cases {
         provide { Asking, Keyboard(0) } {
             assert type_in(parts)? == (line.clone(), count)
-            assert std.sys.Stdio.Capture.stderr_text()? == "Well? " && std.sys.Stdio.Capture.stdout_text()? == ""
         }
     }
 }
 
-/// Lets the program read what was typed on the terminal, but only whole lines, as usual.
+/// Lets the program read what was typed on the terminal, but only whole lines, as usual, or the rest at the end.
 priv layer ConsoleInput: std.sys.Stdio needs { std.sys.Stdio, Console } {
     fn read_in(mut into: std.bytes.Bytes) -> u64 {
         let line = ""
         Console.change { mut c =>
-            let .Ok(parts) = try c.typed.split_once("\n") else { return }
+            line = std.mem.take(mut c.part)
+            if line != "" { return }
+            let .Ok(parts) = try c.typed.split_once("\n") else {
+                if c.has_ended { line = std.mem.take(mut c.typed) }
+                return
+            }
             line = "${parts.before}\n"
             c.typed = parts.after
         }
@@ -71,30 +75,40 @@ priv layer ConsolePoll: std.sys.Poll needs { std.sys.Poll, Console } {
     ..
 }
 
-test "what was typed before the question is no answer to it, not even without Enter" {
+test "what was typed can be thrown away, also without Enter, and the terminal is as before then" {
     for early in ["", "yes", "yes\n", "yes\nyes\n", "\nyes"] {
         for (typed, answer) in [("\n", ""), ("no\n", "no"), ("yes\n", "yes")] {
             provide { Asking, ConsoleInput, ConsolePoll } {
+                std.sys.Stdio.Capture.set_tty(true)
                 Console.change { mut c => c.typed = early.clone() }
-                let prompt = open_prompt("Well? ")?
+                let prompt = open_input()?
                 defer close_prompt(mut prompt)
-                assert read_line(mut prompt)? is .None
+                drop_typed()?
+                let is_raw = true
+                Console.change { mut c => is_raw = c.is_raw }
+                assert !is_raw && read_typed(mut prompt)? == .Nothing
                 Console.change { mut c => c.typed.push(typed) }
-                assert read_line(mut prompt)? == .Some(answer.clone())
+                assert answer_in(read_typed(mut prompt)?) == .Some(answer.clone())
             }
         }
     }
 }
 
-test "the terminal is as before while the question waits, and also if the question can't be written" {
-    for (until, is_asked) in [(std.u64.MAX, true), (0, false)] {
-        provide { Asking, Unread(std.u64.MAX, until) } {
-            Console.change { mut c => c.ignores_sigpipe = true }
-            let prompt = try open_prompt("Well? ")
-            assert prompt is .Ok(_) == is_asked
-            let is_raw = true
-            Console.change { mut c => is_raw = c.is_raw }
-            assert !is_raw
+test "a line of a terminal is never done without Enter, nor if the terminal may have cut it" {
+    let longest = "y".repeat(MAX_LINE)
+    // What is read each time, one after the other, and what the user has typed then. The empty one is Ctrl-D.
+    let cases: Vec<(str, Typed)> = [
+        ("yes\n", .Line(['y', 'e', 's'])), ("yes\r\n", .Line(['y', 'e', 's'])), ("\n", .Line([])), ("yes", .Cut)
+        ("\n", .Line([])), ("$longest\n", .Line(std.bytes.of_str(longest))), ("${longest}y\n", .TooLong)
+        ("${longest}y", .Cut), ("no\n", .Line(['n', 'o'])), ("", .End)
+    ]
+    provide { Asking, Ended } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let prompt = open_input()?
+        defer close_prompt(mut prompt)
+        for (text, typed) in cases {
+            std.sys.Stdio.Capture.feed_text(text)
+            assert read_typed(mut prompt)? == typed
         }
     }
 }
@@ -112,13 +126,10 @@ priv layer Ended(): std.sys.Poll needs { std.sys.Poll } {
 test "an answer is empty if the input ends before Enter" {
     for typed in ["", "yes"] {
         provide { Asking, Ended } {
-            let prompt = open_prompt("Well? ")?
+            let prompt = open_input()?
             defer close_prompt(mut prompt)
             std.sys.Stdio.Capture.feed_text(typed)
-            if typed != "" { assert read_line(mut prompt)? is .None }
-            assert read_line(mut prompt)? == .Some("")
-            // What comes next has a line of its own.
-            assert std.sys.Stdio.Capture.stderr_text()? == "Well? \n"
+            assert answer_in(read_typed(mut prompt)?) == .Some("")
         }
     }
 }
@@ -140,4 +151,49 @@ test "only somebody at a terminal can answer" {
 priv layer AllBut(other: i32): std.sys.Stdio needs { std.sys.Stdio } {
     fn is_tty(fd: i32) -> bool { fd != other }
     ..
+}
+
+/// Standard input is a file, so nobody can wait for it.
+priv layer NoWaiting(): std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest)
+        fails { std.sys.IoError }
+    {
+        if fd == INPUT { fail std.sys.io(.Denied, "") }
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    ..
+}
+
+test "lines can come from a file, and the last one needs no end" {
+    provide { Asking, NoWaiting } {
+        let long = "y".repeat(MAX_LINE + 1)
+        std.sys.Stdio.Capture.feed_text("a\n\r\n$long\nb\r\nc")
+        let input = open_input()?
+        defer close_prompt(mut input)
+        let wanted: Vec<Typed> = [
+            .Line(['a']), .Line([]), .TooLong, .Line(['b']), .Rest(['c']), .End, .End
+        ]
+        for typed in wanted { assert read_typed(mut input)? == typed }
+    }
+}
+
+test "a line that is too long is refused once, and its tail isn't a line, however it comes" {
+    let long = "y".repeat(MAX_LINE + 1)
+    for (end, last) in [("\nb\n", Typed.Line(['b'])), ("", .End)] {
+        for parts in [
+            [long.clone(), "quit"], ["quit", long.clone()], [long.clone(), long.clone()], [long.clone(), ""]
+        ] {
+            provide { Asking, Keyboard(0) } {
+                let input = open_input()?
+                defer close_prompt(mut input)
+                for part in parts {
+                    std.sys.Stdio.Capture.feed_text(part)
+                    assert read_typed(mut input)? == .Nothing
+                }
+                std.sys.Stdio.Capture.feed_text(end)
+                input.has_ended = end == ""
+                assert read_typed(mut input)? == .TooLong && read_typed(mut input)? == last
+            }
+        }
+    }
 }

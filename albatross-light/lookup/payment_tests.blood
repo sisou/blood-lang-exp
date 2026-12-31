@@ -811,7 +811,7 @@ test "closing a payment ends all that is done for it" {
     jump_to(w, mut s, tip, 264)?
     answer_one(w, mut s, 1)?
     assert s.asked.len() > 1
-    s.desk.close(1, mut s.actions)
+    assert s.desk.close(1, mut s.actions) && !s.desk.close(1, mut s.actions)
     s.ended.push(1)
     s.log = []
     act(mut s)

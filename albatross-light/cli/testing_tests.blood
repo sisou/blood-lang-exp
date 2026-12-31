@@ -97,10 +97,16 @@ priv fn known_nodes(nodes: u8) -> str {
 priv struct ConsoleState {
     /// What was typed and not read yet.
     typed: str = ""
+    /// The same, but the program gets this without waiting for Enter, and nobody can take it back any more.
+    part: str = ""
     /// Whether the terminal is in another mode than usual.
     is_raw: bool = false
     /// Whether the program goes on if it writes to somebody who doesn't read any more.
     ignores_sigpipe: bool = false
+    /// How many steps of a `Script` were done.
+    steps: u64 = 0
+    /// Whether the input has ended.
+    has_ended: bool = false
 }
 
 priv shareable service Console { fn change(f: (mut ConsoleState) -> ()) }
@@ -116,6 +122,8 @@ priv layer ConsoleMode: std.sys.Tty needs { Console } {
     fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode {
         Console.change { mut c =>
             c.typed = ""
+            // Ctrl-D is something that was typed, too.
+            c.has_ended = false
             c.is_raw = true
         }
         std.sys.TtyMode { words: [7; 9] }
@@ -210,4 +218,53 @@ priv fn handed_out(hash: Option<str>) -> u64 needs { albatross_light.testkit.Tow
         if hash is .None || hash is .Some(wanted) && wanted == t.hash().to_hex() { count += 1 }
     }
     count
+}
+
+/// What happens at the terminal, or to the program.
+priv enum Step {
+    Type(str)
+    /// Ctrl-D in the middle of a line: the program gets it without its end.
+    Part(str)
+    Signal(std.sys.Signal)
+    /// Ctrl-D, or the end of a file.
+    End
+}
+
+/// Does these things as soon as their time has come, one after the other. As on every terminal, the program can only
+/// read whole lines.
+priv layer Script(steps: Vec<(u64, Step)>): std.sys.Poll
+    needs { std.sys.Poll, std.sys.Clock, albatross_light.testkit.Town, Console }
+{
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64
+        fails { std.sys.IoError }
+    {
+        let now = std.sys.Clock.now()
+        let done = 0u64
+        Console.change { mut c => done = c.steps }
+        while done < steps.len() && steps[done].0 <= now {
+            match steps[done].1 {
+                .Type(text) => Console.change { mut c => c.typed.push(text) }
+                .Part(text) => Console.change { mut c => c.part.push(text) }
+                .Signal(signal) => albatross_light.testkit.Town.change { mut w =>
+                    w.interrupt_at = .Some(now)
+                    w.signal = signal
+                }
+                .End => Console.change { mut c => c.has_ended = true }
+            }
+            done += 1
+        }
+        let is_ready = false
+        Console.change { mut c =>
+            c.steps = done
+            is_ready = c.has_ended || c.part != "" || c.typed.contains("\n")
+        }
+        // Whoever only waits for the network goes on until the next step at most.
+        let wait = timeout_ns
+        if done < steps.len() { wait = .Some(std.num.min(steps[done].0 - now, timeout_ns ?? std.u64.MAX)) }
+        let count = std.sys.Poll.wait(mut p, mut out, wait)?
+        if count > 0 || timeout_ns != .Some(0) || !is_ready { return count }
+        out.push(std.sys.PollEvent { token: TYPED, readable: true, writable: false, hangup: false, error: false })
+        1
+    }
+    ..
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Records blocks of Nimiq's test network, and what upstream's light client does with them.
+# Records blocks of Nimiq's testnet, and what upstream's light client does with them.
 #
 #   ./record.sh FILE    all election blocks, the last checkpoint block, and three minutes of new blocks
 #
@@ -7,7 +7,7 @@
 #
 #   --seconds N         follow the chain for N seconds instead of 180
 #   --elections N       get only the last N election blocks, and trust the first of them
-#   --network main      record the main network
+#   --network mainnet   record mainnet
 #   --seed ADDRESS      connect to this node instead of the usual seed nodes; can be repeated
 #
 # Ctrl-C ends a recording early and keeps what is there. Afterwards, `albatross-light replay FILE` shows

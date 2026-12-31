@@ -167,7 +167,7 @@ test "the command that looks a payment up calls the program as it was called bef
         ("/home/me/my tools/al", "'/home/me/my tools/al'"), ("./a\u{1b}[2J", r"$'\x2e\x2f\x61\x1b\x5b\x32\x4a'")
     ] {
         provide { std.sys.Env.Test, Called(name) } {
-            assert search_command(plan, hash) == "$word transaction unit $SENT"
+            assert search_command(plan, hash, false) == "$word transaction unit $SENT"
         }
     }
 }
@@ -177,7 +177,7 @@ test "the command that looks a payment up leads to the same network" {
     let nodes = "--node=/ip4/127.0.0.1/tcp/9001/ws --node='/dns4/a;b/tcp/1/wss'"
     let plan = plan_for(1, PAID)?
     for (network, reach, options) in [
-        (Network.Main, plan.reach.clone(), "main $SENT")
+        (Network.Mainnet, plan.reach.clone(), "mainnet $SENT")
         (.Unit, Reach {
             node: ["/ip4/127.0.0.1/tcp/9001/ws", "/dns4/a;b/tcp/1/wss"], fresh: true
             genesis: .Some(std.path.OsPath.from_str("my chain/genesis.dat"))
@@ -185,7 +185,7 @@ test "the command that looks a payment up leads to the same network" {
         }, "unit $SENT $nodes --genesis='my chain/genesis.dat' --roots=/etc/roots.pem")
     ] {
         provide { std.sys.Env.Test } {
-            let command = search_command(Plan { network, reach: reach.clone(), ..plan.clone() }, hash)
+            let command = search_command(Plan { network, reach: reach.clone(), ..plan.clone() }, hash, false)
             assert command == "albatross-light transaction $options"
         }
     }

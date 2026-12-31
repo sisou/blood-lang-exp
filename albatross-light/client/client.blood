@@ -44,8 +44,8 @@ pub enum News {
     /// There is something to say about a question. After the last finding, the question doesn't exist any more, see
     /// `albatross_light.lookup.Finding.is_last`.
     Found { question: u64, finding: albatross_light.lookup.Finding }
-    /// The user pressed Ctrl-C, or the program was asked to end.
-    Interrupted
+    /// The user pressed Ctrl-C, which is `Int`, or the program was asked to end.
+    Interrupted(std.sys.Signal)
 }
 
 /// A connection, from the attempt to make it.
@@ -141,13 +141,16 @@ pub fn Client.pay(mut c: Client, move signed: albatross_light.transaction.Signed
     c.desk.pay(signed, head)
 }
 
-/// Ends a question before its last finding. There will be no news of it any more, and no node is asked for it. A
-/// payment that nodes have got can still get into the chain.
-pub fn Client.forget_question(mut c: Client, question: u64) needs { std.sys.Clock } {
+/// Ends a question before its last finding. There will be no news of it any more, and no node is asked for it.
+///
+/// Returns whether nodes have got the payment that it is about, or will get it if the client goes on. Such a payment
+/// can still get into the chain. There may have been no news of that yet.
+pub fn Client.forget_question(mut c: Client, question: u64) -> bool needs { std.sys.Clock } {
     let actions: Vec<albatross_light.lookup.Action> = []
-    c.desk.close(question, mut actions)
+    let is_out = c.desk.close(question, mut actions)
     let news: Vec<News> = []
     serve(mut c, move actions, mut news)
+    is_out
 }
 
 /// Bytes nobody can predict.
@@ -275,7 +278,7 @@ priv fn Client.on_event(mut c: Client, move event: albatross_light.transport.Eve
             if !held.is_empty() && !c.transport.send(id, held)? { c.links[i].held = held }
         }
         .Closed { id, why } => c.end(id, .Broken(why), mut news)?
-        .Interrupted => news.push(.Interrupted)
+        .Interrupted(signal) => news.push(.Interrupted(signal))
     }
 }
 

@@ -131,11 +131,11 @@ test "send refuses what can't be right before it calls anybody" {
             if complaint == "" { assert run(args)?.err.contains("no nodes of UnitAlbatross are known") }
             else { assert refusal(args)? == complaint }
         }
-        // The main network needs a word more, and that isn't of use for a question.
-        let real = "coins of the main network are real money, and nobody has audited this program"
-        assert refusal(["send", "main", "--yes", "--key", "key", "--to", PAID, "--amount", "1"])?
+        // Mainnet needs a word more, and that isn't of use for a question.
+        let real = "coins of mainnet are real money, and nobody has audited this program"
+        assert refusal(["send", "mainnet", "--yes", "--key", "key", "--to", PAID, "--amount", "1"])?
             == "$real: to send them nevertheless, add --real-money"
-        let args: Vec<str> = ["send", "main", "--key", "key", "--to", PAID, "--amount", "1", "--real-money"]
+        let args: Vec<str> = ["send", "mainnet", "--key", "key", "--to", PAID, "--amount", "1", "--real-money"]
         assert refusal(args)? == "nobody can be asked, as this isn't a terminal: use --yes to send without a question"
         std.sys.Stdio.Capture.set_tty(true)
         args.append_cloned(["--node", "x"])
@@ -239,11 +239,11 @@ test "if the user takes long to answer, send looks at both accounts again" {
 
 test "if the program was stopped at the question, the payment is signed for the chain as it is now" {
     for is_waiting in [true, false] {
-        // The answer comes at once after that.
-        provide { Sandbox, Keyboard(2 * SECOND), Stopped(SECOND, 14 * SECOND, is_waiting) } {
+        // The answer is there at once after that. If the question has to be asked again, there is a second one.
+        let steps: Vec<(u64, Step)> = [(2 * SECOND, .Type("yes\n")), (14 * SECOND + 4 * GLANCE, .Type("yes\n"))]
+        provide { Sandbox, ConsoleInput, Script(steps), Stopped(SECOND, 14 * SECOND, is_waiting) } {
             found_payments(3, 462, 20 * SECOND)?
             std.sys.Stdio.Capture.set_tty(true)
-            std.sys.Stdio.Capture.feed_text("yes\n")
             let ran = run(sending(3, "12.5", []))?
             assert ran.err.contains("Send it? Type yes: Send it? Type yes: handed to nodes") == is_waiting
             assert ran.status == UNSURE && ran.out.contains("last block        516, ")
@@ -384,7 +384,8 @@ test "the key is read again before the payment is signed" {
 
 test "a payment is for one network only" {
     for (network, id) in [
-        (Network.Main, albatross_light.block.NetworkId.MainAlbatross), (.Test, .TestAlbatross), (.Unit, .UnitAlbatross)
+        (Network.Mainnet, albatross_light.block.NetworkId.MainAlbatross), (.Testnet, .TestAlbatross)
+        (.Unit, .UnitAlbatross)
     ] {
         assert transfer_of(Plan { network, ..plan_for(1, PAID)? }, 0).network == id
     }
@@ -409,9 +410,9 @@ test "a payment can only get into the next blocks" {
 test "what has to be known before a payment is agreed to is shown" {
     let parties = Parties { number: 10_000, time: NOW, balance: 20_00000, is_known: true }
     let main = albatross_light.block.Policy.for_network(.MainAlbatross)
-    let plan = Plan { network: .Main, fee: 0, message: [], ..plan_for(5_00000, PAID)? }
+    let plan = Plan { network: .Mainnet, fee: 0, message: [], ..plan_for(5_00000, PAID)? }
     assert plan_text(plan, parties, main) == """
-        network           main: this is real money
+        network           mainnet: this is real money
         from              $KEY_ADDRESS
         to                $PAID
         amount            5 NIM
@@ -420,15 +421,16 @@ test "what has to be known before a payment is agreed to is shown" {
         time limit        it gets into one of the next 600 blocks, or never
 
         """
-    let test_plan = Plan { network: .Test, message: std.bytes.of_str("\u{1b}[2J\""), ..plan_for(5_00000, PAID)? }
+    let test_plan = Plan { network: .Testnet, message: std.bytes.of_str("\u{1b}[2J\""), ..plan_for(5_00000, PAID)? }
     let text = plan_text(test_plan, parties, main)
-    assert text.starts_with("network           test: its coins are worth nothing\n")
+    assert text.starts_with("network           testnet: its coins are worth nothing\n")
     assert text.contains("message           \"\\x1b[2J\\\"\"\n") && !text.contains("nothing is at")
 }
 
 test "send says at the question that it is about real money" {
     for (network, question) in [
-        (Network.Main, "This is real money. Send it? Type yes: "), (.Test, "blocks, or never\nSend it? Type yes: ")
+        (Network.Mainnet, "This is real money. Send it? Type yes: ")
+        (.Testnet, "blocks, or never\nSend it? Type yes: ")
     ] {
         provide { Sandbox, Keyboard(SECOND) } {
             found_payments(1, 462, 100 * SECOND)?

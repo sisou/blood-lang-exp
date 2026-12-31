@@ -1,0 +1,267 @@
+/// The command `shell`: one client that stays connected, and does what the user types line by line.
+namespace albatross_light.cli
+
+/// The arguments of `shell`.
+@derive(cli.Command)
+priv struct Visit {
+    @cli.Command(positional: true, help: "The network")
+    network: Network
+    reach: Reach
+}
+
+/// One of these commands can be typed on each line.
+@derive(cli.Command)
+@cli.Command(name: "shell", after_help: """
+'help send' shows how to use send, and so on for the others. Quotes and backslashes work as in other
+shells, and ~/ is your folder. Lines that begin with # are skipped. Ctrl-C ends a command early.
+
+An answer can depend on the latest blocks, which can still be replaced. It says so then. With --wait,
+account, history and transaction wait until that is ruled out, usually for less than a minute.
+""")
+priv enum Order {
+    /// Show what addresses own, with a proof for everything
+    Account {
+        owners: Owners
+        @cli.Command(help: "Wait until the answer can't change any more")
+        wait: bool
+    }
+    /// Show what has happened to an address, with a proof for everything
+    History {
+        subject: Subject
+        @cli.Command(help: "Wait until the answer can't change any more")
+        wait: bool
+    }
+    /// Show the transaction with a certain hash, with a proof
+    Transaction {
+        sought: Sought
+        @cli.Command(help: "Wait until the answer can't change any more")
+        wait: bool
+    }
+    @cli.Command(help: """
+        Pay somebody, and wait until the payment has arrived or never will
+
+        It asks before it signs the payment. If you press Ctrl-C after that, the payment can
+        still arrive. Then send tells you the last block that can have it, and how to look it
+        up. Don't send it again before that block is final, or both can be paid.
+        """)
+    Send(Wish)
+    /// Show how far the client is, and how many nodes it is connected to
+    Status
+    /// End the shell, like Ctrl-D
+    @cli.Command(alias: "exit")
+    Quit
+}
+
+priv fn open_shell(plan: Visit) -> u8 needs { System } fails { std.sys.IoError } {
+    in_session(plan.network, plan.reach, .Shell(plan.clone()))?
+}
+
+/// Does what the lines of standard input say until they end or one of them says so. Returns the exit status, not
+/// counting `Session.worst`.
+priv fn serve_user(mut s: Session, plan: Visit) -> u8 needs { System } fails { Stop, std.sys.IoError } {
+    catch_up(mut s)?
+    // Until now, Ctrl-C ends the program.
+    s.has_user = can_answer()
+    if s.has_user { std.sys.Stdio.eprintln("help shows what you can ask here, and quit or Ctrl-D ends this") }
+    let input = open_input()?
+    defer close_prompt(mut input)
+    loop {
+        let typed = if s.has_user { ask_line(mut s, mut input, plan.network)? } else { next_line(mut s, mut input)? }
+        let status = match typed {
+            .Line(line) | .Rest(line) => obey(mut s, plan, line)? ?? return 0
+            .TooLong => refuse_line("it is too long")
+            .Nothing | .Cut | .End => return 0
+        }
+        s.worst = std.num.max(s.worst, status)
+        // Nobody asks for these any more.
+        s.found.clear()
+        if s.signal is .Some(_) && !goes_on(s) {
+            // Whatever was shown until then may be fine, but the other lines aren't done any more.
+            if status == 0 { complain("stopped") }
+            return 1
+        }
+    }
+}
+
+/// Waits for the next line from a file or another program. The client has a look at the network and at signals for each
+/// line, as there may always be another one.
+priv fn next_line(mut s: Session, mut input: Prompt) -> Typed needs { System } fails { Stop, std.sys.IoError } {
+    loop {
+        let typed = read_typed(mut input)?
+        let is_idle = typed is .Nothing && !is_ready(mut input)?
+        go_on(mut s, .Some(if is_idle { std.sys.Clock.now() + GLANCE } else { 0 }))?
+        if !(typed is .Nothing) {
+            tell_anew(mut s.report)
+            return typed
+        }
+    }
+}
+
+/// Waits for the next line from the user, and for no less than a whole one.
+priv fn ask_line(mut s: Session, mut input: Prompt, network: Network) -> Typed
+    needs { System }
+    fails { Stop, std.sys.IoError }
+{
+    // After Ctrl-C, what was typed so far doesn't count any more, and neither do the lines after a command that it has
+    // ended. The same goes for a new prompt after Ctrl-D in the middle of a line, or after the program was in the
+    // background or stopped, as that one is empty.
+    let is_stale = std.mem.take(mut s.signal) is .Some(_)
+    loop {
+        let typed = try { ask_line_once(mut s, mut input, network, is_stale)? } catch {
+            Stop.Interrupted if goes_on(s) => {
+                s.signal = .None
+                std.sys.Stdio.eprintln("quit or Ctrl-D ends this")
+                Typed.Nothing
+            }
+            why => fail why
+        }
+        if !(typed is .Nothing | .Cut) { return typed }
+        is_stale = true
+    }
+}
+
+/// Shows the prompt and waits for the next line. Returns `Nothing` if there has to be a new prompt.
+priv fn ask_line_once(mut s: Session, mut input: Prompt, network: Network, is_stale: bool) -> Typed
+    needs { System }
+    fails { Stop, std.sys.IoError }
+{
+    let was_away = !is_in_front()
+    if was_away {
+        std.sys.Stdio.eprintln("this runs in the background, and goes on once it doesn't")
+        while !is_in_front() { go_on(mut s, .Some(std.sys.Clock.now() + GLANCE))? }
+    }
+    if (is_stale || was_away) && !forget_typed(mut s, mut input)? { return .Nothing }
+    // What is told from here on is still to be seen after the line.
+    tell_anew(mut s.report)
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str("\n${network_word(network)}> "))?
+    wait_for_line(mut s, mut input)?
+}
+
+priv fn refuse_line(why: str) -> u8 needs { std.sys.Stdio } {
+    complain("this line can't be understood: $why")
+    2
+}
+
+/// Does what a line says. Returns the exit status, or `None` if that is to end the shell.
+priv fn obey(mut s: Session, plan: Visit, line: [u8]) -> Option<u8>
+    needs { System }
+    fails { Stop, std.sys.IoError }
+{
+    // A comment can have anything, so it isn't read as words.
+    if line.find_index({ byte => byte != ' ' && byte != '\t' }) is .Some(i) && line[i] == '#' { return .Some(0) }
+    let words = words_of(line, std.sys.Env.var_non_empty("HOME")) catch {
+        Unusable { reason } => return .Some(refuse_line(reason))
+    }
+    if words.is_empty() { return .Some(0) }
+    let order = order_of(move words) catch { usage => return .Some(cli.report(usage)) }
+    let status: u8 = try {
+        match order {
+            .Account { owners, wait } => tell_accounts(mut s, chosen_addresses(owners)?, wait)?
+            .History { subject, wait } => tell_history(mut s, chosen_address(subject)?, subject.count, wait)?
+            .Transaction { sought, wait } => tell_transaction(mut s, chosen_hash(sought)?, wait)?
+            .Send(wish) => {
+                let payment = plan_of(plan.network, wish, plan.reach.clone()) catch {
+                    Unusable { reason } => return .Some(refuse(reason))
+                }
+                make_payment(mut s, payment)?
+            }
+            .Status => {
+                std.sys.Stdio.write_out(status_text(s, plan.network))?
+                0
+            }
+            .Quit => return .None
+        }
+    } catch {
+        Unusable { reason } => {
+            complain(reason)
+            1
+        }
+        Stop.Interrupted if goes_on(s) => {
+            complain("stopped")
+            1
+        }
+        other => fail other
+    }
+    .Some(status)
+}
+
+/// What the words of a line ask for. `help account` is the same as `account --help`.
+priv fn order_of(move words: Vec<str>) -> Order fails { cli.Usage } {
+    if words[0] == "help" {
+        words.drop_front(1)
+        words.push("--help")
+    }
+    cli.parse<Order>(words) catch {
+        usage => {
+            let all = cli.describe<Order>("")
+            // As in `start`, the list of all commands has one line for each.
+            if usage.message == cli.help(all, cli.ROOT_CMD, .Long) {
+                usage.message = cli.help(all, cli.ROOT_CMD, .Short)
+            }
+            // The name of the shell isn't part of the line.
+            usage.message = usage.message.replace("Usage: shell ", "Usage: ").replace("try '--help'", "try 'help'")
+            fail usage
+        }
+    }
+}
+
+/// How far the client is.
+priv fn status_text(s: Session, network: Network) -> str needs { std.sys.Clock } {
+    let chain = s.client.chain()
+    let page = ""
+    push_fact(mut page, "network", network_word(network))
+    push_fact(mut page, "client", progress_text(s.client.status(), chain, s.start.block_number))
+    push_fact(mut page, "last final block", "${chain.macro_head().header().block_number}")
+    push_fact(mut page, "connected to", counted(s.client.connected(), "node"))
+    page
+}
+
+/// The words of a line, as other shells would see them: quotes keep spaces, after a backslash the next character is an
+/// ordinary one, and `~` at the start is `home`. Nothing else is special.
+priv fn words_of(line: [u8], home: Option<str>) -> Vec<str> fails { Unusable } {
+    if !std.bytes.is_valid_utf8(line) { fail Unusable { reason: "it isn't text in UTF-8" } }
+    let words: Vec<str> = []
+    let word: Vec<u8> = []
+    // Between two words there is none, and an empty one in quotes is one.
+    let is_word = false
+    let quote: Option<u8> = .None
+    let is_escaped = false
+    for i in 0..line.len() {
+        let byte = line[i]
+        // Nobody sees what they are, and in a message they would stay for ever.
+        if byte < ' ' && byte != '\t' || byte == 0x7f {
+            fail Unusable { reason: "it has a control character, like those that the arrow keys make" }
+        }
+        if is_escaped {
+            is_escaped = false
+            // In quotes, there is only a need for it before these.
+            let is_needed = quote is .None || byte == '"' || byte == '\\' || byte == '$' || byte == '`'
+            if !is_needed { word.push('\\') }
+            word.push(byte)
+            continue
+        }
+        match quote {
+            .Some(end) if byte == end => quote = .None
+            .Some('"') if byte == '\\' => is_escaped = true
+            .Some(_) => word.push(byte)
+            .None => match byte {
+                ' ' | '\t' => {
+                    if is_word { words.push(std.text.from_utf8_lossy(word)) }
+                    word.clear()
+                    is_word = false
+                    continue
+                }
+                '\'' | '"' => quote = .Some(byte)
+                '\\' => is_escaped = true
+                '~' if !is_word && (i + 1 == line.len() || std.bytes.of_str("/ \t").contains(line[i + 1])) =>
+                    word.append_copy(std.bytes.of_str(home ?? "~"))
+                _ => word.push(byte)
+            }
+        }
+        is_word = true
+    }
+    if quote is .Some(_) { fail Unusable { reason: "a quote has no end" } }
+    if is_escaped { fail Unusable { reason: "there is nothing after the last backslash" } }
+    if is_word { words.push(std.text.from_utf8_lossy(word)) }
+    words
+}

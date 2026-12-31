@@ -254,7 +254,7 @@ test "Ctrl-C is an event" {
         let t = client()?
         defer t.shutdown()
         std.sys.Signals.Test.inject(.Int)
-        assert run(mut t, 1)? == [.Interrupted]
+        assert run(mut t, 1)? == [.Interrupted(.Int)]
     }
 }
 

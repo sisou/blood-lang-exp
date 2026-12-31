@@ -5,29 +5,29 @@ test "wrong arguments are explained on standard error" {
         let cases: Vec<(Vec<str>, str, str)> = [
             ([], "requires a subcommand", "albatross-light <COMMAND>"),
             (["frob"], "unrecognized subcommand 'frob'", "albatross-light <COMMAND>"),
-            (["genesis", "moon"], "expected one of: main, test, unit", "albatross-light genesis [NETWORK]"),
-            (["genesis", "main", "unit"], "unexpected argument 'unit'", "albatross-light genesis [NETWORK]"),
+            (["genesis", "moon"], "expected one of: mainnet, testnet, unit", "albatross-light genesis [NETWORK]"),
+            (["genesis", "mainnet", "unit"], "unexpected argument 'unit'", "albatross-light genesis [NETWORK]"),
             (["block"], "<FILE>", "albatross-light block <FILE>"),
             (["block", "a", "b"], "unexpected argument 'b'", "albatross-light block <FILE>"),
             (["replay"], "<FILE>", "albatross-light replay <FILE> [FILE]..."),
             (["account"], "<ADDRESS>", "albatross-light account [OPTIONS] <NETWORK> <ADDRESS> [ADDRESS]..."),
-            (["account", "moon", "a"], "expected one of: main, test, unit",
+            (["account", "moon", "a"], "expected one of: mainnet, testnet, unit",
                 "albatross-light account [OPTIONS] <NETWORK> <ADDRESS> [ADDRESS]..."),
             (["history"], "<NETWORK>", "albatross-light history [OPTIONS] <NETWORK> <ADDRESS> [ADDRESS]..."),
-            (["history", "test"], "<ADDRESS>", "albatross-light history [OPTIONS] <NETWORK> <ADDRESS> [ADDRESS]..."),
-            (["history", "test", "a", "--count", "-1"], "--count",
+            (["history", "testnet"], "<ADDRESS>", "albatross-light history [OPTIONS] <NETWORK> <ADDRESS> [ADDRESS]..."),
+            (["history", "testnet", "a", "--count", "-1"], "--count",
                 "albatross-light history [OPTIONS] <NETWORK> <ADDRESS> [ADDRESS]..."),
-            (["transaction", "test"], "<HASH>", "albatross-light transaction [OPTIONS] <NETWORK> <HASH>"),
-            (["transaction", "test", "a", "b"], "unexpected argument 'b'",
+            (["transaction", "testnet"], "<HASH>", "albatross-light transaction [OPTIONS] <NETWORK> <HASH>"),
+            (["transaction", "testnet", "a", "b"], "unexpected argument 'b'",
                 "albatross-light transaction [OPTIONS] <NETWORK> <HASH>"),
-            (["send", "test", "--to", "a", "--amount", "1"], "--key", "albatross-light send "),
-            (["send", "test", "--key", "k", "--amount", "1"], "--to", "albatross-light send "),
-            (["send", "test", "--key", "k", "--to", "a"], "--amount", "albatross-light send "),
+            (["send", "testnet", "--to", "a", "--amount", "1"], "--key", "albatross-light send "),
+            (["send", "testnet", "--key", "k", "--amount", "1"], "--to", "albatross-light send "),
+            (["send", "testnet", "--key", "k", "--to", "a"], "--amount", "albatross-light send "),
             (["send", "--key", "k", "--to", "a", "--amount", "1"], "<NETWORK>", "albatross-light send "),
             // An address without quotes, and two amounts.
-            (["send", "test", "--key", "k", "--to", "NQ07", "0000", "--amount", "1"], "unexpected argument '0000'",
+            (["send", "testnet", "--key", "k", "--to", "NQ07", "0000", "--amount", "1"], "unexpected argument '0000'",
                 "albatross-light send "),
-            (["send", "test", "--key", "k", "--to", "a", "--amount", "1", "--amount", "2"], "--amount",
+            (["send", "testnet", "--key", "k", "--to", "a", "--amount", "1", "--amount", "2"], "--amount",
                 "albatross-light send "),
             (["keygen"], "<FILE>", "albatross-light keygen <FILE>"),
             (["keygen", "a", "b"], "unexpected argument 'b'", "albatross-light keygen <FILE>"),
@@ -75,5 +75,14 @@ test "help goes to standard output" {
 test "a full disk is an error" {
     provide { std.sys.Env.Test, std.sys.Stdio.Full, std.sys.MemFs, Offline } {
         assert perform(cli.parse<Args>(["genesis"])?) == 1
+    }
+}
+
+test "each network has one name, which is also the argument for it" {
+    provide { Sandbox } {
+        for (network, name) in [(Network.Mainnet, "mainnet"), (.Testnet, "testnet"), (.Unit, "unit")] {
+            assert network_word(network) == name && run(["genesis", name.clone()])?.status == 0
+        }
+        for name in ["main", "test", "MainAlbatross"] { assert run(["genesis", name.clone()])?.status == 2 }
     }
 }

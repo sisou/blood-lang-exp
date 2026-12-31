@@ -6,6 +6,13 @@ namespace albatross_light.cli
 priv struct Story {
     @cli.Command(positional: true, help: "The network")
     network: Network
+    subject: Subject
+    reach: Reach
+}
+
+/// Whose history to look up, and how much of it.
+@derive(cli.Command)
+priv struct Subject {
     @cli.Command(
         positional: true, value_name: "ADDRESS"
         help: "An address, with or without spaces and quotes. Nodes learn that you ask for it"
@@ -15,7 +22,6 @@ priv struct Story {
     more: Vec<str>
     @cli.Command(default: "20", value_name: "NUMBER", help: "Show at most so many entries, the latest ones, up to 500")
     count: u64
-    reach: Reach
 }
 
 /// The arguments of `transaction`.
@@ -23,6 +29,13 @@ priv struct Story {
 priv struct Search {
     @cli.Command(positional: true, help: "The network")
     network: Network
+    sought: Sought
+    reach: Reach
+}
+
+/// What to look for.
+@derive(cli.Command)
+priv struct Sought {
     @cli.Command(
         positional: true, value_name: "HASH"
         help: """
@@ -31,40 +44,46 @@ priv struct Search {
             """
     )
     hash: str
-    reach: Reach
 }
 
 /// Shows what has happened to an address. Returns the exit status.
 priv fn show_history(plan: Story) -> u8 needs { System } fails { std.sys.IoError } {
-    let address = chosen_address(plan) catch {
+    let address = chosen_address(plan.subject) catch {
         Unusable { reason } => {
             complain(reason)
             return 1
         }
     }
-    in_session(plan.network, plan.reach, .History { address, count: plan.count })?
+    in_session(plan.network, plan.reach, .History { address, count: plan.subject.count })?
 }
 
-priv fn chosen_address(plan: Story) -> albatross_light.account.Address fails { Unusable } {
-    let operands: Vec<str> = [plan.first.clone()]
-    operands.append_cloned(plan.more)
+priv fn chosen_address(subject: Subject) -> albatross_light.account.Address fails { Unusable } {
+    let operands: Vec<str> = [subject.first.clone()]
+    operands.append_cloned(subject.more)
     let addresses = read_addresses(operands)?
     if addresses.is_empty() { fail Unusable { reason: "there is no address" } }
     if addresses.len() > 1 { fail Unusable { reason: "only one address can be looked up at a time" } }
     let most = albatross_light.lookup.MAX_ENTRIES
-    if plan.count == 0 || plan.count > most { fail Unusable { reason: "--count has to be 1 to $most" } }
+    if subject.count == 0 || subject.count > most { fail Unusable { reason: "--count has to be 1 to $most" } }
     addresses[0]
 }
 
 /// Shows a transaction. Returns the exit status.
 priv fn show_transaction(plan: Search) -> u8 needs { System } fails { std.sys.IoError } {
-    let hash = albatross_light.transaction.TransactionHash.parse(plan.hash) catch {
-        albatross_light.transaction.BadHash {} => {
-            complain("${quoted(plan.hash)} is not a hash: it has to have 64 hex digits")
+    let hash = chosen_hash(plan.sought) catch {
+        Unusable { reason } => {
+            complain(reason)
             return 1
         }
     }
     in_session(plan.network, plan.reach, .Transaction(hash))?
+}
+
+priv fn chosen_hash(sought: Sought) -> albatross_light.transaction.TransactionHash fails { Unusable } {
+    albatross_light.transaction.TransactionHash.parse(sought.hash) catch {
+        albatross_light.transaction.BadHash {} =>
+            fail Unusable { reason: "${quoted(sought.hash)} is not a hash: it has to have 64 hex digits" }
+    }
 }
 
 /// What was told about an address.
@@ -78,32 +97,44 @@ priv struct Listed {
     count: u64
 }
 
-/// Tells what has happened to an address as soon as it is proven, and then waits until all of it is final. Returns the
-/// exit status.
-priv fn tell_history(mut s: Session, address: albatross_light.account.Address, count: u64) -> u8
+/// How long to wait for blocks that nodes have named something in, if the user doesn't want to wait for more than that.
+/// The client gives them up after as long, but not without nodes.
+priv const SOON: u64 = 20_000_000_000
+
+/// Tells what has happened to an address as soon as it is proven, and then waits until all of it is final if `waits`.
+/// Returns the exit status.
+priv fn tell_history(mut s: Session, address: albatross_light.account.Address, count: u64, waits: bool) -> u8
     needs { System }
     fails { Stop, std.sys.IoError }
 {
     catch_up(mut s)?
     let question = s.client.ask_history(address, count)
+    defer s.client.forget_question(question)
     let told: Option<Listed> = .None
     // The number of a block with something that was shown, and whether it was replaced, if it isn't sure any more that
     // the block is in the chain.
     let gone: Option<(u32, bool)> = .None
+    let until: Option<u64> = .None
     loop {
-        let finding = next_finding(mut s, question) catch {
+        let next = finding_until(mut s, question, until) catch {
             Stop.Interrupted => {
                 let .Some(last) = told else { fail Stop.Interrupted }
-                return history_status(last, gone)
+                return history_status(last, gone, true)
             }
             other => fail other
         }
+        let .Some(finding) = next else {
+            // The time only runs once something was told.
+            let .Some(last) = told else { continue }
+            return history_status(last, gone, false)
+        }
         match finding {
-            .History { entries, nodes, unproven, lost, has_more, is_last, .. } => {
+            .History { entries, nodes, unproven, lost, has_more, is_growing, is_last, .. } => {
                 let now = Listed { entries, nodes, unproven, lost, has_more, count }
                 std.sys.Stdio.write_out(history_text(address, now, told, is_last))?
                 gone = .None
-                if is_last { return history_status(now, gone) }
+                if is_last || !waits && !is_growing { return history_status(now, gone, false) }
+                if !waits && until is .None { until = .Some(std.sys.Clock.now() + SOON) }
                 told = .Some(now)
             }
             .Revoked { number, is_replaced } => gone = .Some((number, is_replaced))
@@ -117,15 +148,16 @@ priv fn tell_history(mut s: Session, address: albatross_light.account.Address, c
 }
 
 /// The exit status if this is the last that was told about an address. If something isn't proven any more, says what
-/// that means. `gone` is what has become of a block since then, as in `tell_history`.
-priv fn history_status(last: Listed, gone: Option<(u32, bool)>) -> u8 needs { std.sys.Stdio } {
+/// that means. `gone` is what has become of a block since then, as in `tell_history`. `is_early` tells whether somebody
+/// wanted an end before that was clear.
+priv fn history_status(last: Listed, gone: Option<(u32, bool)>, is_early: bool) -> u8 needs { std.sys.Stdio } {
     if gone is .Some((number, was_replaced)) {
         let fate = fate_text(number, was_replaced)
         complain(if was_replaced { "$fate, so not all that was shown is proven any more" } else { fate })
-        complain("stopped")
     } else if last.lost == 0 {
         return 0
     }
+    if is_early { complain("stopped") }
     complain("what isn't proven any more can be in the chain all the same: look it up again")
     1
 }
@@ -199,13 +231,15 @@ priv fn completeness_text(now: Listed) -> str {
     text
 }
 
-/// Tells what has a certain hash as soon as it is proven, and then waits until that is final. Returns the exit status.
-priv fn tell_transaction(mut s: Session, hash: albatross_light.transaction.TransactionHash) -> u8
+/// Tells what has a certain hash as soon as it is proven, and then waits until that is final if `waits`. Returns the
+/// exit status.
+priv fn tell_transaction(mut s: Session, hash: albatross_light.transaction.TransactionHash, waits: bool) -> u8
     needs { System }
     fails { Stop, std.sys.IoError }
 {
     catch_up(mut s)?
     let question = s.client.ask_transaction(hash)
+    defer s.client.forget_question(question)
     let told: Option<albatross_light.lookup.Shown> = .None
     // Whether its block was replaced, if it isn't sure any more that the block is in the chain.
     let was_replaced: Option<bool> = .None
@@ -219,7 +253,7 @@ priv fn tell_transaction(mut s: Session, hash: albatross_light.transaction.Trans
         match finding {
             .Transaction(shown) => {
                 std.sys.Stdio.write_out(transaction_text(shown, told, was_replaced))?
-                if shown.is_final { return 0 }
+                if shown.is_final || !waits { return 0 }
                 told = .Some(shown.clone())
                 was_replaced = .None
             }

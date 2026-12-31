@@ -79,7 +79,7 @@ test "nobody is asked any more for a question that was forgotten" {
         change_node(1) { mut n => n.manner = .Mute }
         let question = c.ask_accounts([alice()?])
         assert run(mut c, SECOND)?.is_empty()
-        c.forget_question(question)
+        assert !c.forget_question(question)
         // A node that owed an answer would be given up after eight seconds without a word.
         assert run(mut c, 15 * SECOND / 2)?.is_empty()
         change_node(1) { mut n => n.manner = .Honest }

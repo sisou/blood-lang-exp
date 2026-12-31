@@ -6,6 +6,13 @@ namespace albatross_light.cli
 priv struct Owned {
     @cli.Command(positional: true, help: "The network")
     network: Network
+    owners: Owners
+    reach: Reach
+}
+
+/// Whom to look up.
+@derive(cli.Command)
+priv struct Owners {
     @cli.Command(
         positional: true, value_name: "ADDRESS"
         help: "An address, with or without spaces and quotes. Nodes learn that you ask for it"
@@ -13,14 +20,13 @@ priv struct Owned {
     first: str
     @cli.Command(positional: true, value_name: "ADDRESS", help: "More of it, or other addresses, up to 20 altogether")
     more: Vec<str>
-    reach: Reach
 }
 
 priv const MAX_SHOWN: u64 = 20
 
 /// Shows what addresses own. Returns the exit status.
 priv fn show_accounts(plan: Owned) -> u8 needs { System } fails { std.sys.IoError } {
-    let addresses = chosen_addresses(plan) catch {
+    let addresses = chosen_addresses(plan.owners) catch {
         Unusable { reason } => {
             complain(reason)
             return 1
@@ -29,9 +35,9 @@ priv fn show_accounts(plan: Owned) -> u8 needs { System } fails { std.sys.IoErro
     in_session(plan.network, plan.reach, .Accounts(addresses))?
 }
 
-priv fn chosen_addresses(plan: Owned) -> Vec<albatross_light.account.Address> fails { Unusable } {
-    let operands: Vec<str> = [plan.first.clone()]
-    operands.append_cloned(plan.more)
+priv fn chosen_addresses(owners: Owners) -> Vec<albatross_light.account.Address> fails { Unusable } {
+    let operands: Vec<str> = [owners.first.clone()]
+    operands.append_cloned(owners.more)
     let addresses = read_addresses(operands)?
     if addresses.is_empty() { fail Unusable { reason: "there is no address" } }
     if addresses.len() > MAX_SHOWN {
@@ -46,13 +52,15 @@ priv fn chosen_addresses(plan: Owned) -> Vec<albatross_light.account.Address> fa
     addresses
 }
 
-/// Tells what addresses own as soon as it is proven, and then waits until that is final. Returns the exit status.
-priv fn tell_accounts(mut s: Session, addresses: Vec<albatross_light.account.Address>) -> u8
+/// Tells what addresses own as soon as it is proven, and then waits until that is final if `waits`. Returns the exit
+/// status.
+priv fn tell_accounts(mut s: Session, addresses: Vec<albatross_light.account.Address>, waits: bool) -> u8
     needs { System }
     fails { Stop, std.sys.IoError }
 {
     catch_up(mut s)?
     let question = s.client.ask_accounts(addresses)
+    defer s.client.forget_question(question)
     let told: Option<Told> = .None
     // Whether its block was replaced, if it isn't sure any more that the block is in the chain.
     let was_replaced: Option<bool> = .None
@@ -69,7 +77,7 @@ priv fn tell_accounts(mut s: Session, addresses: Vec<albatross_light.account.Add
                 let now = Told { as_of, holdings }
                 let policy = s.client.chain().policy()
                 std.sys.Stdio.write_out(accounts_text(now, told, was_replaced == .Some(true), policy))?
-                if as_of.is_final { return 0 }
+                if as_of.is_final || !waits { return 0 }
                 told = .Some(now)
                 was_replaced = .None
             }

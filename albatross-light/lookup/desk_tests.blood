@@ -40,7 +40,7 @@ test "a question that is closed is over, and its answer isn't waited for" {
         let s = scene_with(205, 2)?
         let first = ask_about(mut s, [person(1)])
         let second = ask_about(mut s, [person(2)])
-        s.desk.close(first, mut s.actions)
+        assert !s.desk.close(first, mut s.actions)
         act(mut s)
         expect_log(mut s, ["ask 1: 3 keys", "ask 2: 3 keys", "forget 1"])
         s.desk.close(first, mut s.actions)
@@ -146,12 +146,14 @@ test "a question ends with the finding that says so" {
     }
     let shown = Shown { entry, is_final: true }
     let history = Finding.History {
-        address: person(1), entries: [shown.clone()], nodes: 1, unproven: 0, lost: 0, has_more: false, is_last: false
+        address: person(1), entries: [shown.clone()], nodes: 1, unproven: 0, lost: 0, has_more: false
+        is_growing: false, is_last: false
     }
     let cases: Vec<(Finding, bool)> = [
         (history, false)
         (.History {
-            address: person(1), entries: [], nodes: 1, unproven: 0, lost: 0, has_more: true, is_last: true
+            address: person(1), entries: [], nodes: 1, unproven: 0, lost: 0, has_more: true
+            is_growing: false, is_last: true
         }, true)
         (.Transaction(shown.clone()), true), (.Transaction(Shown { is_final: false, ..shown }), false)
         (.Accounts { as_of, holdings: [] }, false)

@@ -8,6 +8,13 @@ namespace albatross_light.cli
 priv struct Payout {
     @cli.Command(positional: true, help: "The network")
     network: Network
+    wish: Wish
+    reach: Reach
+}
+
+/// What to pay, to whom and with what.
+@derive(cli.Command)
+priv struct Wish {
     @cli.Command(value_name: "FILE", help: "The key of the address that pays, in a file that keygen made")
     key: std.path.OsPath
     @cli.Command(value_name: "ADDRESS", help: "The address that is paid, in quotes if it has spaces")
@@ -23,9 +30,8 @@ priv struct Payout {
     message: Option<str>
     @cli.Command(help: "Send it without asking")
     yes: bool
-    @cli.Command(help: "Allow a payment on the main network, although nobody has audited this program")
+    @cli.Command(help: "Allow a payment on mainnet, although nobody has audited this program")
     real_money: bool
-    reach: Reach
 }
 
 /// A payment that the user wants. As far as it can be checked without a network, it's right.
@@ -59,7 +65,9 @@ priv const LEAD: u32 = 600
 /// Sends a payment. Returns the exit status: 0 if it has arrived for good, 3 if it isn't known what becomes of it, and
 /// 1 otherwise.
 priv fn send(args: Payout) -> u8 needs { System } fails { std.sys.IoError } {
-    let plan = plan_of(args) catch { Unusable { reason } => return refuse(reason) }
+    let plan = plan_of(args.network, args.wish, args.reach.clone()) catch {
+        Unusable { reason } => return refuse(reason)
+    }
     in_session(args.network, args.reach, .Payment(plan))?
 }
 
@@ -69,30 +77,32 @@ priv fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-/// Checks all that can be checked before the client connects.
-priv fn plan_of(args: Payout) -> Plan needs { std.sys.Fs, std.sys.Stdio } fails { Unusable } {
-    if args.network == .Main && !args.real_money {
-        let why = "coins of the main network are real money, and nobody has audited this program"
+/// Checks all that can be checked without a node.
+priv fn plan_of(network: Network, wish: Wish, move reach: Reach) -> Plan
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Unusable }
+{
+    if network == .Mainnet && !wish.real_money {
+        let why = "coins of mainnet are real money, and nobody has audited this program"
         fail Unusable { reason: "$why: to send them nevertheless, add --real-money" }
     }
-    let value = read_amount(args.amount)?
-    let fee = read_amount(args.fee)?
+    let value = read_amount(wish.amount)?
+    let fee = read_amount(wish.fee)?
     if fee > MAX_FEE { fail Unusable { reason: "a fee of ${nim(fee)} must be a mistake, as ${nim(MAX_FEE)} is a lot" } }
-    let recipient = read_address(args.to)?
+    let recipient = read_address(wish.to)?
     if recipient == NOBODY {
         fail Unusable { reason: "nobody has the key of ${recipient.to_text()}, so coins that are sent there are lost" }
     }
-    let message = std.bytes.of_str(args.message ?? "")
-    let key = cli.RawOperand { path: args.key.clone() }
+    let message = std.bytes.of_str(wish.message ?? "")
+    let key = cli.RawOperand { path: wish.key.clone() }
     let seed = open_key(key)?
     let sender = address_of(seed)
     seed.wipe()
     let plan = Plan {
-        network: args.network, key, sender, recipient, value, fee, message, is_agreed: args.yes
-        reach: args.reach.clone()
+        network, key, sender, recipient, value, fee, message, is_agreed: wish.yes, reach
     }
     transfer_of(plan, 0).check() catch { why => fail Unusable { reason: bad_transfer_text(why) } }
-    if !args.yes && !can_answer() {
+    if !wish.yes && !can_answer() {
         fail Unusable { reason: "nobody can be asked, as this isn't a terminal: use --yes to send without a question" }
     }
     plan
@@ -141,7 +151,7 @@ priv fn prepare_payment(mut s: Session, plan: Plan) -> (albatross_light.transact
     let parties = look_at_parties(mut s, plan, .None)?
     std.sys.Stdio.write_err_bytes(std.bytes.of_str(plan_text(plan, parties, s.client.chain().policy())))?
     if !plan.is_agreed {
-        let question = if plan.network == .Main { "This is real money. Send it?" } else { "Send it?" }
+        let question = if plan.network == .Mainnet { "This is real money. Send it?" } else { "Send it?" }
         if ask_user(mut s, "$question Type yes: ")? != "yes" { fail Unusable { reason: "the answer wasn't yes" } }
     }
     let (agreed_at, agreed_head) = (std.sys.Clock.now(), head_number(s))
@@ -192,13 +202,9 @@ priv fn look_at_parties(mut s: Session, plan: Plan, until: Option<u64>) -> Parti
     fails { Unusable, Stop, std.sys.IoError }
 {
     let question = s.client.ask_accounts([plan.sender, plan.recipient])
-    let finding = loop {
-        if take_finding(mut s, question) is .Some(finding) { break finding }
-        if until is .Some(end) && std.sys.Clock.now() >= end { fail Unusable { reason: TOO_LATE } }
-        go_on(mut s, until)?
-    }
-    // It doesn't matter when that is final.
-    s.client.forget_question(question)
+    // It doesn't matter when the answer is final.
+    defer s.client.forget_question(question)
+    let .Some(finding) = finding_until(mut s, question, until)? else { fail Unusable { reason: TOO_LATE } }
     match finding {
         .Accounts { as_of, holdings } => check_parties(plan, as_of, holdings[0], holdings[1])?
         .Unanswered(why) => fail Unusable { reason: silence_text(why) }
@@ -236,8 +242,8 @@ priv fn check_parties(
 priv fn plan_text(plan: Plan, parties: Parties, policy: albatross_light.block.Policy) -> str {
     let page = ""
     let kind = match plan.network {
-        .Main => "main: this is real money"
-        .Test => "test: its coins are worth nothing"
+        .Mainnet => "mainnet: this is real money"
+        .Testnet => "testnet: its coins are worth nothing"
         .Unit => "unit: its coins are worth nothing"
     }
     push_fact(mut page, "network", kind)
