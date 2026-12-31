@@ -186,7 +186,7 @@ During development the port was also compared with upstream on random chains (mo
 
 The client as a whole is tested in a simulated network whose nodes go away, fall silent or send false blocks. It has also followed local networks of upstream's own nodes for hours, through broken connections, slow lines and validator elections. There, what `account` shows for 44 addresses of all kinds was the same as what the nodes themselves say for the same block, while payments went on. So was the `history` of 104 addresses, with 2,619 entries. `send` paid there while connections broke, while blocks were replaced, while all nodes were started again and while validators were elected, and what it said about payments that arrived, failed or expired was what the nodes say.
 
-On Nimiq's public testnet, only `sync` was tried. **Nothing was tried on mainnet yet.**
+On Nimiq's public testnet, `sync`, `keygen`, `account`, and `shell` with `status` were tried and work. `history`, `transaction` and `send` weren't tried there yet. **Nothing was tried on mainnet yet.**
 
 ### Blocks of the real network
 
