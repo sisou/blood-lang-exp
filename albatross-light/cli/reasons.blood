@@ -38,6 +38,8 @@ priv fn tls_text(error: tls.Error) -> str {
         .Protocol { .. } => "the server broke a rule of the protocol",
         .Truncated { .. } => "the server hung up",
         .Io { fault } => fault.kind.message(),
+        // Only for programs that turn TLS off, which this one never does.
+        .Disabled => "TLS is turned off",
     }
 }
 
