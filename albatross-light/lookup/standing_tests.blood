@@ -1,0 +1,239 @@
+namespace albatross_light.lookup
+
+/// What has become of the block with this number and hash.
+priv fn fate_at(s: Scene, number: u32, hash: albatross_light.block.BlockHash) -> Fate {
+    fate_of(s.chain, Place { number, hash })
+}
+
+/// The hash of the block that came last, on whichever branch, among those with this number.
+priv fn latest_at(s: Scene, number: u32) -> albatross_light.block.BlockHash fails { std.NotFound } {
+    let .Some(hashes) = s.chain.hashes_at(number) else { fail std.NotFound {} }
+    hashes[hashes.len() - 1]
+}
+
+test "a block is open until a macro block follows, and final from then on" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 203)?
+        let hash = hash_at(s, 203)?
+        let checkpoint = hash_at(s, 200)?
+        while s.chain.head().block_number() < 231 {
+            assert standing_of(s.chain, hash) == .Open && fate_at(s, 203, hash) == .Waiting
+            play(mut s)?
+        }
+        assert standing_of(s.chain, checkpoint) == .Final
+        play(mut s)?
+        for number in 200u32..=232 {
+            let before = hash_at(s, number)?
+            assert standing_of(s.chain, before) == .Final && fate_at(s, number, before) == .Final
+        }
+        play(mut s)?
+        assert standing_of(s.chain, hash) == .Final && standing_of(s.chain, hash_at(s, 233)?) == .Open
+    }
+}
+
+test "a skip block is worth nothing before a block with a signature of its own follows" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("forks", 207)?
+        play_until(mut s, "s1")?
+        // Three skip blocks one after the other.
+        let first = hash_at(s, 208)?
+        assert standing_of(s.chain, first) == .Unvouched && fate_at(s, 208, first) == .Waiting
+        assert last_signed(s.chain).block_number() == 207
+        play_until(mut s, "q1")?
+        for number in 208u32..=210 {
+            assert s.chain.block_at(number) is .Some(block) && block.is_skip()
+            assert standing_of(s.chain, hash_at(s, number)?) == .Unvouched
+        }
+        assert standing_of(s.chain, hash_at(s, 207)?) == .Open && last_signed(s.chain).block_number() == 207
+        play_until(mut s, "q2")?
+        for number in 208u32..=211 { assert standing_of(s.chain, hash_at(s, number)?) == .Open }
+        assert last_signed(s.chain).block_number() == 211
+    }
+}
+
+test "a skip block that has lost the block after it waits for another one" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("forks", 207)?
+        play_until(mut s, "s2")?
+        let skip = hash_at(s, 208)?
+        assert standing_of(s.chain, skip) == .Open
+        play_until(mut s, "s2b")?
+        assert standing_of(s.chain, skip) == .Unvouched && fate_at(s, 208, skip) == .Waiting
+    }
+}
+
+test "a macro block vouches for the skip blocks before it" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("forks", 215)?
+        play_until(mut s, "on the losing branch")?
+        while s.chain.head().block_number() < 231 { play(mut s)? }
+        let hash = hash_at(s, 231)?
+        assert standing_of(s.chain, hash) == .Unvouched
+        play_until(mut s, "checkpoint")?
+        assert standing_of(s.chain, hash) == .Final && last_signed(s.chain).is_macro()
+    }
+}
+
+test "a block of another branch can become part of the chain, but not after the next macro block" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("forks", 203)?
+        let ours = hash_at(s, 203)?
+        play_until(mut s, "b1")?
+        let theirs = latest_at(s, 203)?
+        assert standing_of(s.chain, theirs) == .Aside && fate_at(s, 203, theirs) == .Replaced
+        play_until(mut s, "b2 makes")?
+        assert standing_of(s.chain, theirs) == .Open && standing_of(s.chain, ours) == .Aside
+        play_until(mut s, "a4")?
+        assert standing_of(s.chain, theirs) == .Aside && standing_of(s.chain, ours) == .Open
+        play_until(mut s, "checkpoint")?
+        assert s.chain.contains(theirs, true) && standing_of(s.chain, theirs) == .Aside
+        assert standing_of(s.chain, ours) == .Final && fate_at(s, 203, theirs) == .Replaced
+        assert standing_of(s.chain, made_up_hash(1)) == .Unknown && fate_at(s, 203, made_up_hash(1)) == .Replaced
+    }
+}
+
+test "after a jump, nobody knows whether the blocks before it belong to the chain" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 205)?
+        let hashes = [hash_at(s, number)? for number in 201u32..=205]
+        for hash in hashes { assert standing_of(s.chain, hash) == .Open }
+        jump(mut s, 232)?
+        for hash in hashes {
+            // The chain still counts them as part of the main chain.
+            assert s.chain.contains(hash, false)
+            assert standing_of(s.chain, hash) == .Unknown
+        }
+        for number in [200u32, 232] { assert standing_of(s.chain, hash_at(s, number)?) == .Final }
+    }
+}
+
+test "a block that has gone from the main chain was replaced, also if there is no other one with its number yet" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("forks", 211)?
+        play_until(mut s, "q2b")?
+        while s.chain.head().block_number() < 216 { play(mut s)? }
+        let last = s.chain.head().hash()
+        // A skip block comes late, and takes the place of the last five blocks.
+        play_until(mut s, "late skip block")?
+        assert s.chain.head().block_number() == 212 && fate_at(s, 216, last) == .Replaced
+        // Neither is known of a block that isn't stored.
+        assert fate_at(s, 212, made_up_hash(1)) == .Replaced && fate_at(s, 213, made_up_hash(1)) == .Missed
+    }
+}
+
+test "if the chain has jumped over a block, nobody can tell whether it was replaced" {
+    provide { std.sys.SystemFs } {
+        // The block with number 203 is the right one, or one that was replaced.
+        for (note, is_right) in [("a1", true), ("b2 makes", false)] {
+            let s = scene_at("forks", 202)?
+            play_until(mut s, note)?
+            let hash = hash_at(s, 203)?
+            let full = scene_at("forks", 232)?
+            assert (hash_at(full, 203)? == hash) == is_right
+            jump(mut s, 232)?
+            assert fate_at(s, 203, hash) == .Missed && s.chain.contains(hash, false)
+            assert fate_at(s, 202, hash_at(s, 202)?) == .Missed && fate_at(s, 203, made_up_hash(1)) == .Missed
+        }
+    }
+}
+
+test "of the block before a macro block, the chain always knows the hash" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 231)?
+        let hash = hash_at(s, 231)?
+        jump(mut s, 232)?
+        assert fate_at(s, 231, hash) == .Final && fate_at(s, 231, made_up_hash(1)) == .Replaced
+        // So it does if it has forgotten the block itself.
+        let s = scene_at("long_chain", 487)?
+        let (last, before) = (hash_at(s, 487)?, hash_at(s, 486)?)
+        while s.chain.head().block_number() < 520 { let _ = play_step(mut s)? }
+        assert !s.chain.contains(last, true) && fate_at(s, 487, last) == .Final
+        assert fate_at(s, 486, before) == .Missed
+    }
+}
+
+test "a chain that starts anew doesn't know blocks after its head" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 205)?
+        let (late, early) = (hash_at(s, 205)?, hash_at(s, 203)?)
+        assert fate_at(s, 205, late) == .Waiting
+        s.chain.reset()
+        assert fate_at(s, 205, late) == .Missed && fate_at(s, 203, early) == .Missed
+    }
+}
+
+test "the first block and the election blocks that the last one names are final, stored or not" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("history", 200)?
+        let elections: Vec<albatross_light.block.BlockHash> = [s.chain.genesis().hash()]
+        while elections.len() < 7 {
+            let _ = play_step(mut s)?
+            let hash = s.chain.election_head().hash()
+            if elections[elections.len() - 1] != hash { elections.push(hash) }
+        }
+        // Epoch 6 follows epoch 5 and names epoch 4 as well.
+        for (epoch, standing) in [
+            (0u64, Standing.Final), (1, .Unknown), (2, .Unknown), (3, .Unknown), (4, .Final), (5, .Final), (6, .Final)
+        ] {
+            assert standing_of(s.chain, elections[epoch]) == standing
+            assert s.chain.contains(elections[epoch], true) == (epoch >= 5)
+        }
+        assert as_of(s.chain, elections[4]) is .None
+    }
+}
+
+test "the election head stays final if the chain jumps ahead from there" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("long_chain", 330)?
+        let (election, after) = (hash_at(s, 328)?, hash_at(s, 329)?)
+        jump(mut s, 360)?
+        assert election == s.chain.election_head().hash() && election != s.chain.genesis().hash()
+        assert standing_of(s.chain, election) == .Final && standing_of(s.chain, after) == .Unknown
+    }
+}
+
+/// The same as `backers_of`, by the numbers of the blocks.
+priv fn count_backers(s: Scene, number: u32) -> u64 fails { std.NotFound } {
+    let seen: Set<str> = Set.new()
+    let own: str = ""
+    for at in number..=s.chain.head().block_number() {
+        let .Some(block) = s.chain.block_at(at) else { fail std.NotFound {} }
+        if block.is_skip() { continue }
+        let slot = s.chain.proposer_of(block.hash()) catch { _ => fail std.NotFound {} }
+        let address = std.enc.hex_str(slot.validator.address)
+        if at == number { own = address } else { let _ = seen.insert(address) }
+    }
+    seen.len() - (if seen.contains(own) { 1 } else { 0 })
+}
+
+test "backers are the different validators who made later blocks, without the block's own" {
+    provide { std.sys.SystemFs } {
+        let most: u64 = 0
+        let parts = [("long_chain", 457u32, 487u32), ("forks", 212, 216), ("many_validators", 201, 203)]
+        for (name, first, last) in parts {
+            let s = scene_at(name, last)?
+            for number in first..=last {
+                let hash = hash_at(s, number)?
+                let count = backers_of(s.chain, hash)
+                assert count == count_backers(s, number)?
+                assert as_of(s.chain, hash) is .Some(as_of) && as_of.backers == count && !as_of.is_final
+                most = std.num.max(most, count)
+            }
+            assert backers_of(s.chain, hash_at(s, last)?) == 0
+        }
+        assert most > 2 && backers_of(scene_at("forks", 203)?.chain, made_up_hash(1)) == 0
+    }
+}
+
+test "a block is described as it is in the chain" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 233)?
+        for number in [230u32, 232, 233] {
+            let .Some(block) = s.chain.block_at(number) else { fail std.NotFound {} }
+            let (hash, time) = (block.hash(), block.timestamp())
+            let backers = backers_of(s.chain, hash)
+            assert as_of(s.chain, hash) == .Some(AsOf { number, hash, time, is_final: number <= 232, backers })
+        }
+        assert as_of(s.chain, made_up_hash(1)) is .None
+    }
+}

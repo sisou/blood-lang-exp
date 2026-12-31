@@ -1,0 +1,288 @@
+/// Questions that a whole client asks played nodes.
+namespace albatross_light.client
+
+/// The address in `fixtures/account_answers.json`.
+priv fn alice() -> albatross_light.account.Address fails { std.Malformed } {
+    let address = albatross_light.account.Address { bytes: [0; 20] }
+    albatross_light.testkit.unhex_into("a19bc85ae83a42f93fec1804284d76e0760d6496", mut address.bytes)?
+    address
+}
+
+/// Founds a network of so many nodes that can prove what `alice` owns. The chain ends with block 204 for now, and one
+/// day with block 234. Block 232 is final.
+priv fn found_accounts(nodes: u8)
+    needs { std.sys.Fs, albatross_light.testkit.Town, std.sim.ClockCtrl }
+    fails {
+        std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError, std.json.Bad
+        std.Malformed
+    }
+{
+    albatross_light.testkit.found_chain("accounts", 200, 204, 234, nodes)?
+    let replies = albatross_light.testkit.load_account_replies()?
+    for n in 1..nodes + 1 { change_node(n) { mut host => host.replies = replies.clone() } }
+}
+
+/// Only the lines about questions.
+priv fn answers(told: Vec<str>) -> Vec<str> { [line.clone() for line in told if line.starts_with("answer ")] }
+
+test "a client tells what an address owns as soon as it is proven, and when it is final" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        found_accounts(3)?
+        let c = client_of(3)?
+        defer c.close()
+        assert run(mut c, SECOND / 2)?.contains("head 204") && c.status() == .Synced
+        let question = c.ask_accounts([alice()?])
+        // This takes two requests, and none of them has to wait for anything.
+        assert run(mut c, SECOND / 100)? == ["answer $question: 405000000 in 204"]
+        let told = run(mut c, 60 * SECOND)?
+        assert answers(told) == ["answer $question: 405000000 in 204, final"]
+        // It is told right after the news that made it so.
+        let at = told.find_index({ line => line == "head 232" }) ?? 0
+        assert told[at + 1..at + 4] == ["final", "answer $question: 405000000 in 204, final", "head 233"]
+    }
+}
+
+test "a client tells the stake as well, and asks several questions at a time" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        found_accounts(3)?
+        let c = client_of(3)?
+        defer c.close()
+        let _ = run(mut c, SECOND / 2)?
+        let numbers = [c.ask_accounts([alice()?]), c.ask_accounts([alice()?, alice()?])]
+        assert numbers[0] != numbers[1]
+        let found: Vec<(u64, u64)> = []
+        let news: Vec<News> = []
+        while found.len() < 2 {
+            c.poll(mut news, .None)?
+            for item in news {
+                let .Found { question, finding: .Accounts { holdings, .. } } = item else { continue }
+                found.push((question, holdings.len()))
+                for h in holdings {
+                    let .Some(staker) = h.staker else { fail std.NotFound {} }
+                    let .Some(validator) = h.delegate else { fail std.NotFound {} }
+                    assert staker.active == 100000000 && staker.delegation == .Some(validator.address)
+                    assert h.validator is .None
+                }
+            }
+        }
+        assert found.contains((numbers[0], 1)) && found.contains((numbers[1], 2))
+    }
+}
+
+test "nobody is asked any more for a question that was forgotten" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        found_accounts(1)?
+        albatross_light.testkit.Town.change { mut w => w.last = 204 }
+        let c = client_of(1)?
+        defer c.close()
+        let _ = run(mut c, SECOND / 2)?
+        change_node(1) { mut n => n.manner = .Mute }
+        let question = c.ask_accounts([alice()?])
+        assert run(mut c, SECOND)?.is_empty()
+        c.forget_question(question)
+        // A node that owed an answer would be given up after eight seconds without a word.
+        assert run(mut c, 15 * SECOND / 2)?.is_empty()
+        change_node(1) { mut n => n.manner = .Honest }
+        assert run(mut c, 20 * SECOND)?.is_empty() && c.connected() == 1
+    }
+}
+
+test "the user is told on time that nobody can answer" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        // These nodes don't answer such requests.
+        albatross_light.testkit.found_chain("accounts", 200, 204, 204, 3)?
+        let c = client_of(3)?
+        defer c.close()
+        let _ = run(mut c, SECOND / 3)?
+        let question = c.ask_accounts([alice()?])
+        assert run(mut c, 30 * SECOND - 1)?.is_empty()
+        assert run(mut c, 1)? == ["answer $question: Silence.NoFitNode"]
+        assert run(mut c, 30 * SECOND)?.is_empty()
+    }
+}
+
+test "a node that is gone isn't waited for, whatever the reason" {
+    for is_forger in [false, true] {
+        provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+            found_accounts(1)?
+            let c = client_of(1)?
+            defer c.close()
+            let _ = run(mut c, SECOND / 10)?
+            change_node(1) { mut n =>
+                n.manner = if is_forger { .Forger } else { .Mute }
+                if !is_forger { n.until = SECOND }
+            }
+            // One of the nodes is asked before it goes away, and the other is gone already.
+            if !is_forger { let _ = c.ask_accounts([alice()?]) }
+            let why = if is_forger { "Dropped: Refused: InvalidSeed" } else { "Broken: Ended" }
+            assert run(mut c, 5 * SECOND)?[0] == "lost 9001, 0 ready: $why"
+            if is_forger { let _ = c.ask_accounts([alice()?]) }
+            assert run(mut c, SECOND)?.is_empty() && c.desk.lacks() == albatross_light.messages.ACCOUNTS_PROOF
+        }
+    }
+}
+
+test "a client calls two more nodes if none of those that it has offers what a question needs" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        found_accounts(10)?
+        albatross_light.testkit.Town.change { mut w => w.last = 204 }
+        for n in 1u8..9 { change_node(n) { mut h => h.services = albatross_light.messages.FULL_BLOCKS } }
+        for n in [9u8, 10] { change_node(n) { mut h => h.until = 0 } }
+        let c = client_of(10)?
+        defer c.close()
+        let _ = run(mut c, 20 * SECOND)?
+        for n in [9u8, 10] { change_node(n) { mut h => h.until = std.u64.MAX } }
+        assert run(mut c, 60 * SECOND)?.is_empty() && c.connected() == WANTED
+        let question = c.ask_accounts([alice()?])
+        let told = run(mut c, 20 * SECOND)?
+        assert told.contains("connected to 9009, 9 ready") || told.contains("connected to 9010, 9 ready")
+        assert answers(told) == ["answer $question: 405000000 in 204"] && c.connected() == WANTED + EXTRA
+    }
+}
+
+test "a client also calls more nodes if the only one that offers something doesn't do it" {
+    // It says that it doesn't know, or it sends garbage.
+    let answers_to_all: [Vec<u8>; 2] = [[0, 1, 0], [0, 2]]
+    for answer in answers_to_all {
+        provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+            found_accounts(10)?
+            albatross_light.testkit.Town.change { mut w => w.last = 204 }
+            for n in 2u8..9 { change_node(n) { mut h => h.services = albatross_light.messages.FULL_BLOCKS } }
+            change_node(1) { mut h => for r in mut h.replies { r.answer = answer.clone() } }
+            for n in [9u8, 10] { change_node(n) { mut h => h.until = 0 } }
+            let c = client_of(10)?
+            defer c.close()
+            let _ = run(mut c, 20 * SECOND)?
+            for n in [9u8, 10] { change_node(n) { mut h => h.until = std.u64.MAX } }
+            assert run(mut c, 60 * SECOND)?.is_empty() && c.connected() == WANTED
+            let question = c.ask_accounts([alice()?])
+            assert answers(run(mut c, 20 * SECOND)?) == ["answer $question: 405000000 in 204"]
+            assert c.connected() == WANTED + EXTRA
+        }
+    }
+}
+
+test "a client remembers what the nodes offer that others told of" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 1)?
+        let address = albatross_light.transport.Address { host: "new.example", port: 443, secure: true }
+        let known = albatross_light.testkit.contact(albatross_light.testkit.identity(2), [address])
+        change_node(1) { mut n =>
+            n.contacts = [known.clone()]
+            n.services = 91
+        }
+        let c = client_of(1)?
+        defer c.close()
+        let _ = run(mut c, SECOND)?
+        let services = [entry.services for entry in c.book.entries]
+        assert services == [.Some(91), .Some(albatross_light.messages.ACCOUNTS_PROOF)]
+    }
+}
+
+/// The payment in block 463 of `fixtures/payments.json`, which was signed after block 462. With another value than
+/// `VALUE` it's one that isn't in any block.
+priv fn payment(value: u64) -> albatross_light.transaction.Signed
+    fails { std.Malformed, albatross_light.account.BadAddress, albatross_light.transaction.BadTransfer }
+{
+    let seed = albatross_light.testkit.unhex_32("9d23290e8f3bc17ed3bd528303dee916589ab5244b19622cabf3c989ff402647")?
+    albatross_light.transaction.Transfer {
+        sender: albatross_light.account.Address.of_key(std.crypto.ed25519_public(seed))
+        recipient: albatross_light.account.Address.parse("NQ24 8AAM K52E PS4K 6VPE BKA1 BE9Y ANBV E307")?
+        value, fee: 138, message: std.bytes.of_str("Thank you!"), network: .UnitAlbatross
+        validity_start: albatross_light.transaction.start_for(502, albatross_light.block.Policy.unit())
+    }.sign(seed)?
+}
+
+priv const VALUE: u64 = 12_50000
+
+test "a client hands a payment to all nodes that take it, and tells what becomes of it" {
+    // Block 488 is final. Without the payment, so has to be the one with number 502.
+    for (value, state) in [(VALUE, "in 463, final"), (VALUE + 1, "not until 502")] {
+        provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+            albatross_light.testkit.found_payments(462, 523, 4)?
+            change_node(3) { mut n => n.takes = false }
+            let c = client_of(4)?
+            defer c.close()
+            let _ = run(mut c, SECOND / 2)?
+            assert c.status() == .Synced && c.chain().head().block_number() == 462
+            let signed = payment(value)?
+            let bytes = signed.bytes.clone()
+            let question = c.pay(signed, 462)
+            assert run(mut c, SECOND / 100)? == ["answer $question: sent to 3"]
+            for n in 1u8..5 {
+                assert look_at(n).transactions == if n == 3 { [] } else { [bytes.clone()] }
+            }
+            // One more node takes it now.
+            change_node(3) { mut n => n.takes = true }
+            assert answers(run(mut c, SECOND / 10)?) == ["answer $question: sent to 4"]
+            assert look_at(3).transactions == [bytes]
+            let told = answers(run(mut c, 61 * SECOND)?)
+            let expected: Vec<str> = ["answer $question: $state"]
+            if value == VALUE { expected.insert(0, "answer $question: in 463")? }
+            assert told == expected
+        }
+    }
+}
+
+test "a client tells what has happened to an address, and what has a certain hash" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_payments(468, 523, 3)?
+        let c = client_of(3)?
+        defer c.close()
+        let _ = run(mut c, SECOND / 2)?
+        let signed = payment(VALUE)?
+        let history = c.ask_history(signed.transfer.sender, 20)
+        let transaction = c.ask_transaction(signed.hash)
+        let nothing = c.ask_transaction(payment(1)?.hash)
+        let told = run(mut c, SECOND / 10)?
+        told.sort()
+        assert told == [
+            "answer $history: 466, 463, 460 from 3", "answer $transaction: 463", "answer $nothing: not found by 3"
+        ]
+        assert answers(run(mut c, 30 * SECOND)?) == [
+            "answer $history: 466 final, 463 final, 460 final from 3, the end", "answer $transaction: 463 final"
+        ]
+    }
+}
+
+test "a payment, lookups of accounts and lookups of what has happened don't get into each other's way" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_payments(462, 523, 2)?
+        let c = client_of(2)?
+        defer c.close()
+        let _ = run(mut c, SECOND / 2)?
+        let signed = payment(VALUE)?
+        let hash = signed.hash
+        let accounts = c.ask_accounts([signed.transfer.sender, signed.transfer.recipient])
+        let pay = c.pay(signed, 462)
+        let history = c.ask_history(payment(1)?.transfer.recipient, 5)
+        let told = answers(run(mut c, 2 * SECOND)?)
+        // The payment is in the chain by now.
+        let found = c.ask_transaction(hash)
+        told.append_move(answers(run(mut c, 30 * SECOND)?))
+        assert told == [
+            "answer $accounts: 500000150000, none in 462", "answer $pay: sent to 2"
+            "answer $history:  from 2, the end", "answer $pay: in 463", "answer $found: 463"
+            "answer $accounts: 500000150000, none in 462, final", "answer $pay: in 463, final"
+            "answer $found: 463 final"
+        ]
+    }
+}
+
+test "a client hands transactions to a node that takes them" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 2)?
+        change_node(2) { mut n => n.takes = false }
+        let c = client_of(2)?
+        defer c.close()
+        let _ = run(mut c, SECOND)?
+        let news: Vec<News> = []
+        serve(mut c, [.Publish { peer: link.id, question: 1, bytes: [1, 2, 3] } for link in c.links], mut news)
+        // One that is gone already gets nothing.
+        serve(mut c, [.Publish { peer: 99, question: 1, bytes: [1, 2, 3] }], mut news)
+        // What came of it is news for the desk.
+        assert news.is_empty() && c.desk.next() is .Some(at) && at <= std.sys.Clock.now()
+        assert run(mut c, SECOND)?.is_empty()
+        assert look_at(1).transactions == [[1, 2, 3]] && look_at(2).transactions.is_empty()
+    }
+}

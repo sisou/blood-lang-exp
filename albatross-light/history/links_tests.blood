@@ -196,6 +196,11 @@ test "a block that isn't named, or that elected nobody, adds nothing" {
         // The right one can come twice.
         assert links.add(second) && links.add(second)
         assert links.contains(first.hash())
+
+        // What is known stays known when another block is trusted that doesn't name it.
+        let later = made_up(like, 10, Map.new())
+        links.trust(later)
+        assert links.contains(first.hash()) && links.contains(later.header().parent_election_hash)
     }
 }
 

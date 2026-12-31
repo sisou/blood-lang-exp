@@ -10,13 +10,35 @@ test "wrong arguments are explained on standard error" {
             (["block"], "<FILE>", "albatross-light block <FILE>"),
             (["block", "a", "b"], "unexpected argument 'b'", "albatross-light block <FILE>"),
             (["replay"], "<FILE>", "albatross-light replay <FILE> [FILE]..."),
+            (["account"], "<ADDRESS>", "albatross-light account [OPTIONS] <NETWORK> <ADDRESS> [ADDRESS]..."),
+            (["account", "moon", "a"], "expected one of: main, test, unit",
+                "albatross-light account [OPTIONS] <NETWORK> <ADDRESS> [ADDRESS]..."),
+            (["history"], "<NETWORK>", "albatross-light history [OPTIONS] <NETWORK> <ADDRESS> [ADDRESS]..."),
+            (["history", "test"], "<ADDRESS>", "albatross-light history [OPTIONS] <NETWORK> <ADDRESS> [ADDRESS]..."),
+            (["history", "test", "a", "--count", "-1"], "--count",
+                "albatross-light history [OPTIONS] <NETWORK> <ADDRESS> [ADDRESS]..."),
+            (["transaction", "test"], "<HASH>", "albatross-light transaction [OPTIONS] <NETWORK> <HASH>"),
+            (["transaction", "test", "a", "b"], "unexpected argument 'b'",
+                "albatross-light transaction [OPTIONS] <NETWORK> <HASH>"),
+            (["send", "test", "--to", "a", "--amount", "1"], "--key", "albatross-light send "),
+            (["send", "test", "--key", "k", "--amount", "1"], "--to", "albatross-light send "),
+            (["send", "test", "--key", "k", "--to", "a"], "--amount", "albatross-light send "),
+            (["send", "--key", "k", "--to", "a", "--amount", "1"], "<NETWORK>", "albatross-light send "),
+            // An address without quotes, and two amounts.
+            (["send", "test", "--key", "k", "--to", "NQ07", "0000", "--amount", "1"], "unexpected argument '0000'",
+                "albatross-light send "),
+            (["send", "test", "--key", "k", "--to", "a", "--amount", "1", "--amount", "2"], "--amount",
+                "albatross-light send "),
+            (["keygen"], "<FILE>", "albatross-light keygen <FILE>"),
+            (["keygen", "a", "b"], "unexpected argument 'b'", "albatross-light keygen <FILE>"),
+            (["address"], "<FILE>", "albatross-light address <FILE>"),
             (["replay", "--fast", "a"], "unexpected argument '--fast'", "albatross-light replay <FILE> [FILE]..."),
         ]
         for (args, complaint, usage) in cases {
             let ran = run(args)?
             assert ran.status == 2 && ran.out == ""
             assert ran.err.starts_with("error: ") && ran.err.contains(complaint)
-            assert ran.err.contains("Usage: $usage\n")
+            assert ran.err.contains("Usage: $usage")
         }
     }
 }
@@ -27,12 +49,26 @@ test "help goes to standard output" {
             let ran = run(args)?
             assert ran.status == 0 && ran.err == ""
             for part in [
-                "Usage: albatross-light <COMMAND>", "\n  genesis ", "\n  block ", "\n  replay ", "Exit status: 0",
+                "Usage: albatross-light <COMMAND>", "\n  sync ", "\n  account ", "\n  history ", "\n  transaction "
+                "\n  send ", "\n  keygen ", "\n  address ", "\n  genesis ", "\n  block ", "\n  replay "
+                "Exit status: 0",
             ] {
                 assert ran.out.contains(part)
             }
         }
+        // Each command has one line in the list, also with --help.
+        assert run(["--help"])?.out == run(["-h"])?.out
+        assert run(["--help"])?.out.contains("payment has arrived or never will\n  keygen ")
         assert run(["replay", "--help"])?.out.contains("Usage: albatross-light replay <FILE> [FILE]...")
+        // Whoever looks something up tells others about it.
+        for args in [["account", "--help"], ["history", "--help"], ["transaction", "--help"]] {
+            assert run(args)?.out.contains("Nodes learn that you ask for it")
+        }
+        assert run(["--help"])?.out.contains("see the internet address of your computer")
+        let text = run(["send", "--help"])?.out
+        for part in ["see the internet address of your computer", "Everybody", "status is", "Don't send it again"] {
+            assert text.contains(part)
+        }
     }
 }
 

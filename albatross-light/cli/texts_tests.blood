@@ -1,0 +1,120 @@
+namespace albatross_light.cli
+
+test "amounts have their unit" {
+    assert nim(0) == "0 NIM" && nim(1) == "0.00001 NIM" && nim(500_000_000_000) == "5000000 NIM"
+    assert nim(std.u64.MAX) == "184467440737095.51615 NIM"
+}
+
+test "an amount is read as it is written" {
+    for (text, luna) in [("0", 0u64), ("12", 1200000), ("0.5", 50000), ("0.00001", 1), ("12.34567", 1234567)] {
+        assert read_amount(text)? == luna
+    }
+    for text in ["", "1,5", "-1", "1 NIM", ".5", "1.", "0.000001", "1e3", "90071992547.40992", "\u{1b}[2J", "\""] {
+        let reason = try { "${read_amount(text)?}" } catch { Unusable { reason } => reason }
+        assert reason == "${quoted(text)} is not an amount in NIM, like 12 or 0.5, with five decimal places at most"
+    }
+}
+
+test "any time can be told, to the second" {
+    for (time, text) in [
+        (0u64, "1970-01-01 00:00:00 UTC"), (999, "1970-01-01 00:00:00 UTC")
+        (1_800_000_000_123, "2027-01-15 08:00:00 UTC"), (9_223_372_036_854, "2262-04-11 23:47:16 UTC")
+        (9_223_372_036_999, "2262-04-11 23:47:16 UTC"), (9_223_372_037_000, "9223372037000 ms after 1970")
+        (std.u64.MAX, "18446744073709551615 ms after 1970"),
+    ] {
+        assert moment_text(time) == text
+    }
+}
+
+test "when a later block comes is told to the minute" {
+    let now: u64 = 1_800_000_059_999
+    for (number, text) in [
+        (100u32, "about 2027-01-15 08:00 UTC"), (101, "about 2027-01-15 08:01 UTC")
+        (160, "about 2027-01-15 08:01 UTC"), (161, "about 2027-01-15 08:02 UTC")
+        // Block numbers can be anything.
+        (0, "about 2027-01-15 08:00 UTC"), (std.u32.MAX, "about 2163-02-21 14:27 UTC"),
+    ] {
+        assert about_when(number, 100, now) == text
+    }
+    assert about_when(std.u32.MAX, 0, std.u64.MAX) == "about 18446744073709551615 ms after 1970"
+}
+
+test "an argument stays what it is when it is given to a shell" {
+    for (argument, word) in [
+        ("genesis.dat", "genesis.dat"), ("/dns4/a-b_c.org/tcp/443/wss", "/dns4/a-b_c.org/tcp/443/wss"), ("", "''")
+        ("my file", "'my file'"), ("a;b", "'a;b'"), ("~/a", "'~/a'"), ("it's", r"'it'\''s'"), ("\u{fc}", "'\u{fc}'")
+        // At the start of a line, this would set a variable.
+        ("a=b/c", "'a=b/c'")
+        // It neither breaks the line nor changes the terminal.
+        ("a\nb", r"$'\x61\x0a\x62'"), ("\u{1b}[2J", r"$'\x1b\x5b\x32\x4a'")
+    ] {
+        assert shell_word(std.bytes.of_str(argument)) == word
+    }
+    // The name of a file doesn't have to be a text.
+    assert shell_word([0xff, 0x27]) == r"$'\xff\x27'"
+}
+
+test "a message is shown as text if it is one, and can't change the terminal" {
+    for (message, text) in [
+        ("Thank you!", "\"Thank you!\""), ("", "\"\"")
+        ("Gr\u{fc}\u{df}e, \u{5e78}\u{305b} \u{1f389}", "\"Gr\u{fc}\u{df}e, \u{5e78}\u{305b} \u{1f389}\"")
+        ("a\nb\tc\r\u{0}\u{7f}", "\"a\\nb\\tc\\r\\0\\x7f\"")
+        ("\u{1b}[2J\u{1b}]0;title\u{7}", "\"\\x1b[2J\\x1b]0;title\\x07\"")
+        // Terminals take this one for the start of a command as well.
+        ("\u{9b}31m", "\"\\u{009b}31m\"")
+        ("\u{202e}desrever\u{2066}\u{200f}\u{2028}", "\"\\u{202e}desrever\\u{2066}\\u{200f}\\u{2028}\"")
+        // The end of the text can't be made up, and neither can an escaped character.
+        ("5 NIM\" fee: \"0", "\"5 NIM\\\" fee: \\\"0\""), ("\\x1b", "\"\\\\x1b\"")
+        ("0xff", "\"0xff\""),
+    ] {
+        assert message_text(std.bytes.of_str(message)) == text
+    }
+    assert message_text([0xff, 0]) == "0xff00" && message_text(b"ab\xc3") == "0x6162c3"
+}
+
+/// Addresses from upstream's `keys/tests/mod.rs`, and one with a group in the middle that looks like the start of
+/// another one.
+priv const ONE: str = "NQ97 V68G X92J 86C2 7P1E ALS6 6CGG 0V5E JLKY"
+priv const TWO: str = "NQ05 563U 530Y XDRT L7GQ M6HE YRNU 20FE 4PNR"
+
+/// The addresses in these words as text, or why there are none.
+priv fn addresses_in(operands: Vec<str>) -> Vec<str> {
+    let read = read_addresses(operands) catch { Unusable { reason } => return [reason] }
+    [address.to_text() for address in read]
+}
+
+test "addresses can be given with or without quotes and spaces" {
+    let odd = albatross_light.account.Address { bytes: [0xb5; 20] }
+    for i in 0u64..3 { odd.bytes[5 + i] = [0xb6u8, 4, 0x40][i] }
+    let three = odd.to_text()
+    assert three[15..19] == "NQ24"
+    let cases: Vec<Vec<str>> = [
+        [ONE, TWO, three.clone()], ["$ONE $TWO $three"], "$ONE $TWO $three".split(" ")
+        ["${ONE.replace(" ", "")}", "  $TWO", "${three.replace(" ", "")}"]
+        [ONE[..20].clone(), ONE[20..].clone(), "$TWO ${three[..17]}", three[17..].clone()]
+        [std.text.lower(ONE), "$TWO\t\n$three"], ["${ONE[..43]} ${ONE[43..]} $TWO", three.clone()]
+    ]
+    for operands in cases {
+        assert addresses_in(operands) == [ONE, TWO, three.clone()]
+    }
+    assert addresses_in([]).is_empty() && addresses_in(["", " "]).is_empty()
+}
+
+test "a word is named that makes an address wrong, and the right one is blamed" {
+    let short = ONE[..39].clone()
+    let length = "it has to have 36 characters, not counting spaces"
+    for (operands, why) in [
+        ("hello", "\"hello\" is not an address: $length"), (short.clone(), "\"$short\" is not an address: $length")
+        ("$short $TWO", "\"$short\" is not an address: $length")
+        ("$TWO $short", "\"$short\" is not an address: $length"), ("$ONE x", "\"x\" is not an address: $length")
+        ("$ONE$TWO", "\"${ONE}NQ05\" is not an address: $length")
+        (ONE.replace("NQ", "NX"), "\"${ONE.replace("NQ", "NX")}\" is not an address: it has to begin with NQ")
+        (ONE.replace("V", "W"),
+            "\"${ONE.replace("V", "W")}\" is not an address: it has a character that no address has")
+        (ONE.replace("X9", "X8"),
+            "\"${ONE.replace("X9", "X8")}\" is not an address: its check digits don't fit, so something in it is wrong")
+        ("\u{1b}[2J", "\"\\x1b[2J\" is not an address: $length"),
+    ] {
+        assert addresses_in(operands.split(" ")) == [why.clone()]
+    }
+}

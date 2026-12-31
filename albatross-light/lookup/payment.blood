@@ -1,0 +1,287 @@
+/// Payments: getting a signed transaction into the chain, and finding out what became of it.
+///
+/// Nodes don't say what they do with a transaction, and none can prove that something isn't in the chain. So this looks
+/// into every block that can have it. The body of a block has all of its transactions, and the block's hash covers it.
+namespace albatross_light.lookup
+
+/// So many bodies are asked for at the same time. Those that take longer than `GIVE_UP` don't count.
+priv const MAX_BODIES: u64 = 16
+
+/// When the last block that can have the payment is final, and then nodes send nothing new for so long, a proof has to
+/// do instead of the missing blocks.
+priv const STALL: u64 = 60 * SECOND
+
+/// An errand for the body of a block, or for the headers from there back.
+@derive(Copy)
+priv struct Fetch { errand: u64, block: Place, since: u64 }
+
+/// What a node has proven: that the payment is in the chain, if `block` belongs to the final chain.
+@derive(Copy)
+priv struct PaymentProof { peer: u64, block: Place, number: u32, succeeded: bool }
+
+/// The question what becomes of a payment. It is asked by handing the payment to nodes.
+priv struct PaymentQuestion {
+    signed: albatross_light.transaction.Signed
+    /// The number of our last block when it was signed.
+    head: u32
+    /// Whether it has been looked at before. Until then, `first` and `trail` mean nothing.
+    has_begun: bool
+    /// The first block that can have it, by the rules of the chain.
+    first: u32
+    trail: Trail
+    /// The macro blocks that have been the last one of our chain so far.
+    finals: Vec<albatross_light.block.BlockHash>
+    bodies: Vec<Fetch>
+    headers: Option<Fetch>
+    /// The errand for a proof.
+    proof: Option<u64>
+    /// Answers to it for blocks that our chain doesn't have yet.
+    proofs: Vec<PaymentProof>
+    /// `Courier.awake` when something new was learned.
+    moved_at: u64
+    /// The number of the block for which `Included` was told, and whether it succeeded, until `Reverted` is told.
+    told_in: Option<(u32, bool)>
+    /// The number of nodes that was told.
+    told_nodes: u64
+}
+
+priv fn new_payment_question(move signed: albatross_light.transaction.Signed, head: u32) -> PaymentQuestion {
+    PaymentQuestion {
+        signed, head, has_begun: false, first: 0, trail: new_trail(head, head), finals: [], bodies: [], headers: .None
+        proof: .None, proofs: [], moved_at: 0, told_in: .None, told_nodes: 0
+    }
+}
+
+/// Does what the question needs now, and adds to `found` what there is to tell.
+priv fn look_at_payment(
+    mut q: PaymentQuestion, mut c: Courier, chain: albatross_light.chain.Blockchain, mut found: Vec<Finding>,
+) {
+    let sight = sight_of(chain, floor_of(q, macro_number(chain)))
+    take_sight(mut q, c, sight)
+    take_bodies(mut q, mut c)
+    take_headers(mut q, mut c, sight.policy)
+    if take_proof(mut q, mut c, sight) is .Some(state) { return found.push(.Payment(state)) }
+
+    let way = way_back(q.trail, sight)
+    if tell_place(mut q, way, mut found) { return }
+    tidy(mut q.trail, way)
+    let last = q.trail.last
+    if q.trail.floor >= last { return found.push(.Payment(.Expired(last))) }
+
+    fetch_bodies(mut q, mut c, way)
+    fetch_headers(mut q, mut c, way.gap)
+    if is_closed(q.trail) && has_waited_enough(mut q, mut c, way) {
+        return found.push(.Payment(.Unknown { last, missing: first_missing(q, way) }))
+    }
+    hand_out(mut q, mut c, sight, mut found)
+}
+
+/// Up to which number the question doesn't need to see our chain.
+priv fn floor_of(q: PaymentQuestion, macro_number: u32) -> u32 {
+    // Whatever takes the place of the last blocks can have it, even if it isn't higher than they were.
+    if q.has_begun { q.trail.floor } else { std.num.min(q.head, macro_number) }
+}
+
+/// Takes in what our chain has now.
+priv fn take_sight(mut q: PaymentQuestion, c: Courier, sight: Sight) {
+    let clean: u32 = 0
+    if !q.has_begun {
+        let start = q.signed.transfer.validity_start
+        q.first = albatross_light.transaction.first_block(start, sight.policy)
+        let last = albatross_light.transaction.last_block(start, sight.policy)
+        q.trail = new_trail(floor_of(q, sight.macro_head.number), last)
+        // Nobody has got it yet, so no block that is there already has it.
+        clean = q.head
+        q.has_begun = true
+    }
+    if !q.finals.contains(sight.macro_head.hash) { q.finals.push(sight.macro_head.hash) }
+    let was_closed = is_closed(q.trail)
+    note_sight(mut q.trail, sight, clean)
+    if is_closed(q.trail) && !was_closed { q.moved_at = c.awake }
+}
+
+/// Looks for the payment in the bodies that have come.
+priv fn take_bodies(mut q: PaymentQuestion, mut c: Courier) {
+    let i: u64 = 0
+    while i < q.bodies.len() {
+        let fetch = q.bodies[i]
+        let found: Option<Content> = .None
+        for answer in take_answers(mut c, fetch.errand) {
+            let content = search_body(answer.response, fetch.block.hash, q.signed.hash)
+            if content is .None {
+                blame(mut c, fetch.errand, answer.peer)
+                continue
+            }
+            praise(mut c, fetch.errand, answer.peer)
+            found = content
+        }
+        let .Some(content) = found else {
+            i += 1
+            continue
+        }
+        let _ = q.trail.pages.modify(fetch.block.hash) { page => page.content = content }
+        q.moved_at = c.awake
+        finish(mut c, fetch.errand)
+        let _ = q.bodies.try_remove(i)
+    }
+}
+
+/// What the body of a block says about a transaction. `None` if this isn't the body that was asked for. Transactions
+/// are compared by their hashes: the same one can be signed in several ways.
+priv fn search_body(
+    response: albatross_light.messages.Response, block: albatross_light.block.BlockHash,
+    wanted: albatross_light.transaction.TransactionHash,
+) -> Option<Content> {
+    let .Body { block: sent, body } = response else { return .None }
+    if sent.hash() != block { return .None }
+    for executed in body.transactions {
+        if executed.transaction.hash() == wanted { return .Some(.With(executed.succeeded)) }
+    }
+    .Some(.Without)
+}
+
+/// Takes in the headers that have come for a gap.
+priv fn take_headers(mut q: PaymentQuestion, mut c: Courier, policy: albatross_light.block.Policy) {
+    let .Some(fetch) = q.headers else { return }
+    for answer in take_answers(mut c, fetch.errand) {
+        let .Some(headers) = read_headers(answer.response, fetch.block, q.trail.floor, policy) else {
+            blame(mut c, fetch.errand, answer.peer)
+            continue
+        }
+        praise(mut c, fetch.errand, answer.peer)
+        fill_gap(mut q.trail, headers)
+        q.moved_at = c.awake
+        q.headers = .None
+    }
+    if q.headers is .None { finish(mut c, fetch.errand) }
+}
+
+/// Judges what nodes have proven, and returns what became of the payment if that is certain.
+priv fn take_proof(mut q: PaymentQuestion, mut c: Courier, sight: Sight) -> Option<PaymentState> {
+    let .Some(errand) = q.proof else { return .None }
+    for answer in take_answers(mut c, errand) {
+        if read_payment_proof(answer, q.signed.hash) is .Some(proof) { q.proofs.push(proof) }
+        else { blame(mut c, errand, answer.peer) }
+    }
+    for p in q.proofs {
+        if q.finals.contains(p.block.hash) {
+            praise(mut c, errand, p.peer)
+            return .Some(.Final { number: p.number, succeeded: p.succeeded })
+        }
+        // If the block is higher, the node can be ahead.
+        if p.block.number <= sight.macro_head.number { blame(mut c, errand, p.peer) }
+    }
+    q.proofs.retain { p => is_undecided(c, errand, p.peer) }
+    .None
+}
+
+priv fn read_payment_proof(
+    answer: Answer, wanted: albatross_light.transaction.TransactionHash,
+) -> Option<PaymentProof> {
+    let .Transactions { block, entries } = answer.response else { return .None }
+    for entry in entries {
+        if entry.hash() != wanted { continue }
+        let .Transaction(executed) = entry.what else { continue }
+        return .Some(PaymentProof {
+            peer: answer.peer, block: Place { number: block.block_number(), hash: block.hash() }
+            number: entry.block_number, succeeded: executed.succeeded
+        })
+    }
+    .None
+}
+
+/// Tells in which block the payment is, or that it isn't in that one any more. Returns whether that was the last thing
+/// to tell.
+priv fn tell_place(mut q: PaymentQuestion, way: Way, mut found: Vec<Finding>) -> bool {
+    for step in way.steps {
+        let .With(succeeded) = step.content else { continue }
+        let number = step.at.number
+        if step.is_final {
+            found.push(.Payment(.Final { number, succeeded }))
+            return true
+        }
+        if q.told_in != .Some((number, succeeded)) { found.push(.Payment(.Included { number, succeeded })) }
+        q.told_in = .Some((number, succeeded))
+        return false
+    }
+    let .Some((number, _)) = q.told_in else { return false }
+    // Nobody knows what is before a gap.
+    if way.gap is .Some(gap) && gap.number >= number { return false }
+    found.push(.Payment(.Reverted(number)))
+    q.told_in = .None
+    false
+}
+
+/// Asks for the bodies of blocks on the way that nobody has looked into, the lowest first.
+priv fn fetch_bodies(mut q: PaymentQuestion, mut c: Courier, way: Way) {
+    let wanted = [step.at for step in way.steps if step.content == .Unread]
+    for fetch in q.bodies {
+        if !wanted.contains(fetch.block) { finish(mut c, fetch.errand) }
+    }
+    q.bodies.retain { fetch => wanted.contains(fetch.block) }
+    let busy = q.bodies.count { fetch => c.now - fetch.since < GIVE_UP }
+    wanted.reverse()
+    for block in wanted {
+        if q.bodies.any({ fetch => fetch.block == block }) { continue }
+        if busy >= MAX_BODIES {
+            for fetch in q.bodies { wake_at(mut c, fetch.since.saturating_add(GIVE_UP)) }
+            return
+        }
+        let errand = give(mut c, Order { what: .Body(block.hash), services: albatross_light.messages.FULL_BLOCKS })
+        q.bodies.push(Fetch { errand, block, since: c.now })
+        busy += 1
+    }
+}
+
+/// Asks for the blocks that are missing on the way: from the highest one back to the last macro block before it.
+priv fn fetch_headers(mut q: PaymentQuestion, mut c: Courier, gap: Option<Place>) {
+    if q.headers is .Some(fetch) {
+        if gap == .Some(fetch.block) { return }
+        finish(mut c, fetch.errand)
+        q.headers = .None
+    }
+    let .Some(block) = gap else { return }
+    let errand = give(mut c, Order {
+        what: .MissingBlocks { target: block.hash, locators: [] }, services: albatross_light.messages.FULL_BLOCKS
+    })
+    q.headers = .Some(Fetch { errand, block, since: c.now })
+}
+
+/// Asks for a proof if there is a gap or if nothing new has come for too long. Returns whether both the blocks and the
+/// proof can't be had. This is for the time when the last block that can have the payment is final.
+///
+/// A proof shows that the payment is in the chain. That nobody has one shows nothing.
+priv fn has_waited_enough(mut q: PaymentQuestion, mut c: Courier, way: Way) -> bool {
+    let idle = c.awake - q.moved_at
+    let errand = q.proof
+    if errand is .None && (way.gap is .Some(_) || idle >= STALL) {
+        // Without a number, the node chooses the block that the proof leads to: the last macro block, or the one that
+        // ended the epoch of the payment.
+        let what: albatross_light.messages.Request = .Transactions { hashes: [q.signed.hash], block_number: .None }
+        q.proof = .Some(give(mut c, Order { what, services: albatross_light.messages.TRANSACTION_INDEX }))
+    }
+    if idle < STALL { wake_at(mut c, c.now.saturating_add(STALL - idle)) }
+    idle >= STALL && errand is .Some(number) && silence_of(c, number) is .Some(_)
+}
+
+/// The number of the first block that can have the payment and that nobody could look at.
+priv fn first_missing(q: PaymentQuestion, way: Way) -> u32 {
+    let floor = q.trail.floor
+    // Blocks up to `head` are older than the payment, unless others have taken their place. If the way hasn't got back
+    // to them, nothing says that.
+    if way.gap is .Some(gap) && gap.number > q.head { floor = std.num.max(floor, q.head) }
+    floor + 1
+}
+
+/// Hands the payment to nodes as long as it isn't in the chain and the next block can have it, and tells how many have
+/// got it.
+priv fn hand_out(mut q: PaymentQuestion, mut c: Courier, sight: Sight, mut found: Vec<Finding>) {
+    if q.told_in is .Some(_) { return }
+    let next = sight.head.to_u64() + 1
+    if next >= q.first.to_u64() && next <= q.trail.last.to_u64() { publish(mut c, q.signed.bytes) }
+    let nodes = nodes_reached(c)
+    if nodes > q.told_nodes {
+        q.told_nodes = nodes
+        found.push(.Payment(.Sent(nodes)))
+    }
+}

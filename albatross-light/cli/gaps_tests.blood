@@ -1,0 +1,466 @@
+/// Answers that don't count any more: their block is replaced, or the client misses blocks, or both.
+///
+/// What an address owns is asked about the chain in `fixtures/chain_accounts.json`, which has two blocks 205. The first
+/// one is replaced by the second one when block 206 comes. Payments are those in `fixtures/checkpoint.json`. There, the
+/// first one is in block 588. Some tests begin with another block 587 that has it already, and that is replaced.
+namespace albatross_light.cli
+
+priv const FIRST: str = "8b03ada30064b20ad5bc1c16162eada304d46ca609379d78f60b91d269d7e221"
+
+/// The key with which a validator has signed block 587. The chain is that of a private network.
+priv const SIGNER: str = "b18629c0bce9b4a77524f39b75e328396366af4ad6a7dcdc4c0a4b6151137c55"
+
+/// What the network is like from some time on.
+priv struct Future {
+    blocks: Vec<albatross_light.block.Block>
+    /// The number of the last block that will ever come.
+    last: u32
+    services: u32
+    replies: Vec<albatross_light.testkit.Reply>
+}
+
+/// Has all nodes go away at `from` and come back at `to`. By then their chain is that of `future`. If it's the same
+/// time, no connection is lost.
+priv layer Gap(from: u64, to: u64, future: Future): std.sys.Poll
+    needs { std.sys.Poll, std.sys.Clock, albatross_light.testkit.Town }
+{
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64
+        fails { std.sys.IoError }
+    {
+        let now = std.sys.Clock.now()
+        albatross_light.testkit.Town.change { mut w =>
+            if now >= to {
+                if w.last != future.last || w.hosts[0].until == 0 { begin(mut w, future) }
+            } else if now >= from {
+                for host in mut w.hosts { host.until = 0 }
+            }
+        }
+        let next = if now < from { from } else if now < to { to } else { std.u64.MAX }
+        std.sys.Poll.wait(mut p, mut out, .Some(std.num.min(timeout_ns ?? std.u64.MAX, next - now)))?
+    }
+    ..
+}
+
+/// Gives the network this future. The blocks that have come by now follow at once.
+priv fn begin(mut w: albatross_light.testkit.World, future: Future) {
+    // The end is replaced, so the last block can have another number.
+    w.height = std.num.min(w.height, future.blocks.len() - 1) - 1
+    w.blocks = future.blocks.clone()
+    w.last = future.last
+    for host in mut w.hosts {
+        host.until = std.u64.MAX
+        host.services = future.services
+        host.replies = future.replies.clone()
+    }
+}
+
+/// Has the chain of the network end with these blocks for now. The clock is set to the time of the last one.
+priv fn end_with(blocks: Vec<albatross_light.block.Block>) needs { albatross_light.testkit.Town, std.sim.ClockCtrl } {
+    let last = blocks[blocks.len() - 1].timestamp()
+    std.sim.ClockCtrl.set_wall_base(last.to_i64() * 1_000_000)
+    albatross_light.testkit.Town.change { mut w =>
+        w.blocks = blocks.clone()
+        w.height = blocks.len() - 1
+        w.last = blocks[blocks.len() - 1].block_number()
+    }
+}
+
+/// What the network has now.
+priv fn present() -> Future needs { albatross_light.testkit.Town } {
+    let found = Future { blocks: [], last: 0, services: 0, replies: [] }
+    albatross_light.testkit.Town.change { mut w =>
+        found = Future {
+            blocks: w.blocks.clone(), last: w.last, services: w.hosts[0].services, replies: w.hosts[0].replies.clone()
+        }
+    }
+    found
+}
+
+/// Runs a command that shows something at once, and then loses its nodes from the third second on until second `to`. If
+/// `to` is 3, it only sees how the chain of the network changes. Of what it says about itself, only the complaints are
+/// kept.
+priv fn run_with_gap(command: str, to: u64, future: Future) -> Ran
+    needs {
+        std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl, System
+        albatross_light.testkit.Town
+    }
+    fails { std.Malformed }
+{
+    let ran = provide { Gap(3 * SECOND, to * SECOND, future) } { run(command.split(" "))? }
+    let own = [line.clone() for line in ran.err.split("\n") if line.starts_with("albatross-light: ")]
+    ran.err = std.text.join(own, "\n")
+    ran
+}
+
+/// Has the network of `found_accounts` end with block 204 for now, or with the block 205 that will be replaced. Returns
+/// what it would have been like otherwise, up to the macro block 232.
+priv fn share_accounts(is_replaced: bool) -> Future
+    needs { std.sys.Fs, albatross_light.testkit.Town, std.sim.ClockCtrl }
+    fails {
+        std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError, std.json.Bad
+        std.Malformed
+    }
+{
+    found_accounts(3, 204, 200 * SECOND)?
+    let future = present()
+    future.last = 232
+    let blocks = future.blocks[..5].to_vec()
+    if is_replaced {
+        let all = provide { std.sys.SystemFs } { albatross_light.testkit.load_blocks("accounts", 205)? }
+        blocks.push(all[0].clone())
+    }
+    end_with(blocks)
+    future
+}
+
+/// What `account` shows about `ALICE`. An answer has the last block of the network at that time.
+priv fn alice_with(balance: str, stake: str, number: u32, second: str, certainty: str) -> str {
+    """
+        $ALICE
+        account           basic
+        balance           $balance NIM
+        active stake      $stake
+        delegated to      NQ56 20UF RRBY DA16 BJSC B8XY C9UF 17UF SLMX
+                          this validator is active
+
+        as of             block $number, 2027-01-05 08:00:$second UTC
+                          not final yet, $certainty
+
+        """
+}
+
+/// The same for the blocks at which the tests begin, 204 and the first block 205, and for block 232.
+priv fn alice_at(number: u32) -> str {
+    let alone = "no other validator has built on it so far"
+    match number {
+        204 => alice_with("4050", "1000 NIM", 204, "04", alone),
+        205 => alice_with("9999.99999", "1000 NIM", 205, "05", alone),
+        _ => {
+            let waiting = "inactive stake    600 NIM, can be retired from block 457 on, about 2027-01-05 08:04 UTC"
+            alice_with("4050", "400 NIM\n$waiting", 232, "36", alone).replace("not final yet, $alone", "final")
+        }
+    }
+}
+
+/// What a command says about a block that it can't judge any more.
+priv const MISSED: str = "this program has missed some blocks and can't tell whether block"
+
+test "if the block is replaced, account shows what is true now" {
+    provide { Sandbox } {
+        let ran = run_with_gap("$ACCOUNT ${known_nodes(3)} $ALICE", 3, share_accounts(true)?)?
+        assert ran.status == 0 && ran.err == "" && ran.out == """
+            ${alice_at(205)}
+            block 205 was replaced, and now this is true
+
+            ${alice_with("4050", "1000 NIM", 205, "08", "1 validator has built on it")}
+            final             block 205 can't be replaced any more
+
+            """
+    }
+}
+
+test "if blocks are missed, account doesn't say that its block was replaced, but that it can't tell" {
+    for (is_replaced, number) in [(false, 204u32), (true, 205)] {
+        provide { Sandbox } {
+            let ran = run_with_gap("$ACCOUNT ${known_nodes(3)} $ALICE", 30, share_accounts(is_replaced)?)?
+            assert ran.status == 0 && ran.err == "" && ran.out == """
+                ${alice_at(number)}
+                $MISSED $number is still in the chain. This is proven now:
+
+                ${alice_at(232)}
+                """
+        }
+    }
+}
+
+test "if nobody can prove anything any more, account says what has become of the block of its answer" {
+    for (to, fate) in [(3u64, "block 205 was replaced"), (30, "$MISSED 205 is still in the chain")] {
+        provide { Sandbox } {
+            let future = share_accounts(true)?
+            future.replies = []
+            let ran = run_with_gap("$ACCOUNT ${known_nodes(3)} $ALICE", to, future)?
+            assert ran.status == 1 && ran.out == alice_at(205) && ran.err == """
+                albatross-light: $fate, so what was shown for it may be wrong
+                albatross-light: no answer: none of the connected nodes can prove this
+                """
+        }
+    }
+}
+
+/// Founds a network of three nodes with the chain in `fixtures/checkpoint.json` up to block 591 for now, and puts its
+/// first block into the file `genesis.dat`.
+priv fn found_checkpoint()
+    needs { std.sys.Fs, albatross_light.testkit.Town, std.sim.ClockCtrl }
+    fails { std.sys.IoError, albatross_light.block.DecodeError, std.json.Bad, std.Malformed }
+{
+    provide { std.sys.SystemFs } { albatross_light.testkit.found_recorded("checkpoint", 591, 619, 3)? }
+    save_genesis(200 * SECOND)?
+}
+
+/// Has the chain of that network end with a block 587 for now that has the first payment already. Returns what the
+/// network would have been like otherwise.
+priv fn pay_early() -> Future
+    needs { albatross_light.testkit.Town, std.sim.ClockCtrl }
+    fails { std.Malformed, std.NotFound }
+{
+    let future = present()
+    let hash = albatross_light.testkit.unhex_32(FIRST)?
+    // What is recorded for block 588 is a proof for a tree with one entry, that entry, and then the block.
+    let request: Vec<u8> = [0xab, 3, 1]
+    request.push_bytes(hash)
+    let known = future.replies.find_index { r => r.request.view_of().starts_with(request) && r.answer[2] == 1 }
+    let answer = future.replies[known ?? fail std.NotFound {}].answer.clone()
+    let block = future.blocks[4].encode()
+    assert answer.view_of().ends_with(block)
+    let (start, entry) = (answer[..7].to_vec(), answer[7..answer.len() - block.len()].to_vec())
+    // The entry begins with the network and the number of its block.
+    assert entry[..3] == [7, 0xcc, 4]
+    entry[1] = 0xcb
+
+    let .Micro(like) = future.blocks[3] else { fail std.NotFound {} }
+    let header = like.header().to_owned()
+    let leaf: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 1]
+    leaf.push_bytes(entry)
+    header.history_root = albatross_light.block.blake2b_256(leaf)
+    let made = std.crypto.ed25519_sign(albatross_light.testkit.unhex_32(SIGNER)?, header.hash().bytes.to_vec())
+    let signature: [u8; 64] = [0; 64]
+    for i in 0..64 { signature[i] = made[i] }
+    let signed = albatross_light.block.MicroBlock.new(header, .Some(.Micro(signature)))
+    let early = albatross_light.block.Block.Micro(signed)
+
+    let blocks = future.blocks[..3].to_vec()
+    blocks.push(early.clone())
+    end_with(blocks)
+    let list: Vec<u8> = [0, 1]
+    list.push_bytes(hash)
+    list.push_bytes(entry[1..3])
+    let proof = start.clone()
+    proof.push_bytes(entry)
+    proof.push_bytes(early.encode())
+    let replies: Vec<albatross_light.testkit.Reply> = [
+        albatross_light.testkit.Reply { request: [0xad, 3], answer: list }
+        albatross_light.testkit.Reply { request, answer: proof }
+    ]
+    albatross_light.testkit.Town.change { mut w =>
+        for host in mut w.hosts { host.replies = replies.clone() }
+    }
+    future
+}
+
+/// The commands about payments, up to their nodes.
+priv const SEARCH: str = "transaction unit --genesis genesis.dat"
+priv const STORY: str = "history unit --genesis genesis.dat"
+
+/// What `transaction` shows about the first payment, if this is what it says about the block.
+priv fn found_in(place: str) -> str {
+    """
+        from              NQ41 N8Q6 56B3 HV38 10QG 88QX 49E1 71H9 XR48
+        to                $PAID
+        amount            5 NIM
+        fee               none
+        message           "one"
+        result            succeeded
+        time              2026-12-31 00:12:07 UTC
+        block             $place
+        hash              $FIRST
+
+        """
+}
+
+/// What the nodes can have lost by the end of a gap.
+@derive(Copy)
+priv enum Loss {
+    None
+    /// They know the second payment, but not the first one.
+    First
+    /// They have no index any more.
+    Index
+}
+
+priv fn after_loss(move future: Future, loss: Loss) -> Future fails { std.Malformed } {
+    match loss {
+        .None => {}
+        .First => {
+            let request: Vec<u8> = [0xab, 3, 1]
+            request.push_bytes(albatross_light.testkit.unhex_32(FIRST)?)
+            future.replies.retain { r => !r.request.view_of().starts_with(request) }
+        }
+        .Index => future.services = albatross_light.messages.FULL_BLOCKS
+    }
+    future
+}
+
+test "if the block is replaced, transaction shows the new one, or says that what it has shown isn't proven any more" {
+    let gone = "albatross-light: block 587 was replaced, so what was shown isn't proven any more"
+    let again = "albatross-light: the transaction can be in the chain all the same: look it up again"
+    for (loss, status, more, complaint) in [
+        (Loss.None, 0u8, """
+
+            block 587 was replaced, and now this is true
+
+            ${found_in("588, not final yet")}final             block 588 can't be replaced any more
+
+            """, "")
+        (.First, 1, "",
+            "$gone\nalbatross-light: 3 nodes don't know it, which is no proof that it isn't in the chain\n$again")
+    ] {
+        provide { Sandbox } {
+            found_checkpoint()?
+            let ran = run_with_gap("$SEARCH ${known_nodes(3)} $FIRST", 3, after_loss(pay_early()?, loss)?)?
+            assert ran.status == status && ran.out == "${found_in("587, not final yet")}$more" && ran.err == complaint
+        }
+    }
+}
+
+test "if blocks are missed, transaction shows what is proven now, and never says that its block was replaced" {
+    for is_early in [true, false] {
+        provide { Sandbox } {
+            found_checkpoint()?
+            let future = if is_early { pay_early()? } else { present() }
+            let ran = run_with_gap("$SEARCH ${known_nodes(3)} $FIRST", 32, future)?
+            assert ran.status == 0 && ran.err == "" && ran.out == if is_early {
+                """
+                    ${found_in("587, not final yet")}
+                    $MISSED 587 is still in the chain. This is proven now:
+
+                    ${found_in("588, final")}
+                    """
+            } else {
+                // That is what was shown before, so nothing else has to be said.
+                "${found_in("588, not final yet")}final             block 588 can't be replaced any more\n"
+            }
+        }
+    }
+}
+
+test "if blocks are missed and nobody can prove it any more, transaction says that this says nothing about it" {
+    for (loss, reason) in [
+        (Loss.First, "3 nodes don't know it, which is no proof that it isn't in the chain")
+        (.Index, "no answer: none of the connected nodes can prove this")
+    ] {
+        for (is_early, number) in [(true, 587u32), (false, 588)] {
+            provide { Sandbox } {
+                found_checkpoint()?
+                let future = after_loss(if is_early { pay_early()? } else { present() }, loss)?
+                let ran = run_with_gap("$SEARCH ${known_nodes(3)} $FIRST", 32, future)?
+                assert ran.status == 1 && ran.out == found_in("$number, not final yet") && ran.err == """
+                    albatross-light: $MISSED $number is still in the chain
+                    albatross-light: $reason
+                    albatross-light: the transaction can be in the chain all the same: look it up again
+                    """
+            }
+        }
+    }
+}
+
+/// What `history` shows if these are all entries, and then says this of them.
+priv fn listed(entries: str, end: str) -> str {
+    """
+        $PAID
+
+        ${entries}$end
+        Nobody can prove that nothing is missing.
+
+        """
+}
+
+/// The first payment as an entry of it, if this is what it says about the block.
+priv fn received_in(place: str) -> str {
+    """
+        received          5 NIM
+        from              NQ41 N8Q6 56B3 HV38 10QG 88QX 49E1 71H9 XR48
+        message           "one"
+        time              2026-12-31 00:12:07 UTC
+        block             $place
+        hash              $FIRST
+
+
+        """
+}
+
+priv const ALL_PROVEN: str = "All of this is proven. 3 nodes told what they know."
+priv const NONE_PROVEN: str = "Nothing that has happened to this address is proven. 3 nodes told what they know."
+
+test "if the block of an entry is replaced, history shows it in its new block, or not any more" {
+    let moved = listed(received_in("588, not final yet"), ALL_PROVEN)
+    let gone = listed("", NONE_PROVEN)
+    for (loss, more) in [
+        (Loss.None, "${moved}final             nothing in this list can be replaced any more\n")
+        (.First, "${gone}Not in the list, as it wasn't proven: 1 thing that nodes have named.\n")
+    ] {
+        provide { Sandbox } {
+            found_checkpoint()?
+            let ran = run_with_gap("$STORY ${known_nodes(3)} $PAID", 3, after_loss(pay_early()?, loss)?)?
+            assert ran.status == 0 && ran.err == "" && ran.out == """
+                ${listed(received_in("587, not final yet"), ALL_PROVEN)}
+                This has changed, and now it is:
+
+                $more
+                """
+        }
+    }
+}
+
+test "if blocks are missed and all is proven again, history shows only what is new" {
+    provide { Sandbox } {
+        found_checkpoint()?
+        let ran = run_with_gap("$STORY ${known_nodes(3)} $PAID", 32, present())?
+        assert ran.status == 0 && ran.err == "" && !ran.out.contains("changed")
+        assert ran.out.contains("588, not final yet") && ran.out.contains("590, not final yet")
+        assert ran.out.ends_with("missing.\nfinal             nothing in this list can be replaced any more\n")
+    }
+    provide { Sandbox } {
+        found_checkpoint()?
+        let ran = run_with_gap("$STORY ${known_nodes(3)} $PAID", 32, pay_early()?)?
+        assert ran.status == 0 && ran.err == "" && ran.out == """
+            ${listed(received_in("587, not final yet"), ALL_PROVEN)}
+            This has changed, and now it is:
+
+            ${listed(received_in("588, final"), ALL_PROVEN)}
+            """
+    }
+}
+
+test "if blocks are missed and something can't be proven again, history doesn't call that a change, and fails" {
+    for (is_early, loss, count) in [
+        (true, Loss.First, "1 thing"), (true, .Index, "1 thing"), (false, .Index, "2 things")
+    ] {
+        provide { Sandbox } {
+            found_checkpoint()?
+            let future = after_loss(if is_early { pay_early()? } else { present() }, loss)?
+            let ran = run_with_gap("$STORY ${known_nodes(3)} $PAID", 32, future)?
+            let hint = "what isn't proven any more can be in the chain all the same: look it up again"
+            assert ran.status == 1 && ran.err == "albatross-light: $hint"
+            assert ran.out.contains(received_in(if is_early { "587, not final yet" } else { "588, not final yet" }))
+            assert ran.out.ends_with("""
+                $ALL_PROVEN
+                Nobody can prove that nothing is missing.
+
+                Blocks were missed or replaced, and not all of this is proven any more. What is proven now:
+
+                ${listed("", NONE_PROVEN)}Not in the list, as it isn't proven any more: $count.
+
+                """)
+        }
+    }
+}
+
+test "if Ctrl-C comes before something is proven again, both commands say what is with its block, and fail" {
+    let again = "can be in the chain all the same: look it up again"
+    let hints = [("$SEARCH ${known_nodes(3)} $FIRST", "the transaction $again")
+        ("$STORY ${known_nodes(3)} $PAID", "what isn't proven any more $again")]
+    for (command, hint) in hints {
+        for (to, fate) in [(3u64, "block 587 was replaced, so "), (32, "$MISSED 587 is still in the chain\n")] {
+            provide { Sandbox } {
+                found_checkpoint()?
+                let future = pay_early()?
+                future.replies = []
+                albatross_light.testkit.Town.change { mut w => w.interrupt_at = .Some((to + 5) * SECOND) }
+                let ran = run_with_gap(command, to, future)?
+                assert ran.status == 1 && ran.out.contains("587, not final yet") && !ran.out.contains("missed")
+                assert ran.err.starts_with("albatross-light: $fate")
+                assert ran.err.ends_with("\nalbatross-light: stopped\nalbatross-light: $hint")
+            }
+        }
+    }
+}

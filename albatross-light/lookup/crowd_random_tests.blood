@@ -1,0 +1,670 @@
+/// Questions of all kinds among all kinds of nodes, on chains that are made up. Whatever is told is compared with the
+/// truth, which only the test knows.
+///
+/// A chain has some old epochs, of which the client only knows the election blocks. From there it goes on with
+/// ordinary blocks, skip blocks and changes of branch. There are always two honest nodes with an index. They may lose
+/// their connection for a while, but not for so long that nobody waits for them.
+namespace albatross_light.lookup
+
+/// What happens to the client next.
+priv enum Event {
+    /// This block comes.
+    Arrival(albatross_light.block.BlockHash)
+    /// It has no connection, so it misses a block.
+    Absence
+    /// All nodes are back, and these macro blocks come.
+    Return(Vec<albatross_light.block.BlockHash>)
+}
+
+/// A node. It gets another number each time that it connects.
+@derive(Copy)
+priv struct Member {
+    manner: Manner
+    services: u32
+    /// How many blocks it is ahead of the client, or behind.
+    lead: i64
+    /// Its number now or, if it's away, the last one.
+    peer: u64 = 0
+    /// If it's away, when it comes back. `None` as long as it's here.
+    back_at: Option<u64> = .None
+}
+
+/// A question, and what the test has to know about it. Nodes are places in `Drama.members` here.
+priv struct Inquest {
+    question: u64
+    about: About
+    asked_at: u64
+    /// Whether the transaction was in our chain when the question was asked.
+    was_there: bool = false
+    /// The nodes that were connected at some time since then.
+    met: Set<u64> = Set.new()
+    /// The lists that honest nodes have given, each with the node and its number at that time.
+    named: Vec<(u64, u64, Vec<albatross_light.messages.Receipt>)> = []
+    /// The numbers of the nodes whose lists have come in time.
+    namers: Vec<u64> = []
+    /// How often a node couldn't prove something that it was asked for, because it didn't know that at that time, or
+    /// something else in the same request.
+    denied: Map<(u64, albatross_light.transaction.TransactionHash), u64> = Map.new()
+    /// How often a node was asked for a proof of something.
+    asked: Map<(u64, albatross_light.transaction.TransactionHash), u64> = Map.new()
+    /// The blocks of what was told last, as far as others could still take their places then.
+    told_for: Vec<Place> = []
+    /// Whether it was said since then that one of them doesn't count any more.
+    is_revoked: bool = false
+    /// All entries of a history that were ever told.
+    told: Vec<albatross_light.history.Entry> = []
+}
+
+priv enum About {
+    History { of: u8, count: u64 }
+    Transaction(albatross_light.transaction.TransactionHash)
+    Accounts(Vec<albatross_light.account.Address>)
+}
+
+priv struct Drama {
+    w: World
+    rng: std.rand.Rng
+    past: Past
+    events: Vec<Event>
+    /// How many events are over.
+    at: u64
+    /// Its first head is that before all events, and then there is one for each of them, as if the client missed none.
+    truth: Truth
+    /// What has happened in the blocks that nothing will replace, the oldest first.
+    settled: Vec<Found>
+    members: Vec<Member>
+    /// The longest time in milliseconds that a node needs for an answer.
+    pace: u64
+    inquests: Vec<Inquest>
+    /// What was wrong, in words.
+    faults: Vec<str>
+}
+
+/// The election block of an epoch, or genesis.
+priv fn election_of(w: World, past: Past, epoch: u32) -> albatross_light.block.BlockHash {
+    past.macros.get_cloned(w.policy.election_block_of(epoch) ?? 0) ?? w.genesis.hash()
+}
+
+/// Makes the macro block with this number.
+priv fn make_macro(mut w: World, mut past: Past, parent: albatross_light.block.BlockHash, number: u32)
+    -> albatross_light.block.BlockHash
+{
+    w.count += 1
+    let epoch = w.policy.epoch_at(number)
+    let header = w.genesis.header().to_owned()
+    header.block_number = number
+    header.timestamp = 1000 * number.to_u64()
+    header.parent_hash = parent
+    header.parent_election_hash = election_of(w, past, epoch - 1)
+    header.state_root = made_up_hash(w.count).bytes
+    header.interlink = .None
+    if w.policy.is_election_block_at(number) {
+        // = `MacroBlock::get_interlink`
+        let named = [(epoch - 1) >> i << i for i in 1u32..32]
+        header.interlink = .Some([election_of(w, past, e) for e in named if e > 0])
+    } else {
+        header.validators = .None
+    }
+    let block: albatross_light.block.Block = .Macro(albatross_light.block.MacroBlock.new(header, .None, .None))
+    let hash = block.hash()
+    w.blocks.insert(hash, Made { block: block.clone(), transactions: [], paid: .None })
+    past.blocks.insert(hash, block)
+    hash
+}
+
+/// Makes a block that follows this one.
+priv fn make_next(mut w: World, mut past: Past, parent: albatross_light.block.BlockHash, is_skip: bool)
+    -> albatross_light.block.BlockHash fails { std.NotFound }
+{
+    let number = made(w, parent)?.block.block_number() + 1
+    if w.policy.is_macro_block_at(number) { return make_macro(mut w, mut past, parent, number) }
+    let hash = block_after(mut w, parent, if is_skip { .Skip } else { .Plain })?
+    past.blocks.insert(hash, made(w, hash)?.block.clone())
+    hash
+}
+
+/// Makes up a chain. The client has the election blocks of the old epochs, and all else is still to come.
+priv fn new_drama(seed: u64, can_leave: bool) -> (Scene, Drama)
+    fails { std.NotFound, albatross_light.chain.PushError }
+{
+    let rng = std.rand.seeded(seed)
+    let (w, s) = new_world(albatross_light.transaction.TransactionHash { bytes: [0; 32] })?
+    let past = Past {
+        policy: w.policy, network: .UnitAlbatross, blocks: Map.new(), macros: Map.new(), old: [], fixed: Map.new()
+        ready: Map.new()
+    }
+    let genesis = w.genesis.hash()
+    past.blocks.insert(genesis, .Macro(w.genesis.clone()))
+    past.macros.insert(w.genesis.header().block_number, genesis)
+    for epoch in 1..=rng.below(12).to_u32() {
+        let number = w.policy.election_block_of(epoch) ?? 0
+        let hash = make_macro(mut w, mut past, made_up_hash(1_000_000 + number.to_u64()), number)
+        past.macros.insert(number, hash)
+        arrive(w, mut s, hash)?
+    }
+    let pace = [60u64, 300, 1500][rng.below(3)]
+    let d = Drama {
+        w, rng, past, events: [], at: 0, truth: Truth { heads: [], final_blocks: [] }, settled: [], members: [], pace
+        inquests: [], faults: []
+    }
+    fill_old_epochs(mut d, s.chain.head().block_number())
+    make_events(mut d, s.clone())?
+    if can_leave && d.rng.below(2) == 0 { add_absence(mut d) }
+    remember(mut d.past, [head.0 for head in d.truth.heads])
+    let last = d.truth.heads[d.truth.heads.len() - 1].0
+    d.truth.final_blocks = chain_to(d.past, last)
+    d.settled = history_to(d.past, last)
+    add_members(mut d)
+    (s, d)
+}
+
+/// Person 1 has sent something now and then, also before genesis.
+priv fn fill_old_epochs(mut d: Drama, last: u32) {
+    let first = d.w.genesis.header().block_number
+    for n in 0..d.rng.below(20) {
+        let number = first + 1 + d.rng.below(1 + (last - first).to_u64()).to_u32()
+        if number > last || d.w.policy.is_macro_block_at(number) { continue }
+        d.past.old.push(entry_in(number, transfer(100_000 + n, 1, 9)))
+    }
+    for n in 0..d.rng.below(4) {
+        let entry = entry_in(first - 50 + n.to_u32(), transfer(200_000 + n, 1, 9))
+        entry.network = .Test
+        d.past.old.push(entry)
+    }
+    d.past.old.sort_by { a, b => a.block_number.cmp(b.block_number) }
+}
+
+/// Makes the blocks that will come, up to a macro block.
+priv fn make_events(mut d: Drama, move s: Scene) fails { std.NotFound, albatross_light.chain.PushError } {
+    let (skips, forks) = ([0u64, 10, 40, 80][d.rng.below(4)], [0u64, 10, 30][d.rng.below(3)])
+    d.truth.heads = [(s.chain.head().hash(), s.chain.head().state_root())]
+    let last_made = s.chain.head().hash()
+    let count = 33 + d.rng.below(140)
+    while d.events.len() < count || !s.chain.head().is_macro() {
+        let head = s.chain.head().hash()
+        let parent = head
+        if d.rng.below(100) < forks {
+            parent = last_made
+            if d.rng.below(2) == 0 {
+                parent = head
+                for _ in 0..d.rng.below(5) {
+                    // Nothing replaces a macro block.
+                    if made(d.w, parent)?.block.is_macro() { break }
+                    parent = made(d.w, parent)?.block.parent_hash()
+                }
+            }
+        }
+        if made(d.w, parent)?.block.block_number() < macro_number(s.chain) { parent = head }
+        last_made = make_next(mut d.w, mut d.past, parent, d.rng.below(100) < skips)?
+        arrive(d.w, mut s, last_made)?
+        let now = s.chain.head()
+        if now.is_macro() { d.past.macros.insert(now.block_number(), now.hash()) }
+        d.events.push(.Arrival(last_made))
+        d.truth.heads.push((now.hash(), now.state_root()))
+    }
+}
+
+/// The client is away for a while, and then goes on from election block to election block, up to a macro block.
+priv fn add_absence(mut d: Drama) {
+    let (start, most) = (d.rng.below(d.events.len()), 1 + d.rng.below(4))
+    // The macro blocks that come in this time, and the last of the events.
+    let coming: Vec<albatross_light.block.BlockHash> = []
+    let end = start
+    for i in start..d.events.len() {
+        let head = d.truth.heads[i + 1].0
+        if coming.len() == most || head == d.truth.heads[i].0 { continue }
+        if d.past.blocks.get_view(head) is .Some(block) && block.is_macro() {
+            // The checkpoints before the last one are of no use.
+            coming.retain { hash =>
+                d.past.blocks.get_view(hash) is .Some(earlier) && earlier.is_election(d.w.policy)
+            }
+            coming.push(head)
+            end = i
+        }
+    }
+    for i in start..end { d.events[i] = .Absence }
+    if !coming.is_empty() { d.events[end] = .Return(coming) }
+}
+
+/// No more than a client is connected to.
+priv const MAX_MEMBERS: u64 = 10
+
+/// Two honest nodes with an index, some of all kinds, some that know how to do harm, and some without an index.
+priv fn add_members(mut d: Drama) {
+    let (index, plain) = (OLD_INDEX | albatross_light.messages.ACCOUNTS_PROOF, 9u32)
+    let members: Vec<Member> = [Member { manner: .Honest, services: index, lead: 0 } for _ in 0..2]
+    for _ in 0..d.rng.below(3) {
+        let manner = MANNERS[d.rng.below(MANNERS.len())]
+        members.push(Member { manner, services: if manner == .Unfit { 0 } else { index }, lead: 0 })
+    }
+    for _ in 0..[0u64, 0, 1, 2, 3, 5, 8][d.rng.below(7)] {
+        members.push(Member { manner: .Lies, services: if d.rng.below(3) > 0 { index } else { plain }, lead: 0 })
+    }
+    for _ in 0..[0u64, 0, 1, 3, 5][d.rng.below(5)] {
+        members.push(Member { manner: .Honest, services: plain, lead: 0 })
+    }
+    members.truncate(MAX_MEMBERS)
+    let spread = [1u64, 3, 7][d.rng.below(3)]
+    for m in mut members { m.lead = d.rng.below(spread).to_i64() - (spread / 2).to_i64() }
+    d.rng.shuffle(mut members)
+    d.members = members
+}
+
+priv fn connect(mut s: Scene, mut d: Drama, i: u64) {
+    d.members[i].back_at = .None
+    d.members[i].peer = join(mut s, d.members[i].services)
+    for q in mut d.inquests { let _ = q.met.insert(i) }
+}
+
+/// The last block of a node, which goes through the same blocks as we.
+priv fn tip_of_member(d: Drama, i: u64) -> (albatross_light.block.BlockHash, [u8; 32]) {
+    let at = std.num.max(0, d.at.to_i64() + d.members[i].lead).to_u64()
+    d.truth.heads[std.num.min(at, d.truth.heads.len() - 1)]
+}
+
+/// Takes note of what a question has asked a node for, and whether it knows that.
+priv fn note_request(s: Scene, mut d: Drama, i: u64, asked: Asked, truth: albatross_light.messages.Response) {
+    let errands = s.desk.courier.errands
+    let .Some(at) = errands.find_index({ e => e.attempts.any({ a => a.request == asked.request }) }) else { return }
+    let .Some(k) = d.inquests.find_index({ q => q.question == errands[at].question }) else { return }
+    if truth is .Receipts(receipts) && d.members[i].manner == .Honest {
+        d.inquests[k].named.push((i, asked.peer, receipts.clone()))
+    }
+    let .Transactions { hashes, .. } = asked.what else { return }
+    let known = history_to(d.past, tip_of_member(d, i).0)
+    let knows_all = hashes.all { hash => known.any({ e => e.hash == hash }) }
+    for hash in hashes {
+        d.inquests[k].asked.insert((i, hash), (d.inquests[k].asked.get_cloned((i, hash)) ?? 0) + 1)
+        if knows_all { continue }
+        d.inquests[k].denied.insert((i, hash), (d.inquests[k].denied.get_cloned((i, hash)) ?? 0) + 1)
+    }
+}
+
+/// Has a node do what it does.
+priv fn respond(mut s: Scene, mut d: Drama, asked: Asked) {
+    let (peer, request) = (asked.peer, asked.request)
+    let .Some(i) = d.members.find_index({ m => m.peer == peer }) else { return }
+    let tip = tip_of_member(d, i)
+    let truth = if asked.what is .Accounts(_) { true_answer(tip, asked.what) }
+        else { answer_at(d.past, tip.0, asked.what) }
+    note_request(s, mut d, i, asked, truth)
+    let quick = d.rng.below(d.pace) * MS
+    match d.members[i].manner {
+        .Honest => send_later(mut s, quick, .Answer { peer, request, response: truth }),
+        .Lies => {
+            if d.rng.below(3) == 0 {
+                let response = if asked.what is .Accounts(_) { lie(mut d.rng, d.truth, truth) }
+                    else { twist(mut d.rng, s, d.past, d.truth, asked.what, truth) }
+                send_later(mut s, quick, .Answer { peer, request, response })
+            } else { do_harm(mut s, mut d, asked, truth) }
+        }
+        .Old => {
+            let old = d.truth.heads[d.at.saturating_sub(40)]
+            let response = if asked.what is .Accounts(_) { true_answer(old, asked.what) }
+                else { answer_at(d.past, old.0, asked.what) }
+            send_later(mut s, quick, .Answer { peer, request, response })
+        }
+        .Late => send_later(mut s, 10 * SECOND + quick, .Answer { peer, request, response: truth }),
+        .Fails(failure) => send_later(mut s, quick, .Fail { peer, request, failure }),
+        .Silent | .Unfit => {}
+    }
+}
+
+/// Something that never happened.
+priv fn invented_entry(n: u64) -> albatross_light.history.Entry { entry_in(300, transfer(900_000 + n, 1, 4)) }
+
+/// Has a node answer such that others are kept from telling what they know: with things that never happened, with a
+/// small part of what was asked for, with blocks that nobody has, and as late as possible.
+priv fn do_harm(mut s: Scene, mut d: Drama, asked: Asked, truth: albatross_light.messages.Response) {
+    let (peer, request) = (asked.peer, asked.request)
+    if d.rng.below(8) == 0 { return }
+    if d.rng.below(8) == 0 { return send_later(mut s, 20 * MS, .Fail { peer, request, failure: .RateLimited }) }
+    let delay = [20u64, 2900, 9900][d.rng.below(3)] * MS
+    let head = s.chain.head()
+    let response: albatross_light.messages.Response = match asked.what {
+        .Receipts { max, .. } => {
+            delay = 10 * MS
+            let receipts: Vec<albatross_light.messages.Receipt> = []
+            for n in 0..max.to_u64() / 2 + 2 {
+                let number = head.block_number() - d.rng.below(1 + n / 8).to_u32()
+                receipts.push(albatross_light.messages.Receipt { hash: invented_entry(n).hash(), block_number: number })
+            }
+            for r in if truth is .Receipts(known) { known.clone() } else { [] } {
+                let number = if d.rng.below(8) == 0 { r.block_number.saturating_sub(1) } else { r.block_number }
+                receipts.push(albatross_light.messages.Receipt { hash: r.hash, block_number: number })
+            }
+            receipts.sort_by { a, b => b.block_number.cmp(a.block_number) }
+            .Receipts(receipts)
+        }
+        .Transactions { hashes, block_number } => {
+            if truth is .Transactions { block, entries } && d.rng.below(3) > 0 {
+                delay = 10 * MS
+                .Transactions { block: block.clone(), entries: entries.slice(0, 1) }
+            } else {
+                let entries = [e.entry.clone() for e in d.settled if hashes.contains(e.hash)]
+                for n in 0u64..300 {
+                    if hashes.contains(invented_entry(n).hash()) { entries.push(invented_entry(n)) }
+                }
+                .Transactions { block: made_up_block(d, head, block_number, request), entries }
+            }
+        }
+        .Accounts(keys) => .Accounts {
+            block: made_up_hash(request), root: [1; 32], values: [Option<Vec<u8>>.None for _ in keys]
+        },
+        .Elections { .. } => .Elections([]),
+        _ => .Unknown,
+    }
+    send_later(mut s, delay, .Answer { peer, request, response })
+}
+
+/// A block with this number, or the one after `head`, that isn't in any chain. No two are the same.
+priv fn made_up_block(d: Drama, head: albatross_light.block.Block, number: Option<u32>, n: u64)
+    -> albatross_light.block.Block
+{
+    let at = number ?? head.block_number() + 1
+    if head is .Micro(like) && !d.w.policy.is_macro_block_at(at) {
+        let header = like.header().to_owned()
+        header.block_number = at
+        header.timestamp += n
+        return .Micro(albatross_light.block.MicroBlock.new(header, .None))
+    }
+    let header = d.w.genesis.header().to_owned()
+    header.block_number = at
+    header.timestamp += n
+    .Macro(albatross_light.block.MacroBlock.new(header, .None, .None))
+}
+
+/// Asks for the history of a person, for a transaction or for accounts.
+priv fn ask_anything(mut s: Scene, mut d: Drama) {
+    let about: About = match d.rng.below(3) {
+        0 => .History { of: 1 + d.rng.below(3).to_u8(), count: [1u64, 3, 10, 20, 40, 500][d.rng.below(6)] },
+        1 => {
+            let hash = invented_entry(0).hash()
+            if !d.settled.is_empty() && d.rng.below(10) > 0 {
+                let e = d.settled[d.rng.below(d.settled.len())]
+                // Nodes don't find what is in an election block by its hash.
+                if !d.w.policy.is_election_block_at(e.entry.block_number) { hash = e.hash }
+            }
+            .Transaction(hash)
+        }
+        _ => .Accounts([person(1 + d.rng.below(5).to_u8()) for _ in 0..1 + d.rng.below(3)]),
+    }
+    let question = match about {
+        .History { of, count } => s.desk.ask_history(person(of), count),
+        .Transaction(hash) => s.desk.ask_transaction(hash),
+        .Accounts(addresses) => s.desk.ask_accounts(addresses),
+    }
+    let q = Inquest { question, about, asked_at: s.now }
+    if q.about is .Transaction(hash) { q.was_there = is_in_chain(s, d, hash) }
+    for i in 0..d.members.len() { if d.members[i].back_at is .None { let _ = q.met.insert(i) } }
+    d.inquests.push(q)
+    look(mut s)
+}
+
+priv fn is_in_chain(s: Scene, d: Drama, hash: albatross_light.transaction.TransactionHash) -> bool {
+    history_to(d.past, s.chain.head().hash()).any { e => e.hash == hash }
+}
+
+/// Compares with the truth what was told since the last call.
+priv fn judge_findings(mut s: Scene, mut d: Drama) {
+    for q in s.desk.questions {
+        let .History(about) = q.topic else { continue }
+        for i in mut d.inquests { if i.question == q.number { i.namers = [n.peer for n in about.namers] } }
+    }
+    for (question, finding) in move std.mem.take(mut s.findings) {
+        let .Some(k) = d.inquests.find_index({ q => q.question == question }) else { continue }
+        let q = d.inquests[k]
+        let faults: Vec<str> = match finding {
+            .Accounts { as_of, holdings } => faults_in_accounts(s, d, q, as_of, holdings),
+            .History { entries, .. } => faults_in_history(s, d, q, finding, entries),
+            .Transaction(shown) => {
+                let faults = faults_in_entry(s, d, shown)
+                if q.about is .Transaction(hash) && shown.entry.hash() != hash { faults.push("another one") }
+                faults
+            }
+            .Revoked { number, is_replaced } => faults_in_revoked(s, d, q, number, is_replaced),
+            .NotFound { .. } => faults_in_not_found(s, d, q),
+            // An empty history has to wait for the last blocks as well, if somebody has named something there.
+            .Unanswered(_) => if !(q.about is .Transaction(_)) && has_skipped(s) { [] } else { ["no answer"] },
+            .Payment(_) => ["not asked for"],
+        }
+        let time = (s.now - q.asked_at) / SECOND
+        for fault in faults { d.faults.push("question $question, ${finding_name(finding)}, after $time s: $fault") }
+        d.inquests[k].is_revoked = finding is .Revoked { .. }
+        match finding {
+            .Accounts { as_of, .. } => d.inquests[k].told_for = [Place { number: as_of.number, hash: as_of.hash }]
+            .Transaction(shown) => d.inquests[k].told_for = open_places(s, [shown.clone()])
+            .History { entries, .. } => {
+                d.inquests[k].told_for = open_places(s, entries)
+                d.inquests[k].told.append_move([e.entry.clone() for e in entries])
+            }
+            _ => {}
+        }
+    }
+    for q in d.inquests {
+        if q.is_revoked || !s.desk.questions.any({ open => open.number == q.question }) { continue }
+        for place in q.told_for {
+            if is_there(s, d, place) { continue }
+            d.faults.push("question ${q.question}: nobody says that ${place.number} isn't in our chain any more")
+        }
+    }
+}
+
+/// The blocks of these entries, as far as others can still take their places.
+priv fn open_places(s: Scene, entries: Vec<Shown>) -> Vec<Place> {
+    let places: Vec<Place> = []
+    for shown in entries {
+        if open_place(s.chain, shown.entry.block_number) is .Some(place) { places.push(place) }
+    }
+    places
+}
+
+/// Whether a block that our chain had belongs to it now, also if the chain may have jumped over it.
+priv fn is_there(s: Scene, d: Drama, place: Place) -> bool {
+    if place.number <= macro_number(s.chain) { return d.truth.final_blocks.contains(place.hash) }
+    s.chain.block_at(place.number) is .Some(block) && block.hash() == place.hash
+}
+
+/// Whether there were many skip blocks in a row lately. As long as no signed block follows, nobody can tell whether the
+/// last of them will stay.
+priv fn has_skipped(s: Scene) -> bool {
+    let (row, longest, last) = (0u64, 0u64, s.chain.head().block_number())
+    for number in last.saturating_sub(40)..=last {
+        row = if s.chain.block_at(number) is .Some(block) && block.is_skip() { row + 1 } else { 0 }
+        longest = std.num.max(longest, row)
+    }
+    longest >= 8
+}
+
+priv fn faults_in_accounts(s: Scene, d: Drama, q: Inquest, as_of: AsOf, holdings: Vec<Holdings>) -> Vec<str> {
+    let faults: Vec<str> = []
+    // The chain forgets old blocks.
+    let is_ours = s.chain.contains(as_of.hash, false) || as_of.is_final
+    if !is_ours { faults.push("not our block") }
+    if as_of.is_final && !d.truth.final_blocks.contains(as_of.hash) { faults.push("not final") }
+    let .Accounts(addresses) = q.about else { return ["not asked for"] }
+    let true_ones: Vec<Holdings> = []
+    for address in addresses {
+        if (try holdings_at(as_of.hash, address)) is .Ok(h) { true_ones.push(h) }
+    }
+    if holdings != true_ones { faults.push("wrong values") }
+    faults
+}
+
+/// Whether something has happened as it is told and, if it's final, whether that stays so.
+priv fn faults_in_entry(s: Scene, d: Drama, shown: Shown) -> Vec<str> {
+    let (faults, number): (Vec<str>, u32) = ([], shown.entry.block_number)
+    if !history_to(d.past, s.chain.head().hash()).any({ e => e.entry == shown.entry }) {
+        faults.push("what is in $number isn't in our chain")
+    }
+    if shown.is_final && !d.settled.any({ e => e.entry == shown.entry }) { faults.push("$number isn't final") }
+    faults
+}
+
+/// Whether it's right that the block of what was told doesn't count any more.
+priv fn faults_in_revoked(s: Scene, d: Drama, q: Inquest, number: u32, is_replaced: bool) -> Vec<str> {
+    let .Some(at) = q.told_for.find_index({ place => place.number == number }) else {
+        return ["nothing was told for this block"]
+    }
+    let place = q.told_for[at]
+    let faults: Vec<str> = []
+    let is_here = s.chain.block_at(number) is .Some(block) && block.hash() == place.hash
+    if is_replaced && is_here { faults.push("it's there") }
+    let is_settled = number <= macro_number(s.chain)
+    if is_replaced && is_settled && d.truth.final_blocks.contains(place.hash) { faults.push("it's final") }
+    // From there to the end, each block follows the one before it.
+    let is_whole = true
+    for n in number..s.chain.head().block_number() {
+        let follows = s.chain.block_at(n) is .Some(before) && s.chain.block_at(n + 1) is .Some(after)
+            && after.parent_hash() == before.hash()
+        if !follows { is_whole = false }
+    }
+    if !is_replaced && is_whole { faults.push("the chain has missed nothing") }
+    faults
+}
+
+/// What is wrong with how many entries are missing in the last finding.
+priv fn faults_in_counts(d: Drama, q: Inquest, entries: Vec<Shown>, unproven: u64, lost: u64) -> Vec<str> {
+    let faults: Vec<str> = []
+    if lost > 0 && !d.events.any({ event => event is .Absence }) { faults.push("nothing can be lost") }
+    let gone: Set<albatross_light.transaction.TransactionHash> = Set.new()
+    for old in q.told {
+        let is_there = entries.any { e => e.entry.hash() == old.hash() }
+        let is_true = d.settled.any { e => e.entry == old }
+        // Others can have taken its place in the list.
+        let is_older = !entries.is_empty() && old.block_number <= entries[entries.len() - 1].entry.block_number
+        if is_true && !is_there && !is_older { let _ = gone.insert(old.hash()) }
+    }
+    if gone.len() > lost + unproven { faults.push("${gone.len()} are gone without a word") }
+    faults
+}
+
+priv fn faults_in_history(s: Scene, d: Drama, q: Inquest, finding: Finding, entries: Vec<Shown>) -> Vec<str> {
+    let .History { of, count } = q.about else { return ["not asked for"] }
+    let faults: Vec<str> = []
+    if finding is .History { unproven, lost, is_last: true, .. } {
+        faults.append_move(faults_in_counts(d, q, entries, unproven, lost))
+    }
+    if entries.len() > count { faults.push("too many entries") }
+    for i in 0..entries.len() {
+        faults.append_move(faults_in_entry(s, d, entries[i]))
+        let (hash, number) = (entries[i].entry.hash(), entries[i].entry.block_number)
+        if !involves(entries[i].entry, person(of)) { faults.push("$number is about somebody else") }
+        if i > 0 && entries[i - 1].entry.block_number < number { faults.push("$number isn't in order") }
+        if entries.slice(0, i).any({ e => e.entry.hash() == hash }) { faults.push("$number is there twice") }
+    }
+    if finding.is_last() {
+        if entries.any({ e => !e.is_final }) { faults.push("the last list isn't final") }
+        faults.append_move(missing_entries(d, q, entries, count))
+    }
+    faults
+}
+
+/// What honest nodes have named and could have proven, but isn't among the last entries.
+priv fn missing_entries(d: Drama, q: Inquest, entries: Vec<Shown>, count: u64) -> Vec<str> {
+    let missing: Vec<str> = []
+    // Nobody has asked for older ones. What was named as older than that may have moved to a later block since then.
+    let first = if entries.len() == count { entries[count - 1].entry.block_number } else { 0 }
+    for (i, peer, receipts) in q.named {
+        if !q.namers.contains(peer) { continue }
+        for r in receipts {
+            let settled = d.settled.find_index { e => e.hash == r.hash }
+            let .Some(at) = settled else { continue }
+            let number = d.settled[at].entry.block_number
+            let is_older = std.num.min(number, r.block_number) <= first
+            if is_older || entries.any({ e => e.entry.hash() == r.hash }) { continue }
+            let (asked, denied) = (q.asked.get_cloned((i, r.hash)) ?? 0, q.denied.get_cloned((i, r.hash)) ?? 0)
+            // No node is asked more often, and this one couldn't prove it for a while, as its own blocks were replaced.
+            if denied > 0 && asked >= MAX_FAILS { continue }
+            missing.push("$number is missing, which node $i has named in ${r.block_number}, asked $asked")
+        }
+    }
+    missing
+}
+
+/// Whether an honest node could have proven it.
+priv fn faults_in_not_found(s: Scene, d: Drama, q: Inquest) -> Vec<str> {
+    let .Transaction(hash) = q.about else { return ["not asked for"] }
+    if !q.was_there || !is_in_chain(s, d, hash) || !d.settled.any({ e => e.hash == hash }) { return [] }
+    let faults: Vec<str> = []
+    for i in 0..d.members.len() {
+        let m = d.members[i]
+        let could = m.manner == .Honest && m.services & OLD_INDEX == OLD_INDEX && q.met.contains(i)
+        if could && !q.denied.contains((i, hash)) { faults.push("node $i knows it") }
+    }
+    faults
+}
+
+priv fn pass_by(mut s: Scene, mut d: Drama, time: u64) {
+    pass_with(mut s, time) { mut s, asked => respond(mut s, mut d, asked) }
+    judge_findings(mut s, mut d)
+    s.desk.look(s.chain, s.now, mut s.actions)
+    // It has done all it wanted to do.
+    for action in s.actions { d.faults.push("a second look leads to ${describe(action)}") }
+    act(mut s)
+}
+
+/// Lets all events happen, and then up to ten minutes pass. Returns what was wrong.
+priv fn play_drama(seed: u64, can_leave: bool) -> Vec<str>
+    fails { std.NotFound, albatross_light.chain.PushError }
+{
+    let (s, d) = new_drama(seed, can_leave)?
+    for i in 0..d.members.len() { connect(mut s, mut d, i) }
+    // Whether single nodes come and go.
+    let is_restless = can_leave && d.rng.below(2) == 0
+    for event in d.events.clone() {
+        for i in 0..d.members.len() {
+            if d.members[i].back_at is .Some(at) && at <= s.now { connect(mut s, mut d, i) }
+        }
+        let is_away = s.peers.is_empty()
+        if d.rng.below(8) == 0 && !is_away { ask_anything(mut s, mut d) }
+        if is_restless && d.rng.below(25) == 0 {
+            let i = d.rng.below(d.members.len())
+            if d.members[i].back_at is .None {
+                leave_scene(mut s, d.members[i].peer)
+                d.members[i].back_at = .Some(s.now + d.rng.below(8) * SECOND)
+            }
+        }
+        let time = (400 + d.rng.below(1200)) * MS
+        pass_by(mut s, mut d, time)
+        match event {
+            .Arrival(hash) => arrive(d.w, mut s, hash)?,
+            .Absence => {
+                for i in 0..d.members.len() {
+                    if d.members[i].back_at is .None { leave_scene(mut s, d.members[i].peer) }
+                    d.members[i].back_at = .Some(std.u64.MAX)
+                }
+            }
+            .Return(hashes) => {
+                for hash in hashes {
+                    arrive(d.w, mut s, hash)?
+                    look(mut s)
+                }
+            }
+        }
+        d.at += 1
+        look(mut s)
+        judge_findings(mut s, mut d)
+        if event is .Return(_) {
+            for i in 0..d.members.len() { if d.members[i].back_at is .Some(_) { connect(mut s, mut d, i) } }
+        }
+    }
+    pass_by(mut s, mut d, 2 * SECOND)
+    // Now all nodes are here and have everything.
+    for i in 0..d.members.len() {
+        d.members[i].lead = std.num.max(d.members[i].lead, 0)
+        if d.members[i].back_at is .Some(_) { connect(mut s, mut d, i) }
+    }
+    // Nobody can keep a question open for much longer. Most end in a few seconds.
+    for _ in 0..20 { if !s.desk.questions.is_empty() { pass_by(mut s, mut d, 30 * SECOND) } }
+    for q in s.desk.questions { d.faults.push("question ${q.number} is still open") }
+    move d.faults
+}
+
+test "whatever other nodes do, only what is true is told, and all that honest nodes can prove" (seed: u64) {
+    assert std.text.join(play_drama(seed, false)?, "; ") == ""
+}
+
+test "the same holds if nodes or the client lose their connections for a while" (seed: u64) {
+    assert std.text.join(play_drama(seed, true)?, "; ") == ""
+}

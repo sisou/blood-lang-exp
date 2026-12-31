@@ -1,0 +1,668 @@
+namespace albatross_light.lookup
+
+/// The address in `fixtures/account_answers.json`, and the validator that it stakes with.
+priv fn alice() -> albatross_light.account.Address fails { std.Malformed } {
+    let address = albatross_light.account.Address { bytes: [0; 20] }
+    albatross_light.testkit.unhex_into("a19bc85ae83a42f93fec1804284d76e0760d6496", mut address.bytes)?
+    address
+}
+
+/// The recorded answer of a node whose last block has this hash.
+priv fn recorded(hash: albatross_light.block.BlockHash, what: albatross_light.messages.Request)
+    -> albatross_light.messages.Response
+    needs { std.sys.Fs }
+    fails {
+        std.sys.IoError, std.json.Bad, std.Malformed, std.NotFound, albatross_light.messages.Failure
+    }
+{
+    for reply in albatross_light.testkit.load_account_replies()? {
+        if reply.head == .Some(hash) { return albatross_light.messages.Response.decode(reply.answer, what)? }
+    }
+    fail std.NotFound {}
+}
+
+/// Made-up addresses, which are different for different numbers.
+priv fn person(n: u8) -> albatross_light.account.Address { albatross_light.account.Address { bytes: [n; 20] } }
+
+/// The bytes of an account without a contract.
+priv fn basic(balance: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0]
+    out.push_u64_be(balance)
+    out
+}
+
+/// The bytes of a stake, all of it active.
+priv fn stake(
+    owner: albatross_light.account.Address, active: u64, delegation: Option<albatross_light.account.Address>,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(owner.bytes)
+    out.push_u64_be(active)
+    out.push_u64_be(0)
+    out.push(0)
+    out.push_u64_be(0)
+    out.push(if delegation is .Some(_) { 1 } else { 0 })
+    if delegation is .Some(validator) { out.push_bytes(validator.bytes) }
+    out
+}
+
+/// The bytes of a validator with this deposit and nothing else.
+priv fn validator(address: albatross_light.account.Address, deposit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(address.bytes)
+    // Its keys.
+    out.push_bytes([7; 317])
+    out.push_bytes(address.bytes)
+    out.push(0)
+    out.push_u64_be(deposit)
+    out.push_u64_be(deposit)
+    out.push_bytes([0, 0, 0, 0])
+    out
+}
+
+/// A proof of these values for a stored block, in the order of the keys.
+priv fn proof_for(s: Scene, block: albatross_light.block.BlockHash, values: Vec<Option<Vec<u8>>>)
+    -> albatross_light.messages.Response fails { std.NotFound }
+{
+    .Accounts { block, root: root_of(s, block)?, values: values.clone() }
+}
+
+/// A scene at this block of `chain_forks.json` with so many peers that have proofs.
+priv fn scene_with(number: u32, peers: u64) -> Scene
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, std.NotFound }
+{
+    let s = scene_at("forks", number)?
+    for _ in 0..peers { let _ = join(mut s, albatross_light.messages.ACCOUNTS_PROOF) }
+    s
+}
+
+/// Asks a question and lets the desk look at it.
+priv fn ask_about(mut s: Scene, addresses: Vec<albatross_light.account.Address>) -> u64 {
+    let question = s.desk.ask_accounts(addresses)
+    look(mut s)
+    question
+}
+
+/// The values of someone who has nothing but some luna.
+priv fn only(balance: u64) -> Vec<Option<Vec<u8>>> { [.Some(basic(balance)), .None, .None] }
+
+/// The balances in the only finding since the last call, and its block.
+priv fn told_balances(mut s: Scene) -> (Vec<u64>, AsOf) fails { std.NotFound } {
+    let findings = take_findings(mut s)
+    if findings.len() != 1 { fail std.NotFound {} }
+    let .Accounts { as_of, holdings } = findings[0] else { fail std.NotFound {} }
+    let balances: Vec<u64> = []
+    for h in holdings { balances.push(if h.account is .Some(account) { account.balance() } else { 0 }) }
+    (balances, as_of)
+}
+
+test "what an address owns is told once it is proven, and again when it is final" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 204)?
+        let _ = join(mut s, albatross_light.messages.ACCOUNTS_PROOF)
+        let question = ask_about(mut s, [alice()?])
+        // The first answer tells to whom the stake is delegated.
+        for _ in 0..2 {
+            let answer = recorded(hash_at(s, 204)?, asked_of(s, 1)?.what)?
+            reply(mut s, 1, answer)?
+        }
+        expect_log(mut s, ["ask 1: 3 keys", "ask 1: 4 keys", "tell $question: accounts as of 204"])
+        let findings = take_findings(mut s)
+        let .Accounts { as_of, holdings } = findings[0] else { fail std.NotFound {} }
+        assert !as_of.is_final && as_of.backers == 0 && as_of.hash == hash_at(s, 204)?
+        assert holdings.len() == 1 && holdings[0].address == alice()? && holdings[0].validator is .None
+        assert holdings[0].account == .Some(.Basic { balance: 405_000_000 })
+        assert holdings[0].staker is .Some(staker) && staker.active == 100_000_000
+            && staker.delegation is .Some(delegation) && holdings[0].delegate is .Some(delegate)
+            && delegate.address == delegation
+
+        while s.chain.head().block_number() < 231 { play(mut s)? }
+        expect_log(mut s, [])
+        play(mut s)?
+        expect_log(mut s, ["tell $question: accounts as of 204, final"])
+        let last = take_findings(mut s)
+        let .Accounts { as_of: later, holdings: same } = last[0] else { fail std.NotFound {} }
+        assert later.is_final && later.hash == as_of.hash && same == holdings
+        assert s.ended == [question] && s.desk.next() is .None
+    }
+}
+
+test "one request has all keys, each once, and the finding is in the order of the question" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 1)?
+        let (a, b, v) = (person(3), person(1), person(9))
+        let _ = ask_about(mut s, [a, b, a])
+        let keys = [
+            albatross_light.trie.Key.account(a), albatross_light.trie.Key.staker(a)
+            albatross_light.trie.Key.validator(a), albatross_light.trie.Key.account(b)
+            albatross_light.trie.Key.staker(b), albatross_light.trie.Key.validator(b)
+        ]
+        assert asked_of(s, 1)?.what == .Accounts(keys.to_vec())
+        // Both stake with the same validator, and `b` is one itself.
+        let values: Vec<Option<Vec<u8>>> = [
+            .Some(basic(30)), .Some(stake(a, 3, .Some(v))), .None, .Some(basic(10)), .Some(stake(b, 1, .Some(v)))
+            .Some(validator(b, 77))
+        ]
+        let head = hash_at(s, 205)?
+        let first = proof_for(s, head, values)?
+        reply(mut s, 1, first)?
+        let more = keys.to_vec()
+        more.push(albatross_light.trie.Key.validator(v))
+        assert asked_of(s, 1)?.what == .Accounts(more)
+        values.push(.Some(validator(v, 88)))
+        let second = proof_for(s, head, values)?
+        reply(mut s, 1, second)?
+        let findings = take_findings(mut s)
+        assert findings.len() == 1
+        let .Accounts { holdings, .. } = findings[0] else { fail std.NotFound {} }
+        assert [h.address for h in holdings] == [a, b, a] && holdings[0] == holdings[2]
+        for (i, balance, active) in [(0u64, 30u64, 3u64), (1, 10, 1)] {
+            let h = holdings[i]
+            assert h.account == .Some(.Basic { balance }) && h.staker is .Some(staker) && staker.active == active
+            assert h.delegate is .Some(d) && d.address == v && d.deposit == 88
+        }
+        assert holdings[0].validator is .None && holdings[1].validator is .Some(own) && own.deposit == 77
+    }
+}
+
+test "what isn't there is told as nothing" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 1)?
+        let _ = ask_about(mut s, [person(1)])
+        let answer = proof_for(s, hash_at(s, 205)?, [.None, .None, .None])?
+        reply(mut s, 1, answer)?
+        let findings = take_findings(mut s)
+        assert findings[0] is .Accounts { holdings, .. } && holdings == [
+            Holdings { address: person(1), account: .None, staker: .None, validator: .None, delegate: .None }
+        ]
+    }
+}
+
+test "a validator is only asked for if it isn't one of the addresses" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 1)?
+        let (a, v) = (person(1), person(2))
+        let _ = ask_about(mut s, [a, v])
+        let values: Vec<Option<Vec<u8>>> = [
+            .None, .Some(stake(a, 5, .Some(v))), .None, .None, .Some(stake(v, 6, .None)), .Some(validator(v, 7))
+        ]
+        let answer = proof_for(s, hash_at(s, 205)?, values)?
+        reply(mut s, 1, answer)?
+        let findings = take_findings(mut s)
+        assert findings[0] is .Accounts { holdings, .. } && holdings[0].delegate == holdings[1].validator
+            && holdings[0].delegate is .Some(_) && holdings[1].delegate is .None
+
+        // If somebody else has another one, there is one more key.
+        let _ = ask_about(mut s, [a, v, person(3)])
+        values.append_cloned([.None, .Some(stake(person(3), 5, .Some(person(4)))), .None])
+        let answer = proof_for(s, hash_at(s, 205)?, values)?
+        reply(mut s, 1, answer)?
+        assert asked_of(s, 1)?.what is .Accounts(keys) && keys.len() == 10
+            && keys[9] == albatross_light.trie.Key.validator(person(4))
+    }
+}
+
+test "once there is an answer, nobody waits for the others" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 2)?
+        let question = ask_about(mut s, [person(1)])
+        pass(mut s, 3 * SECOND)
+        let values: Vec<Option<Vec<u8>>> = [.None, .Some(stake(person(1), 5, .Some(person(2)))), .None]
+        let answer = proof_for(s, hash_at(s, 205)?, values)?
+        reply(mut s, 2, answer)?
+        expect_log(mut s, ["ask 1: 3 keys", "ask 2: 3 keys", "forget 1", "ask 2: 4 keys"])
+        pass(mut s, 3 * SECOND)
+        values.push(.None)
+        let answer = proof_for(s, hash_at(s, 205)?, values)?
+        reply(mut s, 1, answer)?
+        expect_log(mut s, ["ask 1: 4 keys", "forget 2", "tell $question: accounts as of 205"])
+    }
+}
+
+test "an answer to an earlier request has no say in the later one" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 203)?
+        for _ in 0..2 { let _ = join(mut s, albatross_light.messages.ACCOUNTS_PROOF) }
+        let _ = ask_about(mut s, [person(1)])
+        // The first one is a block ahead.
+        let next = scene_at("accounts", 204)?
+        let values: Vec<Option<Vec<u8>>> = [.None, .Some(stake(person(1), 5, .Some(person(2)))), .None]
+        let early = proof_for(next, hash_at(next, 204)?, values)?
+        reply(mut s, 1, early)?
+        pass(mut s, 3 * SECOND)
+        let answer = proof_for(s, hash_at(s, 203)?, values)?
+        reply(mut s, 2, answer)?
+        pass(mut s, 3 * SECOND)
+        reply(mut s, 1, .Accounts { block: made_up_hash(1), root: [1; 32], values: [.None, .None, .None, .None] })?
+        expect_log(mut s, ["ask 1: 3 keys", "ask 2: 3 keys", "ask 2: 4 keys", "ask 1: 4 keys"])
+        // The block of its first answer comes, but that one didn't have everything.
+        play(mut s)?
+        assert s.chain.head().block_number() == 204
+        expect_log(mut s, [])
+    }
+}
+
+test "if a stake moves to another validator in between, all is asked again, for both of them" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 1)?
+        let a = person(1)
+        let question = ask_about(mut s, [a])
+        // In the end, the validator is gone.
+        let steps: Vec<(u8, Option<u64>)> = [(2, .None), (3, .Some(4)), (3, .None)]
+        for (to, deposit) in steps {
+            let values: Vec<Option<Vec<u8>>> = [.None, .Some(stake(a, 5, .Some(person(to)))), .None]
+            if asked_of(s, 1)?.what is .Accounts(keys) {
+                for key in keys[3..] {
+                    let is_first = key == albatross_light.trie.Key.validator(person(2))
+                    let is_there = is_first && deposit is .Some(_)
+                    values.push(if is_there { .Some(validator(person(2), 4)) } else { .None })
+                }
+            }
+            let answer = proof_for(s, hash_at(s, 205)?, values)?
+            assert take_findings(mut s).is_empty()
+            reply(mut s, 1, answer)?
+        }
+        expect_log(mut s, [
+            "ask 1: 3 keys", "ask 1: 4 keys", "ask 1: 5 keys", "tell $question: accounts as of 205"
+        ])
+        let findings = take_findings(mut s)
+        assert findings[0] is .Accounts { holdings, .. } && holdings[0].delegate is .None
+            && holdings[0].staker is .Some(staker) && staker.delegation == .Some(person(3))
+    }
+}
+
+test "a node that proves one block and then another one can't keep the question open" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(206, 1)?
+        let a = person(1)
+        let question = ask_about(mut s, [a])
+        // The stake is with another validator in each of the last three blocks, and the node takes them in turn.
+        for i in 0u32..4 {
+            let number = 206 - i % 3
+            let .Accounts(keys) = asked_of(s, 1)?.what else { fail std.NotFound {} }
+            let with = person((number - 200).to_u8())
+            let values: Vec<Option<Vec<u8>>> = []
+            for key in keys {
+                values.push(if key == albatross_light.trie.Key.staker(a) { .Some(stake(a, 5, .Some(with))) }
+                    else if key == albatross_light.trie.Key.validator(with) { .Some(validator(with, 7)) }
+                    else { .None })
+            }
+            assert take_findings(mut s).is_empty()
+            let answer = proof_for(s, hash_at(s, number)?, values)?
+            reply(mut s, 1, answer)?
+        }
+        expect_log(mut s, [
+            "ask 1: 3 keys", "ask 1: 4 keys", "ask 1: 5 keys", "ask 1: 6 keys", "tell $question: accounts as of 206"
+        ])
+        assert take_findings(mut s)[0] is .Accounts { holdings, .. } && holdings[0].delegate is .Some(v)
+            && v.address == person(6)
+    }
+}
+
+test "a request never has more than 255 keys, whoever else has had the stakes before" {
+    let addresses = [person(n) for n in 1u8..=63]
+    let q = new_accounts_question(addresses)
+    let c = new_courier()
+    let chain = albatross_light.chain.Blockchain.new(.UnitAlbatross) ?? { fail std.NotFound {} }
+    let block = chain.genesis().hash()
+    for round in 0u8..3 {
+        let _ = ask_for_accounts(mut q, mut c)
+        let holdings: Vec<Holdings> = []
+        for n in 1u8..=63 {
+            let bytes = stake(person(n), 5, .Some(person(64 + round * 63 + n)))
+            let staker = albatross_light.account.Staker.decode(bytes, person(n))?
+            holdings.push(Holdings {
+                address: person(n), account: .None, staker: .Some(staker), validator: .None, delegate: .None
+            })
+        }
+        let found: Vec<Finding> = []
+        accept(mut q, mut c, chain, Proof { peer: 1, block, root: [0; 32], holdings, is_complete: false }, mut found)
+        // The ones of the last answer come first.
+        assert q.delegates[..63].to_vec() == [person(64 + round * 63 + n) for n in 1u8..=63] && found.is_empty()
+        assert keys_of(q).len() == (if round == 0 { 252 } else { 255 })
+    }
+}
+
+test "a wrong answer is no answer, and another node is asked at once" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 8)?
+        let _ = ask_about(mut s, [person(1)])
+        let head = hash_at(s, 205)?
+        let root = root_of(s, head)?
+        let bad: Vec<albatross_light.messages.Response> = [
+            // Not what is in the block.
+            .Accounts { block: head, root: [1; 32], values: only(1_000_000) }
+            // An account that is a stake, a stake of somebody else, and a validator with a byte too many.
+            .Accounts { block: head, root, values: [.Some(stake(person(1), 5, .None)), .None, .None] }
+            .Accounts { block: head, root, values: [.None, .Some(stake(person(2), 5, .None)), .None] }
+            .Accounts { block: head, root, values: [.None, .None, .Some([1u8; 500].to_vec())] }
+            // Too few and too many.
+            .Accounts { block: head, root, values: [.None, .None] }
+            .Accounts { block: head, root, values: [.None, .None, .None, .None] }
+            .Unknown
+        ]
+        for i in 0..bad.len() {
+            expect_log(mut s, ["ask ${i + 1}: 3 keys"])
+            reply(mut s, i + 1, bad[i].clone())?
+        }
+        assert take_findings(mut s).is_empty()
+        let answer = proof_for(s, head, only(5))?
+        reply(mut s, 8, answer)?
+        assert told_balances(mut s)?.0 == [5]
+    }
+}
+
+test "if a node can't answer, another one is asked at once" {
+    provide { std.sys.SystemFs } {
+        let failures: [albatross_light.messages.Failure; 5] = [
+            .Ended, .Garbled, .NoProtocol, .RateLimited, .Refused
+        ]
+        let s = scene_with(205, failures.len() + 1)?
+        let _ = ask_about(mut s, [person(1)])
+        for i in 0..failures.len() { refuse(mut s, i + 1, failures[i])? }
+        let answer = proof_for(s, hash_at(s, 205)?, only(1))?
+        reply(mut s, failures.len() + 1, answer)?
+        assert told_balances(mut s)?.0 == [1]
+    }
+}
+
+test "an answer for a block that comes a little later waits for it" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 206)?
+        let ahead = hash_at(s, 206)?
+        let s = scene_at("accounts", 203)?
+        for _ in 0..2 { let _ = join(mut s, albatross_light.messages.ACCOUNTS_PROOF) }
+        let question = ask_about(mut s, [person(1)])
+        // Nobody has claimed that this is its root.
+        reply(mut s, 1, .Accounts { block: ahead, root: [9; 32], values: only(1) })?
+        pass(mut s, 3 * SECOND)
+        expect_log(mut s, ["ask 1: 3 keys", "ask 2: 3 keys"])
+        let next = scene_at("accounts", 206)?
+        let answer = proof_for(next, ahead, only(7))?
+        reply(mut s, 2, answer)?
+        play_until(mut s, "205: a skip")?
+        assert take_findings(mut s).is_empty()
+        play(mut s)?
+        let (balances, as_of) = told_balances(mut s)?
+        // Now it shows that the first one was wrong.
+        assert balances == [7] && as_of.number == 206 && as_of.hash == ahead
+        expect_log(mut s, ["tell $question: accounts as of 206"])
+    }
+}
+
+test "an answer for a block that never comes counts as bad after ten seconds" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 2)?
+        let _ = ask_about(mut s, [person(1)])
+        reply(mut s, 1, .Accounts { block: made_up_hash(1), root: [1; 32], values: only(1) })?
+        pass(mut s, 3 * SECOND - 1)
+        expect_log(mut s, ["ask 1: 3 keys"])
+        pass(mut s, 1)
+        expect_log(mut s, ["ask 2: 3 keys"])
+        reply(mut s, 2, .Unknown)?
+        // Whether the first one was good isn't known yet, but nobody waits for that.
+        pass(mut s, 2 * SECOND)
+        expect_log(mut s, ["ask 2: 3 keys"])
+        pass(mut s, 5 * SECOND - 1)
+        assert s.desk.courier.errands[0].failed.is_empty()
+        pass(mut s, 1)
+        assert s.desk.courier.errands[0].failed == [1]
+        pass(mut s, 4 * SECOND)
+        expect_log(mut s, ["ask 1: 3 keys"])
+    }
+}
+
+test "answers that can't be judged don't pile up" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 12)?
+        let _ = ask_about(mut s, [person(1)])
+        // `act` counts them.
+        pass_with(mut s, 29 * SECOND) { mut s, asked =>
+            let response = albatross_light.messages.Response.Accounts {
+                block: made_up_hash(asked.request), root: [1; 32], values: only(1)
+            }
+            send_later(mut s, 100 * MS, .Answer { peer: asked.peer, request: asked.request, response })
+        }
+        assert s.log.len() >= 10 && s.log.all { line => line.starts_with("ask") }
+    }
+}
+
+test "an answer for a skip block waits for the next block" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(207, 1)?
+        play_until(mut s, "s1")?
+        let _ = ask_about(mut s, [person(1)])
+        let hash = hash_at(s, 208)?
+        let answer = proof_for(s, hash, only(8))?
+        reply(mut s, 1, answer)?
+        assert take_findings(mut s).is_empty()
+        play_until(mut s, "s2")?
+        let (balances, as_of) = told_balances(mut s)?
+        assert balances == [8] && as_of.hash == hash && as_of.backers == 1
+        // The next block is replaced, but the skip block isn't.
+        play_until(mut s, "s2b")?
+        assert take_findings(mut s).is_empty()
+        play_until(mut s, "checkpoint")?
+        let final_as_of = told_balances(mut s)?.1
+        assert final_as_of.is_final && final_as_of.hash == hash
+    }
+}
+
+test "an answer for a block of another branch counts if that becomes the main chain" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(203, 2)?
+        play_until(mut s, "b1")?
+        let _ = ask_about(mut s, [person(1)])
+        let theirs = latest_at(s, 203)?
+        assert !s.chain.contains(theirs, false)
+        let answer = proof_for(s, theirs, only(3))?
+        reply(mut s, 1, answer)?
+        assert take_findings(mut s).is_empty()
+        play_until(mut s, "b2 makes")?
+        let (balances, as_of) = told_balances(mut s)?
+        assert balances == [3] && as_of.hash == theirs && as_of.number == 203
+    }
+}
+
+test "if the block is replaced, all is asked again and told for another one" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(203, 1)?
+        let question = ask_about(mut s, [person(1)])
+        let first = proof_for(s, hash_at(s, 203)?, only(1))?
+        reply(mut s, 1, first)?
+        assert told_balances(mut s)?.0 == [1]
+        play_until(mut s, "b1")?
+        assert take_findings(mut s).is_empty()
+        play_until(mut s, "b2 makes")?
+        // That it isn't true any more is told at once.
+        assert told_after(mut s, 203, true)?.is_empty() && asked_of(s, 1)?.at == s.now
+        let second = proof_for(s, hash_at(s, 204)?, only(2))?
+        reply(mut s, 1, second)?
+        let (balances, as_of) = told_balances(mut s)?
+        assert balances == [2] && as_of.number == 204 && !as_of.is_final
+        // And once more. This time the new block is final already.
+        play_until(mut s, "a4")?
+        assert told_after(mut s, 204, true)?.is_empty()
+        play_until(mut s, "checkpoint")?
+        let third = proof_for(s, hash_at(s, 232)?, only(3))?
+        reply(mut s, 1, third)?
+        let (balances, as_of) = told_balances(mut s)?
+        assert balances == [3] && as_of.number == 232 && as_of.is_final && s.ended == [question]
+    }
+}
+
+test "if the chain jumps over the block, all is asked again" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 205)?
+        let _ = join(mut s, albatross_light.messages.ACCOUNTS_PROOF)
+        let question = ask_about(mut s, [person(1)])
+        let first = proof_for(s, hash_at(s, 205)?, only(1))?
+        reply(mut s, 1, first)?
+        assert told_balances(mut s)?.0 == [1]
+        jump(mut s, 232)?
+        // The block is still stored, but nobody knows whether it belongs to the chain.
+        assert told_after(mut s, 205, false)?.is_empty() && s.ended.is_empty()
+        let second = proof_for(s, hash_at(s, 232)?, only(2))?
+        reply(mut s, 1, second)?
+        let (balances, as_of) = told_balances(mut s)?
+        assert balances == [2] && as_of.is_final && s.ended == [question]
+    }
+}
+
+test "if the chain jumps to the block after it, what was told is final" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 231)?
+        let _ = join(mut s, albatross_light.messages.ACCOUNTS_PROOF)
+        let question = ask_about(mut s, [person(1)])
+        let hash = hash_at(s, 231)?
+        let answer = proof_for(s, hash, only(1))?
+        reply(mut s, 1, answer)?
+        assert told_balances(mut s)?.0 == [1]
+        jump(mut s, 232)?
+        let (balances, as_of) = told_balances(mut s)?
+        assert balances == [1] && as_of.is_final && as_of.hash == hash && s.ended == [question]
+    }
+}
+
+test "a replaced block isn't called missed, and a missed one isn't called replaced, whatever comes first" {
+    provide { std.sys.SystemFs } {
+        for replaced_first in [true, false] {
+            let s = scene_with(203, 1)?
+            let _ = ask_about(mut s, [person(1)])
+            let first = proof_for(s, hash_at(s, 203)?, only(1))?
+            reply(mut s, 1, first)?
+            assert told_balances(mut s)?.0 == [1]
+            if replaced_first { play_until(mut s, "b2 makes")? } else {
+                // The desk only sees what comes after both.
+                while !play_step(mut s)?.starts_with("b2 makes") {}
+            }
+            jump(mut s, 232)?
+            // What comes after the replaced block was missed, too, so the first one can be back.
+            assert told_after(mut s, 203, replaced_first)?.is_empty()
+            let second = proof_for(s, hash_at(s, 232)?, only(1))?
+            reply(mut s, 1, second)?
+            let (balances, as_of) = told_balances(mut s)?
+            assert balances == [1] && as_of.number == 232 && as_of.is_final
+        }
+    }
+}
+
+test "an answer for a final block is told once" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(232, 1)?
+        let question = ask_about(mut s, [person(1)])
+        let answer = proof_for(s, hash_at(s, 232)?, only(4))?
+        reply(mut s, 1, answer)?
+        let (balances, as_of) = told_balances(mut s)?
+        assert balances == [4] && as_of.is_final && s.ended == [question]
+        play(mut s)?
+        expect_log(mut s, ["ask 1: 3 keys", "tell $question: accounts as of 232, final"])
+    }
+}
+
+test "an answer for an old block is no answer, even if it is right" {
+    provide { std.sys.SystemFs } {
+        for (number, counts) in [(222u32, true), (221, false), (200, false)] {
+            let s = scene_with(232, 2)?
+            let _ = ask_about(mut s, [person(1)])
+            let answer = proof_for(s, hash_at(s, number)?, only(4))?
+            reply(mut s, 1, answer)?
+            assert take_findings(mut s).is_empty() != counts
+            // Otherwise the next one is asked at once.
+            assert s.asked.is_empty() == counts
+        }
+        // The first block of all is final, but the chain has forgotten what was in it.
+        let s = scene_at("long_chain", 460)?
+        for _ in 0..2 { let _ = join(mut s, albatross_light.messages.ACCOUNTS_PROOF) }
+        let _ = ask_about(mut s, [person(1)])
+        let first = s.chain.genesis().hash()
+        assert standing_of(s.chain, first) == .Final && !s.chain.contains(first, true)
+        reply(mut s, 1, .Accounts { block: first, root: [1; 32], values: only(4) })?
+        assert take_findings(mut s).is_empty() && asked_of(s, 2)?.at == s.now
+    }
+}
+
+test "a block that the chain has jumped over isn't waited for" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 225)?
+        for _ in 0..2 { let _ = join(mut s, albatross_light.messages.ACCOUNTS_PROOF) }
+        let _ = ask_about(mut s, [person(1)])
+        let answer = proof_for(s, hash_at(s, 225)?, only(4))?
+        jump(mut s, 232)?
+        reply(mut s, 1, answer)?
+        // It's no older than others that count, but it will never be known whether it belongs to the chain.
+        assert take_findings(mut s).is_empty() && asked_of(s, 2)?.at == s.now
+    }
+}
+
+test "a question that nobody can answer ends after 30 seconds, and tells why" {
+    provide { std.sys.SystemFs } {
+        for (services, why) in [(0u32, Silence.NoFitNode), (albatross_light.messages.ACCOUNTS_PROOF, .NoGoodAnswer)] {
+            let s = scene_with(205, 0)?
+            let question = ask_about(mut s, [person(1)])
+            // Without any peer there is nothing to wait for.
+            assert s.desk.next() is .None && s.desk.lacks() == albatross_light.messages.ACCOUNTS_PROOF
+            pass(mut s, 1000 * SECOND)
+            let _ = join(mut s, services)
+            assert (s.desk.lacks() == 0) == (services != 0)
+            pass(mut s, 30 * SECOND - 1)
+            assert take_findings(mut s).is_empty()
+            pass(mut s, 1)
+            assert take_findings(mut s) == [Finding.Unanswered(why)] && s.ended == [question]
+            assert s.asked.is_empty() && s.desk.next() is .None && s.desk.lacks() == 0
+        }
+    }
+}
+
+test "an answer in the last moment counts, whatever was before" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 1)?
+        let _ = ask_about(mut s, [person(1)])
+        pass_with(mut s, 30 * SECOND - 1) { mut s, asked =>
+            send_later(mut s, 100 * MS, .Fail { peer: asked.peer, request: asked.request, failure: .Ended })
+        }
+        // At the beginning, and after pauses of 2, 4, 8 and 10 seconds.
+        assert take_findings(mut s).is_empty() && s.log.count({ line => line.starts_with("ask 1") }) == 5
+        let _ = join(mut s, albatross_light.messages.ACCOUNTS_PROOF)
+        let answer = proof_for(s, hash_at(s, 205)?, only(1))?
+        reply(mut s, 2, answer)?
+        assert told_balances(mut s)?.0 == [1]
+        pass(mut s, 100 * SECOND)
+        assert take_findings(mut s).is_empty() && s.ended.is_empty()
+    }
+}
+
+test "if nobody answers after the block was replaced, the question ends as well" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(203, 1)?
+        let question = ask_about(mut s, [person(1)])
+        let first = proof_for(s, hash_at(s, 203)?, only(1))?
+        reply(mut s, 1, first)?
+        // It doesn't matter how long the block takes to become final.
+        pass(mut s, 1000 * SECOND)
+        assert told_balances(mut s)?.0 == [1]
+        play_until(mut s, "b2 makes")?
+        pass(mut s, 30 * SECOND)
+        assert told_after(mut s, 203, true)? == [Finding.Unanswered(.NoGoodAnswer)] && s.ended == [question]
+    }
+}
+
+test "the most addresses that a question can have fit into one request" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 1)?
+        let addresses = [person(n) for n in 1u8..=63]
+        assert addresses.len() == MAX_ADDRESSES
+        let _ = ask_about(mut s, addresses)
+        // Each stakes with another validator.
+        let values: Vec<Option<Vec<u8>>> = []
+        for n in 1u8..=63 {
+            values.append_cloned([.None, .Some(stake(person(n), 1, .Some(person(100 + n)))), .None])
+        }
+        let answer = proof_for(s, hash_at(s, 205)?, values)?
+        reply(mut s, 1, answer)?
+        let asked = asked_of(s, 1)?.what
+        let .Accounts(keys) = asked else { fail std.NotFound {} }
+        assert keys.len() == 252
+    }
+}

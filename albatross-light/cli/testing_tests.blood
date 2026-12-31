@@ -4,7 +4,7 @@ namespace albatross_light.cli
 /// An empty machine on an empty network, whose clock stands at 1970 as long as nobody waits.
 priv bundle Sandbox = { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, Offline }
 
-priv bundle Offline = { albatross_light.testkit.Network, std.sys.TlsRoots.Empty }
+priv bundle Offline = { albatross_light.testkit.Network, std.sys.TlsRoots.Empty, ConsoleMode, ConsoleStore }
 
 /// What a run of the program left behind.
 priv struct Ran { status: u8, out: str, err: str }
@@ -20,7 +20,7 @@ priv fn run(args: [str]) -> Ran
     for arg in args { std.sys.Env.Test.push_arg(arg) }
     std.sys.Stdio.Capture.clear_stdout()
     std.sys.Stdio.Capture.clear_stderr()
-    let status = cli.run_as<Args>("", "") { args => perform(args) }
+    let status = start()
     Ran { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
 }
 
@@ -63,4 +63,151 @@ priv fn chain_of(blocks: [albatross_light.block.Block]) -> albatross_light.chain
     std.sys.Clock.Test.advance(std.time.millis(genesis.header().timestamp.to_i64()))
     for block in blocks[1..] { let _ = chain.push(block.clone())? }
     chain
+}
+
+/// The address in `fixtures/account_answers.json`.
+priv const ALICE: str = "NQ20 L6DU GNP8 791F JFYC 3022 GKBN U1T0 SR4N"
+
+/// Founds a network of so many nodes that can prove what `ALICE` owns, and puts the first block of its chain into the
+/// file `genesis.dat`. The chain ends with block `head` for now, and one day with block 234. Block 232 is final. Ctrl-C
+/// comes at `end`.
+priv fn found_accounts(nodes: u8, head: u32, end: u64)
+    needs { std.sys.Fs, albatross_light.testkit.Town, std.sim.ClockCtrl }
+    fails {
+        std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError, std.json.Bad
+        std.Malformed
+    }
+{
+    let replies = provide { std.sys.SystemFs } {
+        albatross_light.testkit.found_chain("accounts", 200, head, 234, nodes)?
+        albatross_light.testkit.load_account_replies()?
+    }
+    albatross_light.testkit.Town.change { mut w =>
+        for host in mut w.hosts { host.replies = replies.clone() }
+    }
+    save_genesis(end)?
+}
+
+/// The options for a client of such a network that knows the first so many nodes.
+priv fn known_nodes(nodes: u8) -> str {
+    std.text.join(["--node /ip4/127.0.0.1/tcp/${9000 + n.to_u64()}/ws" for n in 1..nodes + 1], " ")
+}
+
+/// What the tests have to know of a terminal and of what the program wants from the system.
+priv struct ConsoleState {
+    /// What was typed and not read yet.
+    typed: str = ""
+    /// Whether the terminal is in another mode than usual.
+    is_raw: bool = false
+    /// Whether the program goes on if it writes to somebody who doesn't read any more.
+    ignores_sigpipe: bool = false
+}
+
+priv shareable service Console { fn change(f: (mut ConsoleState) -> ()) }
+
+priv layer ConsoleStore(): Console {
+    let state: std.sync.Shared<std.sync.Mutex<ConsoleState>> = std.sync.Shared.new_mutex(ConsoleState {})
+    fn change(f: (mut ConsoleState) -> ()) { std.sync.Shared.with_mutex(state) { mut c => f(mut c) } }
+}
+
+/// Changes the mode, and forgets what was typed, as terminals do.
+priv layer ConsoleMode: std.sys.Tty needs { Console } {
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize { std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 } }
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode {
+        Console.change { mut c =>
+            c.typed = ""
+            c.is_raw = true
+        }
+        std.sys.TtyMode { words: [7; 9] }
+    }
+    fn restore(_fd: std.os.Fd, mode: std.sys.TtyMode) {
+        Console.change { mut c =>
+            c.typed = ""
+            c.is_raw = mode.words != [7; 9]
+        }
+    }
+}
+
+/// Outputs that nobody reads any more from these times on. As in reality, the next word to them ends the program,
+/// unless it has said that it wants an error instead.
+priv layer Unread(out: u64, err: u64): std.sys.Stdio needs { std.sys.Stdio, std.sys.Clock, Console } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if std.sys.Clock.now() >= out { fail broken_pipe() }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        if std.sys.Clock.now() >= err { fail broken_pipe() }
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+    fn eprintln(line: str) {
+        if std.sys.Clock.now() < err { return std.sys.Stdio.eprintln(line) }
+        let _ = broken_pipe()
+    }
+    ..
+}
+
+priv fn broken_pipe() -> std.sys.IoError needs { Console } {
+    let goes_on = false
+    Console.change { mut c => goes_on = c.ignores_sigpipe }
+    assert goes_on
+    std.sys.io(.BrokenPipe, "")
+}
+
+/// Remembers for `Unread` what the program wants.
+priv layer Attentive: std.sys.Process needs { std.sys.Process, Console } {
+    fn ignore_sigpipe() { Console.change { mut c => c.ignores_sigpipe = true } }
+    ..
+}
+
+/// Has the terminal tell that there is something to read once the test has typed something, but not before `at`.
+priv layer Keyboard(at: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio.CaptureControl } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64
+        fails { std.sys.IoError }
+    {
+        let count = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        // Only a question looks without waiting.
+        if count > 0 || timeout_ns != .Some(0) { return count }
+        if std.sys.Stdio.Capture.stdin_left() == 0 || std.sys.Clock.now() < at { return 0 }
+        out.push(std.sys.PollEvent { token: TYPED, readable: true, writable: false, hangup: false, error: false })
+        1
+    }
+    ..
+}
+
+/// A session of a client that knows the first so many nodes of such a network.
+priv fn session_among(nodes: u8) -> Session needs { System } fails { Unusable, std.sys.IoError } {
+    let addresses = ["/ip4/127.0.0.1/tcp/${9000 + n.to_u64()}/ws" for n in 1..nodes + 1]
+    let genesis = std.path.OsPath.from_str("genesis.dat")
+    open_session(prepare(.Unit, Reach { node: addresses, genesis: .Some(genesis), roots: .None, fresh: false })?)?
+}
+
+/// Founds a network of so many nodes with the chain in `fixtures/payments.json`, and puts its first block into the file
+/// `genesis.dat`. The chain ends with block `head` for now, and one day with block 523. Ctrl-C comes at `end`.
+///
+/// The key in the file `key` pays 12.5 NIM to `PAID` in block 463. This was signed after block 462.
+priv fn found_payments(nodes: u8, head: u32, end: u64)
+    needs { std.sys.Fs, albatross_light.testkit.Town, std.sim.ClockCtrl }
+    fails { std.sys.IoError, albatross_light.block.DecodeError, std.json.Bad, std.Malformed }
+{
+    provide { std.sys.SystemFs } { albatross_light.testkit.found_payments(head, 523, nodes)? }
+    save_genesis(end)?
+    std.sys.write_text("key", "$KEY\n")?
+}
+
+/// Who gets the payment in `fixtures/payments.json`.
+priv const PAID: str = "NQ24 8AAM K52E PS4K 6VPE BKA1 BE9Y ANBV E307"
+
+/// How often this transaction was handed to a node, or any if it's `None`.
+priv fn handed_out(hash: Option<str>) -> u64 needs { albatross_light.testkit.Town } fails { std.Malformed } {
+    let all: Vec<Vec<u8>> = []
+    albatross_light.testkit.Town.change { mut w =>
+        for host in w.hosts { all.append_cloned(host.transactions) }
+    }
+    let count: u64 = 0
+    for bytes in all {
+        let r = std.bytes.Reader.new(bytes)
+        let t = albatross_light.transaction.Transaction.decode(mut r) catch { _ => fail std.Malformed { at: 0 } }
+        if hash is .None || hash is .Some(wanted) && wanted == t.hash().to_hex() { count += 1 }
+    }
+    count
 }

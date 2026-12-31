@@ -1,0 +1,396 @@
+namespace albatross_light.cli
+
+/// What the user wants to pay with the key in the file `key`.
+priv fn plan_for(value: u64, to: str) -> Plan fails { albatross_light.account.BadAddress } {
+    Plan {
+        network: .Unit, key: cli.RawOperand { path: std.path.OsPath.from_str("key") }
+        sender: albatross_light.account.Address.parse(KEY_ADDRESS)?
+        recipient: albatross_light.account.Address.parse(to)?
+        value, fee: 138, message: std.bytes.of_str("Thank you!"), is_agreed: true
+        reach: Reach { node: [], genesis: .None, roots: .None, fresh: false }
+    }
+}
+
+/// The first question of a client, if it's about a payment.
+priv fn first_question(fee: u64, last: u32) -> Followed needs { std.sys.Clock } {
+    Followed { question: 1, fee, last, due: std.sys.Clock.now() + GRACE }
+}
+
+/// Follows a payment that was signed after our last block. Returns the exit status and what was told about it.
+priv fn follow_up(plan: Plan, nodes: u8) -> (u8, str, str)
+    needs { System, std.sys.Stdio.CaptureControl }
+    fails { Unusable, Stop, std.sys.IoError, std.Malformed }
+{
+    let s = session_among(nodes)?
+    defer s.client.close()
+    catch_up(mut s)?
+    std.sys.Stdio.Capture.clear_stderr()
+    let head = head_number(s)
+    let status = follow_payment(mut s, plan, sign_payment(plan, head, s.client.chain().policy())?, head)
+    (status, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+}
+
+test "a payment is followed until it is final, whether it has succeeded or not" {
+    // The second one is to a contract. The third one isn't in the recording.
+    let contract = "NQ46 3DK6 EENG SN67 DUNU S4B5 7JJC PY4X 9602"
+    for (head, plan, status, out) in [
+        (462u32, plan_for(12_50000, PAID)?, 0u8, """
+            in the chain      block 463, not final yet
+            final             it has arrived in block 463
+
+            """)
+        (465, Plan { fee: 500, message: [], ..plan_for(2_00000, contract)? }, 1, """
+            failed            in block 466, and only the fee of 0.00500 NIM was paid, not final yet
+            final             it has failed in block 466, and only the fee of 0.00500 NIM was paid
+
+            """)
+        (462, plan_for(12_50001, PAID)?, 1, """
+            expired           it didn't get into the chain until block 502, and now it never will
+                              nothing was paid, and it can be sent again
+
+            """)
+    ] {
+        provide { Sandbox } {
+            found_payments(3, head, 100 * SECOND)?
+            assert follow_up(plan, 3)? == (status, out.clone(), "handed to nodes over 3 connections\n")
+            assert handed_out(.None)? == 3
+        }
+    }
+}
+
+test "whoever ends send too early learns that the payment can still arrive, and how to look it up" {
+    // After five seconds, the first one is in a block.
+    for (value, line) in [
+        (12_50000u64, "the payment is in block 463, which isn't final yet: the last known final block is 456")
+        (12_50001, "the payment can still arrive until block 502 is final: the last known final block is 456")
+    ] {
+        provide { Sandbox } {
+            found_payments(1, 462, 5 * SECOND)?
+            let plan = plan_for(value, PAID)?
+            let hash = sign_payment(plan, 462, albatross_light.block.Policy.unit())?.hash.to_hex()
+            let (status, _, err) = follow_up(plan, 1)?
+            assert status == 3 && std.sys.Clock.now() == 5 * SECOND && err == """
+                handed to nodes over 1 connection
+                albatross-light: stopped
+                albatross-light: $line
+                albatross-light: don't send it again before block 502 is final, and only if this doesn't find it then:
+                albatross-light transaction unit $hash
+
+                """
+        }
+    }
+}
+
+test "a payment that no node has got ends with the program" {
+    provide { Sandbox } {
+        found_payments(1, 462, 5 * SECOND)?
+        albatross_light.testkit.Town.change { mut w => w.hosts[0].takes = false }
+        let (status, out, err) = follow_up(plan_for(12_50001, PAID)?, 1)?
+        assert err == """
+            albatross-light: stopped
+            albatross-light: no node has got the payment
+            albatross-light: nothing was sent
+
+            """
+        assert status == 1 && out == ""
+        assert handed_out(.None)? == 0
+    }
+}
+
+test "what is found together with Ctrl-C still counts" {
+    // The payment is final at the same moment, or not quite.
+    let end: u64 = 0
+    for early in [std.u64.MAX, 0, 1] {
+        provide { Sandbox } {
+            found_payments(1, 462, if early > 1 { 100 * SECOND } else { end - early })?
+            let (status, out, _) = follow_up(plan_for(12_50000, PAID)?, 1)?
+            assert status == if early == 1 { UNSURE } else { 0 }
+            assert out.contains("it has arrived in block 463") == (status == 0)
+            if early > 1 { end = std.sys.Clock.now() }
+            assert std.sys.Clock.now() == if early == 1 { end - 1 } else { end }
+        }
+    }
+}
+
+test "what can still become of a payment is told exactly" {
+    for (place, final_head, text) in [
+        (Option<u32>.None, 488u32, "$POSSIBLE: the last known final block is 488")
+        (.None, 501, "$POSSIBLE: the last known final block is 501")
+        (.Some(489), 488, "the payment is in block 489, which isn't final yet: the last known final block is 488")
+        // After a time without a network, blocks can be missing.
+        (.None, 502, "$NONE_LATER, but it isn't known yet whether one up to there has it")
+        (.Some(488), 488, "the payment was in block 488, and it isn't known yet whether that one was replaced")
+    ] {
+        assert open_text(place, 502, final_head) == text
+    }
+}
+
+priv const POSSIBLE: str = "the payment can still arrive until block 502 is final"
+priv const NONE_LATER: str = "no block after 502 can have the payment"
+
+/// Fails from this time on.
+priv layer Broken(at: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64
+        fails { std.sys.IoError }
+    {
+        if std.sys.Clock.now() >= at { fail std.sys.io(.Denied, "") }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "if the system fails, a payment that nodes may have got isn't given up" {
+    for takes in [true, false] {
+        provide { Sandbox, Broken(5 * SECOND) } {
+            found_payments(1, 462, 100 * SECOND)?
+            albatross_light.testkit.Town.change { mut w => w.hosts[0].takes = takes }
+            let (status, _, err) = follow_up(plan_for(12_50001, PAID)?, 1)?
+            assert status == UNSURE && !err.contains("nothing was sent") && err.contains("""
+                albatross-light: cannot go on: Permission denied
+                albatross-light: $POSSIBLE: the last known final block is 456
+
+                """)
+        }
+    }
+}
+
+/// The program under this name.
+priv layer Called(name: str): std.sys.Env needs { std.sys.Env } {
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(name))) }
+    ..
+}
+
+test "the command that looks a payment up calls the program as it was called before" {
+    let (plan, hash) = (plan_for(1, PAID)?, albatross_light.transaction.TransactionHash.parse(SENT)?)
+    for (name, word) in [
+        ("albatross-light", "albatross-light"), ("./albatross-light", "./albatross-light")
+        ("/home/me/my tools/al", "'/home/me/my tools/al'"), ("./a\u{1b}[2J", r"$'\x2e\x2f\x61\x1b\x5b\x32\x4a'")
+    ] {
+        provide { std.sys.Env.Test, Called(name) } {
+            assert search_command(plan, hash) == "$word transaction unit $SENT"
+        }
+    }
+}
+
+test "the command that looks a payment up leads to the same network" {
+    let hash = albatross_light.transaction.TransactionHash.parse(SENT)?
+    let nodes = "--node=/ip4/127.0.0.1/tcp/9001/ws --node='/dns4/a;b/tcp/1/wss'"
+    let plan = plan_for(1, PAID)?
+    for (network, reach, options) in [
+        (Network.Main, plan.reach.clone(), "main $SENT")
+        (.Unit, Reach {
+            node: ["/ip4/127.0.0.1/tcp/9001/ws", "/dns4/a;b/tcp/1/wss"], fresh: true
+            genesis: .Some(std.path.OsPath.from_str("my chain/genesis.dat"))
+            roots: .Some(std.path.OsPath.from_str("/etc/roots.pem"))
+        }, "unit $SENT $nodes --genesis='my chain/genesis.dat' --roots=/etc/roots.pem")
+    ] {
+        provide { std.sys.Env.Test } {
+            let command = search_command(Plan { network, reach: reach.clone(), ..plan.clone() }, hash)
+            assert command == "albatross-light transaction $options"
+        }
+    }
+}
+
+test "if nobody reads what send says any more, that changes nothing but where it's told" {
+    let place = "in the chain      block 463, not final yet\n"
+    let end = "final             it has arrived in block 463\n"
+    for (out_until, err_until, out, err) in [
+        (std.u64.MAX, SECOND / 2, "$place$end", "handed to nodes over 1 connection\n")
+        (SECOND / 2, std.u64.MAX, "", "handed to nodes over 1 connection\n$place$end")
+        (2 * SECOND, std.u64.MAX, place.clone(), "handed to nodes over 1 connection\n$end")
+        (SECOND / 2, SECOND / 2, "", "handed to nodes over 1 connection\n")
+    ] {
+        provide { Sandbox, Attentive, Unread(out_until, err_until) } {
+            found_payments(1, 462, 100 * SECOND)?
+            let ran = run(sending(1, "12.5", ["--yes"]))?
+            assert ran.status == 0 && handed_out(.None)? == 1
+            assert ran.out.contains(SENT) && ran.out.ends_with("before that\n$out")
+            assert ran.err.ends_with("or never\n$err")
+        }
+    }
+}
+
+test "if nobody reads standard error any more, what to look up is on standard output" {
+    provide { Sandbox, Attentive, Unread(std.u64.MAX, SECOND / 2) } {
+        found_payments(1, 462, 3 * SECOND)?
+        let ran = run(sending(1, "12.5", ["--yes"]))?
+        assert ran.status == UNSURE && ran.err.ends_with("handed to nodes over 1 connection\n")
+        assert ran.out.ends_with("""
+            albatross-light: stopped
+            albatross-light: the payment is in block 463, which isn't final yet: the last known final block is 456
+            albatross-light: don't send it again before block 502 is final, and only if this doesn't find it then:
+            albatross-light transaction unit $SENT $LEAD_THERE
+
+            """)
+    }
+}
+
+/// The options for the only node of `found_payments`, as `send` repeats them.
+priv const LEAD_THERE: str = "--node=/ip4/127.0.0.1/tcp/9001/ws --genesis=genesis.dat"
+
+test "whatever becomes of a payment, the user is told, and whether it may be sent again" {
+    let states: Vec<(Vec<albatross_light.lookup.PaymentState>, u8, str)> = [
+        ([.Sent(1), .Sent(4), .Included { number: 210, succeeded: true }, .Reverted(210)
+            .Included { number: 212, succeeded: true }, .Included { number: 213, succeeded: true }
+            .Final { number: 213, succeeded: true }], 0, """
+            in the chain      block 210, not final yet
+            out again         block 210 was replaced, and the payment waits for another one
+            in the chain      block 212, not final yet
+            in the chain      block 213, not final yet
+            final             it has arrived in block 213
+
+            """)
+        ([.Final { number: 213, succeeded: false }], 1, """
+            final             it has failed in block 213, and only the fee of 0.00138 NIM was paid
+
+            """)
+        ([.Unknown { last: 240, missing: 220 }], UNSURE, """
+            unknown           not all blocks from 220 to 240 could be looked at, and it can be in one of them
+
+            """)
+        ([.Included { number: 221, succeeded: true }, .Unknown { last: 240, missing: 220 }], UNSURE, """
+            in the chain      block 221, not final yet
+            unknown           not all blocks from 220 to 240 could be looked at, and it can be in one of them
+                              it was in block 221, but that one may have been replaced
+
+            """)
+        ([.Included { number: 221, succeeded: true }, .Reverted(221), .Unknown { last: 240, missing: 220 }], UNSURE, """
+            in the chain      block 221, not final yet
+            out again         block 221 was replaced, and the payment waits for another one
+            unknown           not all blocks from 220 to 240 could be looked at, and it can be in one of them
+
+            """)
+    ]
+    for (list, status, out) in states {
+        provide { Sandbox } {
+            found_accounts(1, 204, 100 * SECOND)?
+            let s = session_among(1)?
+            defer s.client.close()
+            // The first question of a client has this number.
+            s.found = [(1, albatross_light.lookup.Finding.Payment(state)) for state in list]
+            assert watch_payment(mut s, mut first_question(138, 240))? == status
+            assert std.sys.Stdio.Capture.stdout_text()? == out
+            let told = std.sys.Stdio.Capture.stderr_text()?
+            assert told == if status == 0 {
+                "handed to nodes over 1 connection\nhanded to nodes over 4 connections\n"
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+test "if nobody can tell what became of a payment, the user learns how to look it up" {
+    provide { Sandbox } {
+        found_payments(1, 462, 100 * SECOND)?
+        let s = session_among(1)?
+        defer s.client.close()
+        catch_up(mut s)?
+        std.sys.Stdio.Capture.clear_stderr()
+        let plan = plan_for(12_50000, PAID)?
+        let signed = sign_payment(plan, 462, s.client.chain().policy())?
+        let hash = signed.hash.to_hex()
+        s.found = [(1, .Payment(.Unknown { last: 502, missing: 463 }))]
+        assert follow_payment(mut s, plan, signed, 462) == UNSURE
+        assert std.sys.Stdio.Capture.stderr_text()? == """
+            albatross-light: don't send it again before you know what became of it. This looks it up:
+            albatross-light transaction unit $hash
+
+            """
+    }
+}
+
+test "if a payment's block was replaced, it can still get into another one" {
+    provide { Sandbox } {
+        found_accounts(1, 204, 0)?
+        let s = session_among(1)?
+        defer s.client.close()
+        let p = first_question(0, 240)
+        s.found = [
+            (1, .Payment(.Included { number: 210, succeeded: true })), (1, .Payment(.Reverted(210)))
+        ]
+        let ended: Option<u8> = try watch_payment(mut s, mut p)
+        assert ended is .None && p.place is .None
+        s.found = [(1, .Payment(.Included { number: 210, succeeded: true }))]
+        albatross_light.testkit.Town.change { mut w => w.interrupt_at = .Some(0) }
+        ended = try watch_payment(mut s, mut p)
+        assert ended is .None && p.place == .Some(210)
+    }
+}
+
+test "the user is reminded of a payment that doesn't get into the chain" {
+    // No node takes it. Block 488 comes after 26 seconds, block 520 after 58.
+    provide { Sandbox } {
+        found_payments(1, 462, 100 * SECOND)?
+        albatross_light.testkit.Town.change { mut w => w.hosts[0].takes = false }
+        let (status, _, err) = follow_up(plan_for(12_50001, PAID)?, 1)?
+        assert status == 1 && err == """
+            no connected node takes payments so far: this is block 472, and it can get in until block 502
+
+            """
+    }
+    // It's no news if it is in the chain already, or if there is no connection.
+    for (state, end, is_reminded) in [
+        (albatross_light.lookup.PaymentState.Sent(1), std.u64.MAX, true)
+        (.Included { number: 457, succeeded: true }, std.u64.MAX, false), (.Sent(1), 50 * SECOND, false)
+    ] {
+        provide { Sandbox } {
+            found_payments(1, 456, 65 * SECOND)?
+            albatross_light.testkit.Town.change { mut w => w.hosts[0].until = end }
+            let s = session_among(1)?
+            defer s.client.close()
+            catch_up(mut s)?
+            std.sys.Stdio.Capture.clear_stderr()
+            s.found = [(1, .Payment(state))]
+            let ended: Option<u8> = try watch_payment(mut s, mut first_question(0, 700))
+            assert ended is .None
+            let line = "$UNSEEN: this is block 515, and it can get in until block 700\n"
+            let told = std.sys.Stdio.Capture.stderr_text()?
+            assert told.contains(line) == is_reminded && told.contains("it can get in until") == is_reminded
+        }
+    }
+}
+
+priv const UNSEEN: str = "the payment hasn't been seen in the chain yet"
+
+test "a reminder tells what there is to wait for" {
+    let late = "no later block can have the payment"
+    for (is_sent, head, text) in [
+        (true, 501u32, "$UNSEEN: this is block 501, and it can get in until block 502")
+        (false, 501, "no connected node takes payments so far: this is block 501, and it can get in until block 502")
+        (true, 502, "$late: this is block 502, and block 502 has to be final")
+        (false, 519, "$late: this is block 519, and block 502 has to be final")
+    ] {
+        assert reminder_text(is_sent, head, 502) == text
+    }
+}
+
+test "a payment is handed out again after a time without a network" {
+    provide { Sandbox } {
+        found_payments(2, 462, 100 * SECOND)?
+        // One node goes away before it can get the payment, and the other one right after that.
+        albatross_light.testkit.Town.change { mut w =>
+            w.hosts[0].takes = false
+            w.hosts[1].until = 3 * SECOND
+        }
+        let s = session_among(2)?
+        defer s.client.close()
+        catch_up(mut s)?
+        let plan = plan_for(12_50001, PAID)?
+        let signed = sign_payment(plan, 462, s.client.chain().policy())?
+        let hash = signed.hash.to_hex()
+        let question = s.client.pay(signed, 462)
+        while std.sys.Clock.now() < 4 * SECOND { go_on(mut s, .Some(4 * SECOND))? }
+        assert handed_out(.Some(hash.clone()))? == 1 && s.client.connected() == 1
+        albatross_light.testkit.Town.change { mut w =>
+            w.hosts[0].takes = true
+            w.hosts[1].until = std.u64.MAX
+        }
+        while std.sys.Clock.now() < 30 * SECOND { go_on(mut s, .Some(30 * SECOND))? }
+        // Now both have it, and the one that was gone has got it twice.
+        assert handed_out(.Some(hash))? == 3 && s.client.connected() == 2
+        let last: Option<albatross_light.lookup.Finding> = .None
+        while take_finding(mut s, question) is .Some(finding) { last = .Some(finding) }
+        assert last == .Some(.Payment(.Sent(3)))
+    }
+}

@@ -1,0 +1,435 @@
+/// Helpers for the tests in this folder: a desk between a recorded chain and played peers. Neither time nor blocks nor
+/// answers come by themselves.
+///
+/// `scene_at` begins, `join` connects a peer, `look` makes the desk see what the test has changed by hand, such as a
+/// new question. Then `reply`, `refuse` and `leave_scene` are what peers do, `play` and `jump` have blocks come, and
+/// `pass` lets time pass. Whatever the desk wants is checked by `act`, and can be compared with `expect_log`.
+namespace albatross_light.lookup
+
+priv const MS: u64 = 1_000_000
+
+/// What a peer has to offer for each kind of request, and how often it answers one in ten seconds.
+priv const OFFERS: [(Kind, u32, u64); 6] = [
+    (.Block, albatross_light.messages.FULL_BLOCKS, 200), (.MissingBlocks, albatross_light.messages.FULL_BLOCKS, 200),
+    (.Accounts, albatross_light.messages.ACCOUNTS_PROOF, 50),
+    (.Receipts, albatross_light.messages.TRANSACTION_INDEX, 20),
+    (.Transactions, albatross_light.messages.TRANSACTION_INDEX, 1000)
+    (.Elections, albatross_light.messages.FULL_BLOCKS, 50),
+]
+
+/// A peer, as the network sees it.
+priv struct Played {
+    id: u64
+    services: u32
+    /// How often it may still be asked for each of `OFFERS`.
+    limits: Vec<albatross_light.messages.Budget>
+    /// The kinds that it said it doesn't answer.
+    refused: Vec<Kind>
+}
+
+/// A request that the desk waits for.
+priv struct Asked { peer: u64, request: u64, what: albatross_light.messages.Request, at: u64 }
+
+/// Something that is going to happen.
+priv enum Mail {
+    Answer { peer: u64, request: u64, response: albatross_light.messages.Response }
+    Fail { peer: u64, request: u64, failure: albatross_light.messages.Failure }
+}
+
+priv struct Sent { at: u64, mail: Mail }
+
+/// A desk and all around it.
+priv struct Scene {
+    desk: Desk
+    chain: albatross_light.chain.Blockchain
+    /// What will be done to the chain, the next step last.
+    steps: Vec<albatross_light.replay.Change>
+    clock: std.time.Timestamp
+    now: u64
+    peers: Vec<Played>
+    last_peer: u64
+    asked: Vec<Asked>
+    last_request: u64 = FIRST_REQUEST
+    /// The last request that `pass_with` has shown to somebody.
+    last_seen: u64 = FIRST_REQUEST
+    sent: Vec<Sent> = []
+    /// The questions that have had their last finding, or were closed.
+    ended: Vec<u64> = []
+    /// What was told since the last `take_findings`, with the number of the question.
+    findings: Vec<(u64, Finding)> = []
+    /// What the desk wanted since the last `expect_log`, in words.
+    log: Vec<str> = []
+    actions: Vec<Action> = []
+    /// The peers that a transaction can't be sent to.
+    full: Vec<u64> = []
+    /// The transactions that were handed to peers.
+    handed: Vec<Handed> = []
+}
+
+/// A transaction that a peer was handed.
+priv struct Handed { question: u64, peer: u64, bytes: Vec<u8>, at: u64 }
+
+/// A scene with the chain `fixtures/chain_NAME.json` up to the first moment at which its head has this number.
+priv fn scene_at(name: str, number: u32) -> Scene
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, std.NotFound }
+{
+    let recording = albatross_light.replay.Recording.read(albatross_light.testkit.load("chain_$name.json")?)?
+    let steps: Vec<albatross_light.replay.Change> = []
+    for step in recording.steps {
+        if step is .Change(change) { steps.push(change.clone()) }
+    }
+    steps.reverse()
+    let s = Scene {
+        desk: Desk.new(), chain: recording.start()?, steps, clock: recording.clock, now: 1000 * SECOND, peers: []
+        last_peer: 0, asked: []
+    }
+    while s.chain.head().block_number() != number { play_step(mut s)? }
+    s
+}
+
+/// A scene with this chain, on which nothing will happen by itself.
+priv fn scene_of(move chain: albatross_light.chain.Blockchain) -> Scene {
+    Scene {
+        desk: Desk.new(), chain, steps: [], clock: std.time.Timestamp { ns: 0 }, now: 1000 * SECOND, peers: []
+        last_peer: 0, asked: []
+    }
+}
+
+/// Does the next step of the recording without telling the desk, and returns its note.
+priv fn play_step(mut s: Scene) -> str fails { std.NotFound } {
+    let step = s.steps.pop()?
+    assert step.run(mut s.chain, s.clock) == step.expected
+    step.note
+}
+
+/// Has the next step of the recording happen.
+priv fn play(mut s: Scene) fails { std.NotFound } {
+    let _ = play_step(mut s)?
+    look(mut s)
+}
+
+/// Has all steps of the recording happen up to the one that begins with this note.
+priv fn play_until(mut s: Scene, note: str) fails { std.NotFound } {
+    loop {
+        let done = play_step(mut s)?
+        look(mut s)
+        if done.starts_with(note) { return }
+    }
+}
+
+/// Has the macro block with this number come without those before it.
+priv fn jump(mut s: Scene, number: u32) fails { std.NotFound, albatross_light.block.DecodeError } {
+    loop {
+        let step = s.steps.pop()?
+        let block = albatross_light.block.Block.decode(step.block)?
+        if !block.is_macro() || block.block_number() != number { continue }
+        step.op = .PushMacro
+        assert step.run(mut s.chain, s.clock).result == "Extended"
+        return look(mut s)
+    }
+}
+
+/// What was told since the last call that isn't a `Revoked`, after exactly one of these for the block with this number.
+priv fn told_after(mut s: Scene, number: u32, is_replaced: bool) -> Vec<Finding> fails { std.NotFound } {
+    let findings = take_findings(mut s)
+    if findings.is_empty() || findings[0] != (Finding.Revoked { number, is_replaced }) { fail std.NotFound {} }
+    findings[1..].to_vec()
+}
+
+/// The hash of the block of the main chain with this number.
+priv fn hash_at(s: Scene, number: u32) -> albatross_light.block.BlockHash fails { std.NotFound } {
+    let .Some(block) = s.chain.block_at(number) else { fail std.NotFound {} }
+    block.hash()
+}
+
+/// The state root of a stored block.
+priv fn root_of(s: Scene, hash: albatross_light.block.BlockHash) -> [u8; 32] fails { std.NotFound } {
+    let .Some(block) = s.chain.block(hash) else { fail std.NotFound {} }
+    block.state_root()
+}
+
+priv fn made_up_hash(n: u64) -> albatross_light.block.BlockHash {
+    let hash = albatross_light.block.BlockHash { bytes: [0xee; 32] }
+    std.bytes.store_u64_be_slice(mut hash.bytes, 0, n)
+    hash
+}
+
+/// Connects a peer that offers these services, and returns its number.
+priv fn join(mut s: Scene, services: u32) -> u64 {
+    s.last_peer += 1
+    let limits = [albatross_light.messages.Budget.new(most, s.now) for (_, _, most) in OFFERS]
+    s.peers.push(Played { id: s.last_peer, services, limits, refused: [] })
+    s.desk.joined(s.last_peer, services)
+    look(mut s)
+    s.last_peer
+}
+
+/// Disconnects a peer.
+priv fn leave_scene(mut s: Scene, peer: u64) {
+    s.peers.retain { p => p.id != peer }
+    s.asked.retain { a => a.peer != peer }
+    s.desk.left(peer)
+    look(mut s)
+}
+
+/// The oldest request that a peer hasn't answered.
+priv fn asked_of(s: Scene, peer: u64) -> Asked fails { std.NotFound } {
+    let .Some(i) = s.asked.find_index({ a => a.peer == peer }) else { fail std.NotFound {} }
+    s.asked[i].clone()
+}
+
+/// Has a peer answer its oldest request.
+priv fn reply(mut s: Scene, peer: u64, move response: albatross_light.messages.Response) fails { std.NotFound } {
+    let request = asked_of(s, peer)?.request
+    deliver_mail(mut s, .Answer { peer, request, response })
+}
+
+/// Has the oldest request of a peer end without an answer.
+priv fn refuse(mut s: Scene, peer: u64, failure: albatross_light.messages.Failure) fails { std.NotFound } {
+    let request = asked_of(s, peer)?.request
+    deliver_mail(mut s, .Fail { peer, request, failure })
+}
+
+/// Has something happen later. If the desk doesn't wait for the answer any more by then, it doesn't get it.
+priv fn send_later(mut s: Scene, delay: u64, move mail: Mail) { s.sent.push(Sent { at: s.now + delay, mail }) }
+
+priv fn deliver_mail(mut s: Scene, move mail: Mail) {
+    let (peer, request) = match mail {
+        .Answer { peer, request, .. } => (peer, request),
+        .Fail { peer, request, .. } => (peer, request),
+    }
+    let .Some(i) = s.asked.find_index({ a => a.peer == peer && a.request == request }) else { return }
+    let .Some(asked) = s.asked.try_remove(i) else { return }
+    match move mail {
+        .Answer { response, .. } => s.desk.answered(peer, request, response, s.chain, s.now, mut s.actions),
+        .Fail { failure, .. } => {
+            if failure == .Refused {
+                for p in mut s.peers {
+                    if p.id == peer { p.refused.push(kind_of(asked.what)) }
+                }
+            }
+            s.desk.failed(peer, request, failure, s.chain, s.now, mut s.actions)
+        }
+    }
+    act(mut s)
+}
+
+/// Lets the desk see what has changed.
+priv fn look(mut s: Scene) {
+    s.desk.look(s.chain, s.now, mut s.actions)
+    act(mut s)
+}
+
+/// Lets time pass. The desk is only called when it wanted to be, and mail comes at its time.
+priv fn pass(mut s: Scene, time: u64) {
+    pass_with(mut s, time) { _, _ => }
+}
+
+/// Lets time pass, and calls `react` for each open request that it hasn't seen yet. It can answer with `send_later`.
+priv fn pass_with(mut s: Scene, time: u64, react: (mut Scene, Asked) -> ()) {
+    let end = s.now + time
+    loop {
+        for asked in s.asked.clone() {
+            if asked.request > s.last_seen { react(mut s, asked) }
+        }
+        s.last_seen = s.last_request
+        let at = s.desk.next() ?? std.u64.MAX
+        let first: Option<u64> = .None
+        for i in 0..s.sent.len() {
+            // Of several at the same time, the first one that was sent.
+            if s.sent[i].at < at || s.sent[i].at == at && first is .None {
+                at = s.sent[i].at
+                first = .Some(i)
+            }
+        }
+        if at > end { break }
+        s.now = std.num.max(s.now, at)
+        if first is .Some(i) && s.sent.try_remove(i) is .Some(sent) {
+            deliver_mail(mut s, sent.mail)
+        } else {
+            look(mut s)
+        }
+    }
+    s.now = end
+}
+
+/// Does what the desk wants, and checks that it may want that.
+priv fn act(mut s: Scene) {
+    while !s.actions.is_empty() {
+        let has_handed = act_once(mut s)
+        // Then the desk knows whether that was possible.
+        if has_handed { s.desk.look(s.chain, s.now, mut s.actions) }
+    }
+    check_bounds(s)
+}
+
+/// Does what the desk wants so far, and returns whether a transaction was among it.
+priv fn act_once(mut s: Scene) -> bool {
+    let has_handed = false
+    for action in move std.mem.take(mut s.actions) {
+        s.log.push(describe(action))
+        match move action {
+            .Ask { peer, request, what } => {
+                assert is_ours(request) && request > s.last_request
+                s.last_request = request
+                check_request(mut s, peer, kind_of(what))
+                check_terms(s, what)
+                s.asked.push(Asked { peer, request, what, at: s.now })
+            }
+            .Forget { peer, request } => {
+                assert s.asked.any({ a => a.peer == peer && a.request == request })
+                s.asked.retain { a => a.request != request }
+            }
+            .Publish { peer, question, bytes } => {
+                assert s.peers.any({ p => p.id == peer }) && !s.ended.contains(question)
+                has_handed = true
+                let is_sent = !s.full.contains(peer)
+                if is_sent { s.handed.push(Handed { question, peer, bytes, at: s.now }) }
+                s.desk.published(question, peer, is_sent)
+            }
+            .Tell { question, finding } => {
+                assert !s.ended.contains(question)
+                if finding.is_last() { s.ended.push(question) }
+                s.findings.push((question, finding))
+            }
+        }
+    }
+    has_handed
+}
+
+/// Checks that a connected peer offers this, that it hasn't said that it doesn't answer it, and that it isn't asked too
+/// often.
+priv fn check_request(mut s: Scene, peer: u64, kind: Kind) {
+    let i = s.peers.find_index { p => p.id == peer } ?? s.peers.len()
+    let k = OFFERS.find_index { offer => offer.0 == kind } ?? OFFERS.len()
+    assert i < s.peers.len() && k < OFFERS.len()
+    assert s.peers[i].services & OFFERS[k].1 == OFFERS[k].1 && !s.peers[i].refused.contains(kind)
+    assert s.peers[i].limits[k].spend(s.now)
+}
+
+/// Checks that nodes would accept a request about the history.
+priv fn check_terms(s: Scene, what: albatross_light.messages.Request) {
+    let policy = s.chain.policy()
+    match what {
+        .Receipts { max, .. } => assert max > 0 && max <= albatross_light.messages.MAX_RECEIPTS,
+        .Transactions { hashes, block_number } => {
+            assert hashes.len() > 0 && hashes.len() <= MAX_HASHES && !block_number.is_none() || hashes.len() == 1
+            assert !hashes.any({ hash => hashes.count({ other => other == hash }) > 1 })
+            if block_number is .Some(number) {
+                assert number <= s.chain.head().block_number()
+                assert policy.is_election_block_at(number) || number > s.chain.election_head().header().block_number
+            }
+        }
+        .Elections { head, blocks } => {
+            assert head <= s.chain.election_head().header().block_number && blocks.len() > 0
+            assert blocks.len() <= MAX_TARGETS && !blocks.any({ n => blocks.count({ other => other == n }) > 1 })
+            for number in blocks {
+                assert policy.is_election_block_at(number) && number < head && number > policy.genesis_block_number()
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Checks that the desk knows the same peers and open requests as the network, that it holds nothing for questions
+/// that have ended, and that it doesn't want to be called at once again.
+priv fn check_bounds(s: Scene) {
+    let c = s.desk.courier
+    assert [p.id for p in c.peers] == [p.id for p in s.peers]
+    let open: u64 = 0
+    for e in c.errands {
+        assert !s.ended.contains(e.question) && s.desk.questions.any({ q => q.number == e.question })
+        assert e.answers.is_empty() && e.attempts.count({ a => a.answered_at is .Some(_) }) <= MAX_UNDECIDED
+        for a in e.attempts {
+            assert s.now - (a.answered_at ?? a.asked_at) < GIVE_UP
+            assert !e.failed.contains(a.peer) && !e.good.contains(a.peer)
+            assert e.attempts.count({ b => b.peer == a.peer }) == 1
+            if a.answered_at is .Some(_) { continue }
+            assert s.asked.any({ b => b.peer == a.peer && b.request == a.request })
+            open += 1
+        }
+        for peer in e.failed { assert e.tried.contains(peer) }
+        for peer in e.tried { assert s.peers.any({ p => p.id == peer }) }
+    }
+    for q in s.desk.questions {
+        match q.topic {
+            .Accounts(about) => assert about.held.len() <= (if about.errand is .Some(_) { MAX_UNDECIDED } else { 0 }),
+            .History(about) => check_claims(s, about.claims),
+            .Transaction(about) => check_claims(s, about.claims),
+            .Payment(about) => check_payment(s, q.number, about),
+        }
+    }
+    assert open == s.asked.len() && !s.desk.questions.any({ q => s.ended.contains(q.number) })
+    assert s.desk.next() is .None || s.desk.next() is .Some(at) && at > s.now
+}
+
+/// Checks that a question about the history has no more open requests and answers than it may have, and that it doesn't
+/// remember more about nodes than it needs.
+priv fn check_claims(s: Scene, cs: Claims) {
+    for claim in cs.all {
+        assert claim.misses.all({ m => s.peers.any({ p => p.id == m.peer }) })
+        assert claim.hint is .None || claim.hint is .Some(hint) && s.peers.any({ p => p.id == hint.peer })
+    }
+    let asked: u64 = 0
+    assert cs.inquiries.len() <= MAX_ALL_INQUIRIES
+    for q in cs.inquiries {
+        asked += q.about.len()
+        assert cs.inquiries.count({ other => other.named_by == q.named_by }) <= MAX_INQUIRIES
+        assert q.held.len() <= MAX_UNDECIDED && q.held.all({ e => e.found.len() <= q.hashes.len() })
+        for place in q.about {
+            assert cs.all[place].asked_at is .Some(_) && cs.all[place].entry is .None
+            assert cs.inquiries.count({ other => other.about.contains(place) }) == 1
+        }
+    }
+    assert cs.all.count({ claim => claim.asked_at is .Some(_) }) == asked
+}
+
+/// An action in words.
+priv fn describe(action: Action) -> str {
+    match action {
+        .Ask { peer, what, .. } => "ask $peer: ${name_of(what)}",
+        .Forget { peer, .. } => "forget $peer",
+        .Publish { peer, question, .. } => "publish $question to $peer",
+        .Tell { question, finding } => "tell $question: ${finding_name(finding)}",
+    }
+}
+
+priv fn name_of(what: albatross_light.messages.Request) -> str {
+    match what {
+        .Accounts(keys) => "${keys.len()} keys",
+        .Body(_) => "body",
+        .MissingBlocks { .. } => "blocks",
+        .Receipts { .. } => "receipts",
+        .Transactions { hashes, .. } => "${hashes.len()} proofs",
+        .Elections { blocks, .. } => "links to ${blocks.len()} blocks",
+        .Block(_) | .Head | .MacroChain { .. } => "something else",
+    }
+}
+
+priv fn finding_name(finding: Finding) -> str {
+    let end = if finding.is_last() { ", final" } else { "" }
+    match finding {
+        .Accounts { as_of, .. } => "accounts as of ${as_of.number}$end",
+        .History { entries, .. } => "${entries.len()} entries$end",
+        .Transaction(shown) => "transaction in ${shown.entry.block_number}$end",
+        .Revoked { number, is_replaced } => "$number was ${if is_replaced { "replaced" } else { "missed" }}",
+        .NotFound { nodes } => "not found by $nodes",
+        .Payment(state) => "$state",
+        .Unanswered(why) => "$why",
+    }
+}
+
+/// Checks what the desk wanted since the last call.
+priv fn expect_log(mut s: Scene, lines: Vec<str>) {
+    // As text, because a failed test shows that.
+    let (got, wanted) = (std.text.join(std.mem.take(mut s.log), "; "), std.text.join(lines, "; "))
+    assert got == wanted
+}
+
+/// The findings since the last call.
+priv fn take_findings(mut s: Scene) -> Vec<Finding> {
+    let findings: Vec<Finding> = []
+    for (_, finding) in move std.mem.take(mut s.findings) { findings.push(finding) }
+    findings
+}

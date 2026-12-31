@@ -1,0 +1,334 @@
+/// Questions that no node can be trusted with: what an address owns, what has happened to it, whether a payment got
+/// into the chain. Nodes are asked for proofs, these are compared with the blocks of our own chain, and other nodes are
+/// asked if a proof is wrong, doesn't come or can't be judged.
+///
+/// What to do next is worked out from the whole state on each look, so nothing can be forgotten, and another look at
+/// the same time changes nothing.
+///
+/// Each kind of question has a file of its own. It says what to ask for and which answers count. Which node to ask is
+/// decided in `courier.blood` and `delivery.blood`, and what a block is worth in `standing.blood`.
+namespace albatross_light.lookup
+
+/// What the caller has to do.
+pub enum Action {
+    /// Send this request. Its answer or failure belongs to `answered` or `failed`, with the same numbers. The numbers
+    /// of requests are those for which `is_ours` is true.
+    Ask { peer: u64, request: u64, what: albatross_light.messages.Request }
+    /// Don't wait for this answer any longer. If it comes nevertheless, it is ignored.
+    Forget { peer: u64, request: u64 }
+    /// Hand this signed transaction to a node, and tell `published` whether that was possible.
+    Publish { peer: u64, question: u64, bytes: Vec<u8> }
+    /// Tell the user, or whoever asked the question.
+    Tell { question: u64, finding: Finding }
+}
+
+/// What there is to say about a question. After the last finding, the question doesn't exist any more. See
+/// `Finding.is_last`.
+@derive(Eq)
+pub enum Finding {
+    /// What the addresses own, in the order of the question. All of it is proven for the same block.
+    ///
+    /// This comes as soon as it's proven, and again after `Revoked`, for another block then. It's the last one if the
+    /// block is final.
+    Accounts { as_of: AsOf, holdings: Vec<Holdings> }
+    /// What has happened to an address, the newest first.
+    ///
+    /// This comes once everything that can be proven is, and again whenever something in it has changed. If that takes
+    /// more than ten seconds, what is proven by then is told first. The last one has `is_last`, and then all entries
+    /// are final.
+    ///
+    /// Entries whose block doesn't count any more have to be proven again. After `Revoked`, this comes again, also if
+    /// nothing has changed: those that somebody proves stay in the list, or get another block, and the others are in
+    /// `unproven` or `lost`.
+    History {
+        address: albatross_light.account.Address
+        entries: Vec<Shown>
+        /// How many nodes said what they know. A node that was connected twice counts twice. There can be more that
+        /// none of them has named.
+        nodes: u64
+        /// How many things nodes have named that somebody was asked to prove, and nobody has proven so far.
+        unproven: u64
+        /// How many entries aren't in the list any more although nothing speaks against them: they had to be proven
+        /// again and nobody did, but their blocks can still belong to the chain, or there was nobody to ask. That says
+        /// nothing about them, so they have to be looked up again.
+        lost: u64
+        /// Whether there can be more: nodes have named things that nobody was asked for, or may know of more than they
+        /// could name.
+        has_more: bool
+        is_last: bool
+    }
+    /// A transaction, or something else with a hash. This comes as soon as it's proven, and again after `Revoked`,
+    /// also if nothing has changed. It's the last one if it is final.
+    Transaction(Shown)
+    /// What was told last doesn't count any more, because of what has become of its block. Another finding follows.
+    /// This comes after `Accounts`, `History` and `Transaction`. If more is known of a transaction's block later, or
+    /// of the blocks of a history, it comes again.
+    Revoked {
+        /// The number of the block that `Accounts` was for, or that the transaction was in. Of a history, it's the
+        /// oldest block that doesn't count any more; all other entries may still be right.
+        number: u32
+        /// Whether the chain has other blocks in place of this one. If not, it has jumped ahead, as it does after an
+        /// interruption, and has missed the blocks after this one. Then nobody can tell whether it's in the chain.
+        is_replaced: bool
+    }
+    /// So many nodes have answered, and none of them could prove it. That doesn't mean that it isn't in the chain, also
+    /// if it was told before. A node that was connected twice counts twice. This is always the last one.
+    NotFound { nodes: u64 }
+    /// How a payment is doing. This comes whenever something has changed. See `PaymentState` for the last one.
+    Payment(PaymentState)
+    /// No node gave an answer that counts. This is always the last one. If there were others before it, they couldn't
+    /// be proven again. That says nothing about what they were about.
+    Unanswered(Silence)
+}
+
+/// Something that has happened in the chain, and is proven.
+@derive(Eq)
+pub struct Shown {
+    pub entry: albatross_light.history.Entry
+    /// Whether nothing can undo it any more.
+    pub is_final: bool
+}
+
+/// How far a payment has come.
+@derive(Copy, Eq, Show)
+pub enum PaymentState {
+    /// It was handed to so many nodes so far. They don't say what they do with it. A node that was connected twice
+    /// counts twice.
+    Sent { nodes: u64 }
+    /// It is in a block that can still be replaced. If it hasn't succeeded, only the fee was paid.
+    Included { number: u32, succeeded: bool }
+    /// The block that had it was replaced, and the payment waits for another one.
+    Reverted { number: u32 }
+    /// It is in this block for ever. This is the last one.
+    Final { number: u32, succeeded: bool }
+    /// It isn't in the chain, and no block after `last` can have it. This is the last one.
+    Expired { last: u32 }
+    /// No block after `last` can have it, but not every block up to there could be looked at, so nobody knows whether
+    /// it's in one of them. `missing` is the first of those. This is the last one.
+    Unknown { last: u32, missing: u32 }
+}
+
+/// Why there is no answer.
+@derive(Copy, Eq, Show)
+pub enum Silence {
+    /// No connected node offers what the question needs.
+    NoFitNode
+    /// Nodes didn't answer, or their answers didn't count.
+    NoGoodAnswer
+}
+
+/// Whether the question has ended with this finding.
+pub fn Finding.is_last(finding: Finding) -> bool {
+    match finding {
+        .Accounts { as_of, .. } => as_of.is_final,
+        .History { is_last, .. } => is_last,
+        .Transaction(shown) => shown.is_final,
+        .Payment(state) => state is .Final { .. } | .Expired(_) | .Unknown { .. },
+        .NotFound(_) | .Unanswered(_) => true,
+        .Revoked { .. } => false,
+    }
+}
+
+/// What a question is about, and how far it has come.
+///
+/// Another kind of question is another variant here, an arm in `look_at` and a function like `Desk.ask_accounts`. All
+/// else is up to its own file.
+priv enum Topic {
+    Accounts(AccountsQuestion)
+    History(HistoryQuestion)
+    Transaction(TransactionQuestion)
+    Payment(PaymentQuestion)
+}
+
+priv struct Question { number: u64, topic: Topic }
+
+/// Does what a question needs now, and adds to `found` what there is to tell.
+///
+/// This is called after everything that happens, and can't tell what that was. So a question compares what it knows
+/// with the chain and with its errands each time. It ends with a finding for which `is_last` is true, and then its
+/// errands end too.
+priv fn look_at(
+    move topic: Topic, mut c: Courier, chain: albatross_light.chain.Blockchain, mut found: Vec<Finding>,
+) -> Topic {
+    match move topic {
+        .Accounts(q) => {
+            look_at_accounts(mut q, mut c, chain, mut found)
+            .Accounts(q)
+        }
+        .History(q) => {
+            look_at_history(mut q, mut c, chain, mut found)
+            .History(q)
+        }
+        .Transaction(q) => {
+            look_at_transaction(mut q, mut c, chain, mut found)
+            .Transaction(q)
+        }
+        .Payment(q) => {
+            look_at_payment(mut q, mut c, chain, mut found)
+            .Payment(q)
+        }
+    }
+}
+
+/// All questions that are open, and the peers that can help to answer them.
+///
+/// All times are nanoseconds of a clock that only goes forward; if it goes back, it counts as standing still. Peers are
+/// named by numbers that the caller never uses twice.
+///
+/// Questions need a chain that is up to date: what nodes prove can't be judged without their last block.
+pub struct Desk {
+    priv courier: Courier
+    priv questions: Vec<Question>
+    priv last_question: u64
+    /// Whether something has changed since the last look.
+    priv is_due: bool
+}
+
+/// A desk without questions and peers.
+pub fn Desk.new() -> Desk { Desk { courier: new_courier(), questions: [], last_question: 0, is_due: false } }
+
+/// A peer is connected, and all handshakes are done. `services` is what it offers, see
+/// `albatross_light.messages.ACCOUNTS_PROOF` and the others. This only takes note, so `look` has to follow.
+pub fn Desk.joined(mut d: Desk, peer: u64, services: u32) {
+    enter(mut d.courier, peer, services)
+    d.is_due = true
+}
+
+/// The connection to a peer is gone. Its requests are forgotten without an action. This only takes note, so `look` has
+/// to follow.
+pub fn Desk.left(mut d: Desk, peer: u64) {
+    leave(mut d.courier, peer)
+    d.is_due = true
+}
+
+/// A peer starts or stops to take transactions. Before the first call of this, it takes none. This only takes note, so
+/// `look` has to follow.
+pub fn Desk.takes(mut d: Desk, peer: u64, takes: bool) {
+    set_takes(mut d.courier, peer, takes)
+    d.is_due = true
+}
+
+/// What came of `Action.Publish`: whether the transaction is on its way to the peer. This only takes note, so `look`
+/// has to follow.
+pub fn Desk.published(mut d: Desk, question: u64, peer: u64, was_sent: bool) {
+    note_handout(mut d.courier, question, peer, was_sent)
+    d.is_due = true
+}
+
+/// A peer has answered a request.
+pub fn Desk.answered(
+    mut d: Desk, peer: u64, request: u64, move response: albatross_light.messages.Response,
+    chain: albatross_light.chain.Blockchain, now: u64, mut actions: Vec<Action>,
+) {
+    advance(mut d.courier, now)
+    deliver(mut d.courier, peer, request, response)
+    d.look(chain, now, mut actions)
+}
+
+/// A request has ended without an answer.
+pub fn Desk.failed(
+    mut d: Desk, peer: u64, request: u64, failure: albatross_light.messages.Failure,
+    chain: albatross_light.chain.Blockchain, now: u64, mut actions: Vec<Action>,
+) {
+    advance(mut d.courier, now)
+    give_back(mut d.courier, peer, request, failure)
+    d.look(chain, now, mut actions)
+}
+
+/// Finds out what to do. This has to be called after every change of the chain, after calls that only take note, and at
+/// the time that `next` says. It costs little if there is nothing to do.
+///
+/// If the chain changes several times before a look, that's fine, but answers take longer if it jumps ahead in between.
+pub fn Desk.look(mut d: Desk, chain: albatross_light.chain.Blockchain, now: u64, mut actions: Vec<Action>) {
+    advance(mut d.courier, now)
+    note_chain(mut d.courier, chain)
+    d.is_due = false
+    d.courier.alarm = .None
+    give_up_late(mut d.courier)
+    for question in move std.mem.take(mut d.questions) {
+        let Question { number, topic } = move question
+        d.courier.question = number
+        let found: Vec<Finding> = []
+        let after = look_at(topic, mut d.courier, chain, mut found)
+        if found.any({ finding => finding.is_last() }) {
+            end_question(mut d.courier, number)
+        } else {
+            d.questions.push(Question { number, topic: after })
+        }
+        for finding in move found { d.courier.actions.push(.Tell { question: number, finding }) }
+    }
+    dispatch(mut d.courier)
+    actions.append_move(std.mem.take(mut d.courier.actions))
+}
+
+/// When to call `look` at the latest. `None` if it isn't needed before something else happens. If this is in the past,
+/// it's needed now.
+pub fn Desk.next(d: Desk) -> Option<u64> { if d.is_due { .Some(d.courier.now) } else { d.courier.alarm } }
+
+/// The service bits of something that an open question needs and that no connected peer does at the moment, or 0. That
+/// a peer offers it isn't enough if it couldn't do such a thing the last time, or takes too long. If there are several
+/// such things, this is about the oldest. Another peer has to offer all of these bits.
+pub fn Desk.lacks(d: Desk) -> u32 { lacking(d.courier) }
+
+/// Whether a request with this number is one of the desk, and not one of `albatross_light.sync.Sync`.
+pub fn is_ours(request: u64) -> bool { request >= FIRST_REQUEST }
+
+/// Asks what these addresses own, and what is staked in their name. There have to be 1 to `MAX_ADDRESSES`; the same one
+/// can be there twice. The staking contract isn't allowed, as what it has says nothing about one owner.
+///
+/// Returns the number of the question, which its findings carry. The last one is `Finding.Accounts` for a final block,
+/// or `Finding.Unanswered`. This only takes note, so `look` has to follow.
+pub fn Desk.ask_accounts(mut d: Desk, addresses: Vec<albatross_light.account.Address>) -> u64
+    requires addresses.len() > 0 && addresses.len() <= MAX_ADDRESSES
+{
+    d.open(.Accounts(new_accounts_question(addresses)))
+}
+
+/// Asks what has happened to an address: its transactions, those that failed as well, and the rewards that were paid to
+/// it. The answer has the last `count` of them, which have to be 1 to `MAX_ENTRIES`. Each of them is proven, but nobody
+/// can prove that nothing is missing.
+///
+/// Returns the number of the question, which its findings carry. The last one is `Finding.History` with `is_last`, or
+/// `Finding.Unanswered`. This only takes note, so `look` has to follow.
+pub fn Desk.ask_history(mut d: Desk, address: albatross_light.account.Address, count: u64) -> u64
+    requires count > 0 && count <= MAX_ENTRIES
+{
+    d.open(.History(new_history_question(address, count)))
+}
+
+/// Asks for the transaction with this hash, or for something else in the history that has one. Rewards in election
+/// blocks aren't found like this.
+///
+/// Returns the number of the question, which its findings carry. The last one is `Finding.Transaction` if it's final,
+/// `Finding.NotFound` or `Finding.Unanswered`. This only takes note, so `look` has to follow.
+pub fn Desk.ask_transaction(mut d: Desk, hash: albatross_light.transaction.TransactionHash) -> u64 {
+    d.open(.Transaction(new_transaction_question(hash)))
+}
+
+/// Hands a payment to nodes until it is in the chain, and tells what becomes of it. `head` is the number of our last
+/// block when it was signed.
+///
+/// Nobody else may have had it before the next look. The blocks that are there by then, up to number `head`, aren't
+/// searched for it.
+///
+/// Returns the number of the question, which its findings carry. All of them are `Finding.Payment`, and `PaymentState`
+/// says which ones are the last. As long as the chain goes on, one of these comes. This only takes note, so `look` has
+/// to follow.
+pub fn Desk.pay(mut d: Desk, move signed: albatross_light.transaction.Signed, head: u32) -> u64 {
+    d.open(.Payment(new_payment_question(signed, head)))
+}
+
+/// Adds a question and returns its number.
+priv fn Desk.open(mut d: Desk, move topic: Topic) -> u64 {
+    d.last_question += 1
+    d.questions.push(Question { number: d.last_question, topic })
+    d.is_due = true
+    d.last_question
+}
+
+/// Ends a question before its last finding.
+pub fn Desk.close(mut d: Desk, question: u64, mut actions: Vec<Action>) {
+    d.questions.retain { q => q.number != question }
+    end_question(mut d.courier, question)
+    actions.append_move(std.mem.take(mut d.courier.actions))
+}

@@ -11,7 +11,10 @@ It connects to Nimiq's nodes by itself, catches up and follows the chain live. N
 ## What it does
 
 - **Talks to nodes** over WebSocket and TLS 1.3, with the protocols of libp2p that they use: Noise for encryption, Yamux for streams, Gossipsub for new blocks, and Nimiq's own requests and handshake.
-- **Stays up to date** with the help of up to eight nodes at once. It believes none of them: each block has to pass the checks. A slow node is overtaken by another, one that sends false blocks is avoided, and lost ones are called again.
+- **Stays up to date** with the help of several nodes at once, usually up to eight. It believes none of them: each block has to pass the checks. A slow node is overtaken by another, one that sends false blocks is avoided, and lost ones are called again.
+- **Shows what an address owns**: its coins, its contract, its stake, and what kind of validator it is. Nodes have to prove all of it for a block that the client has checked itself.
+- **Shows what has happened** to an address: payments, stakes, contracts and rewards, or a single transaction by its hash. Each comes with a proof that it is in the chain.
+- **Sends payments**: it signs them itself, hands them to nodes, and tells whether they have arrived or never will.
 - **Decodes and hashes blocks** of the Albatross protocol, for the main network, the test network and upstream's unit test network, including their genesis blocks.
 - **Checks them** as upstream does: the rules for each block and its place in the chain, the proposer's signature, the random seed, and the votes for macro blocks and skip blocks.
 - **Follows the chain**: forks, changes of branch, validator elections, protocol upgrades, proofs that a proposer made two blocks for one slot, and forgetting old blocks.
@@ -23,7 +26,8 @@ Not ported:
 
 - serving others: the client doesn't pass on blocks, and tells nodes no more than where its chain ends
 - finding nodes through a distributed hash table; it asks the nodes that it knows for others
-- accounts and transactions: the parts that read, prove and sign them are here, but the client doesn't use them yet
+- transactions other than payments between ordinary addresses: staking, and making contracts or taking coins out of them
+- wallets: a key is in a file of its own, without a password, and there are no recovery words
 - the zero-knowledge proof sync
 
 ## Try it
@@ -33,17 +37,93 @@ Install [Blood](https://blood-lang.org) 0.0.26, then:
 ```sh
 ./build.sh                                      # makes ./albatross-light
 ./albatross-light sync test                     # follow the test network until Ctrl-C
+./albatross-light account test NQ07 0000 0000 0000 0000 0000 0000 0000 0000
+./albatross-light history test NQ07 0000 0000 0000 0000 0000 0000 0000 0000
+./albatross-light transaction test HASH         # what became of the transaction with this hash
+./albatross-light keygen ~/nimiq.key            # make a new key and show its address
+./albatross-light address ~/nimiq.key           # show it again
+./albatross-light send test --key ~/nimiq.key --to 'NQ..' --amount 12.5 --message 'Thank you!'
 ./albatross-light genesis main                  # the first block of the main network and its validators
 ./albatross-light block fixtures/genesis_test.dat
 ./albatross-light replay fixtures/chain_*.json  # push recorded blocks and compare with upstream
-blood test                                      # one to a few minutes; faster with --release
+blood test                                      # a few minutes, or half a minute with --release
 ```
 
 `sync` calls the seed nodes that upstream has in its configuration. `--node` calls others, `--once` stops as soon as the client is up to date, and `sync --help` shows the rest. The client only calls itself up to date if it is connected to three nodes, if two thirds of them agree with it, and if the latest block is less than a minute old. If it knows fewer nodes, it has to be connected to all; one that others told it only counts once a connection has worked. The clock of the computer has to be right. For the main network it starts from the election block that upstream's release trusts too, for the test network from the first block.
 
 So that the next run doesn't start from there again, the client keeps the number and hash of the last election block that it got to, in a small file in `~/.local/state/albatross-light` (or `$XDG_STATE_HOME/albatross-light`). Nothing else is stored. The next run trusts that block, so whoever can change the file can lead the client to another chain. If the nodes don't have the block, the client starts from the first known one again, and `--fresh` makes it do so in any case.
 
-The nodes see your address, as they do with any client. From the block that you start with they can also tell about when you were there before. Each connection uses a new key.
+The nodes see the internet address of your computer, as they do with any client. From the block that you start with they can also tell about when you were there before. Each connection uses a new key.
+
+`account` connects in the same way, asks what up to 20 addresses own, and ends by itself. How sure is the answer?
+
+- Nothing is taken on trust. A node has to prove what it says for a certain block, also if it says that there is no such account, and that block has to be on the chain that the client follows.
+- The first answer is for the latest block. It can still be replaced, which gets less likely with each validator that builds on it.
+- `account` then waits until that block is final. Every 60th block makes itself and all before it final, so that usually takes less than a minute. If the block is replaced, it says so and shows what is true instead. If the client has missed blocks, for example because it had no connection for a while, it can't always tell whether that block is still in the chain. Then it says that, and shows what is proven for a later one. Ctrl-C ends it earlier, with exit status 0 if there was an answer that still counts.
+- An answer is only about the block that is named with it. By the time that this block is final, later ones can have changed something again.
+- If no node can prove an answer, or not any more, `account` says so and its exit status is 1. That says nothing about the address.
+- Without any node, or with too few that agree, there is no answer at all. Like the commands below, `account` says so once and goes on trying until Ctrl-C.
+
+`history` shows the latest 20 things that have happened to an address, or up to 500 with `--count`, and `transaction` shows a single one by its hash. The examples come from a local network:
+
+```
+$ ./albatross-light transaction test 74631ac4e9a51bc0063c9fe712058f5f7b30896366c86d29b83b5a63d4056cdc
+connecting to test, catching up ...
+synced: block 3034383 in epoch 1
+from              NQ02 1PF8 XJUU TXMU ETJB 2GYH CPYB GNP8 KX2N
+to                NQ24 8AAM K52E PS4K 6VPE BKA1 BE9Y ANBV E307
+amount            12.50000 NIM
+fee               0.00138 NIM
+message           "Thank you!"
+result            succeeded
+time              2026-12-30 20:15:25 UTC
+block             3034277, final
+hash              74631ac4e9a51bc0063c9fe712058f5f7b30896366c86d29b83b5a63d4056cdc
+```
+
+Here the same goes for each entry: nodes prove it, it's marked as long as its block can still be replaced, and the commands wait until that is ruled out. A transaction can be in the chain and have failed. Then it says so, and only the fee was paid. But **a list can't be proven to be complete.** Nodes can keep something back, and nobody would notice. So `history` asks up to three nodes, shows what any of them can prove, and tells how many have answered and how much they have named without a proof. If they don't prove something within ten seconds, the other connected nodes are asked for it as well. If `transaction` finds nothing, that is no proof either. It asks every connected node that can look up hashes before it says so. Rewards in the last block of an epoch are only found by `history`.
+
+If the client has missed blocks, or blocks were replaced, what was shown for them has to be proven again. If a command ends before that, also with Ctrl-C, it says so, and its exit status is 1. That doesn't mean that the entry or the transaction is gone: look it up again. There is one exception. If a block was replaced and no node can prove any more what was in it, `history` shows a new list that counts it as not proven, and ends with 0.
+
+The nodes that are asked learn that somebody at your computer's internet address is interested in these accounts and transactions.
+
+`keygen` makes a new key for an ordinary address. The file has the secret in 64 hex digits, and only you can read it. **Whoever has the file can spend what the address owns, and without it nobody can.** There is no password and no other copy. `keygen` never overwrites anything. `address` refuses a file that others than its owner have access to. The secret is never shown or written anywhere else, and it is overwritten in memory after use.
+
+`send` pays with such a key:
+
+```
+$ ./albatross-light send test --key ~/nimiq.key --to 'NQ24 8AAM K52E PS4K 6VPE BKA1 BE9Y ANBV E307' \
+    --amount 12.5 --fee 0.00138 --message 'Thank you!'
+connecting to test, catching up ...
+synced: block 3034275 in epoch 1
+network           test: its coins are worth nothing
+from              NQ02 1PF8 XJUU TXMU ETJB 2GYH CPYB GNP8 KX2N
+to                NQ24 8AAM K52E PS4K 6VPE BKA1 BE9Y ANBV E307
+amount            12.50000 NIM
+fee               0.00138 NIM
+message           "Thank you!"
+                  everybody can read it, and it stays for ever
+balance           4999567.88399 NIM, and 4999555.38261 NIM after that
+time limit        it gets into one of the next 600 blocks, or never
+Send it? Type yes: yes
+hash              74631ac4e9a51bc0063c9fe712058f5f7b30896366c86d29b83b5a63d4056cdc
+last block        3034876, about 2026-12-30 20:25 UTC or later
+                  if this program stops early, look up the hash once that block is final,
+                  and don't send it again before that
+handed to nodes over 4 connections
+in the chain      block 3034277, not final yet
+final             it has arrived in block 3034277
+```
+
+What you should know before you use it:
+
+- **Try it on the test network first.** So far, `send` has only paid in local networks of upstream's nodes. For the main network it wants `--real-money`, because nobody has audited this program.
+- A payment can't be taken back. Before it asks, `send` refuses what would fail or can't be meant: an address whose check digits are wrong, NQ07 0000 0000 0000 0000 0000 0000 0000 0000, which nobody has the key of, a contract, more than the balance, more than five decimal places, or a fee of more than 10 NIM. It can't know whether an address belongs to whom you think.
+- **Don't send a payment again before the first one is final or has expired**, or both can be paid. A payment is signed for the next 600 blocks only. If it isn't in the chain when the last one of them is final, it never will be. `send` waits for that, also if the connection is lost for a while. A block should come every second, but nobody can promise that, so go by the numbers of the blocks and not by the clock.
+- If `send` is ended earlier, or if no node can show what has become of the payment, it names the last block that can have it, and the command that looks it up, and its exit status is 3. The status is 0 only if the payment has arrived for good, and 1 if it hasn't been sent, has failed or never will arrive. If `transaction` finds nothing, it names the last final block. Once that is the last block of the payment or a later one, the payment can't get into the chain any more, and `account` shows whether the money is still there.
+- `send` keeps no list of payments. If you have lost the hash, for example because the terminal was closed, let `sync` tell you the number of the present block. Once a block that is 700 higher is final, the payment can't get into the chain any more. Then look at the `history` of your own address, and with `account` at what it still has: nodes can keep a payment back, but not what it took from the balance.
+- Two payments of the same amount to the same address with the same fee and message are one and the same if they are signed after the same block. If you want to pay twice, wait for the first one, or use different messages.
+- Everybody can see payments and their messages for ever. The nodes that get a payment first also see the internet address of your computer.
 
 As a library, the whole client:
 
@@ -56,12 +136,12 @@ defer client.close()
 let news: Vec<albatross_light.client.News> = []
 loop {
     client.poll(mut news, .None)?
-    for item in news { .. }       // Connected, Lost, Chain(Extended(hash)), ..
+    for item in news { .. }       // Connected, Lost, Chain(Extended(hash)), Found { question, finding }, ..
     let head = client.chain().head()
 }
 ```
 
-`main` in [`cli/main.blood`](cli/main.blood) shows the layers that it needs.
+Once `client.status()` is `.Synced`, `client.ask_accounts([address])` asks what an address owns, `client.ask_history(address, 20)` what has happened to it, and `client.ask_transaction(hash)` what a hash stands for. `client.pay(signed, head.block_number())` hands nodes a payment that `Transfer.sign` in [`transaction/`](transaction/) has signed. `Found` brings the answers, and later ones if something has changed or become final. `main` in [`cli/main.blood`](cli/main.blood) shows the layers that it needs.
 
 Or only the chain:
 
@@ -74,11 +154,13 @@ for event in pushed.events { .. } // Extended, Rebranched, Finalized, Fork, ..
 
 ## How it is checked
 
-Upstream's Rust code is the reference. The code in [`oracle/`](oracle/) runs it at a fixed commit and records what it does in [`fixtures/`](fixtures/): results of the cryptography, valid and damaged blocks, transactions, accounts and proofs, network messages, and ten made-up chains with 1,301 steps and 14,950 queries. The tests repeat all of it and compare every result, event and answer. `oracle/generate.sh` writes these fixtures again. Four others it can't write: `yamux.json` and `noise.json` are recordings of connections to one of upstream's nodes, the latter with a second handshake that another implementation computed, `gossipsub.json` holds messages that such nodes sent on several connections, and `sending.json` holds transactions as such nodes pass them on, and a block that has them. The script needs Git, Perl, Rust 1.97.1 or newer, [the packages that upstream is built with](https://github.com/nimiq/core-rs-albatross#installation), and a few minutes.
+Upstream's Rust code is the reference. The code in [`oracle/`](oracle/) runs it at a fixed commit and records what it does in [`fixtures/`](fixtures/): results of the cryptography, valid and damaged blocks, transactions, accounts and proofs, network messages, and ten made-up chains with 1,301 steps and 14,950 queries. The tests repeat all of it and compare every result, event and answer. `oracle/generate.sh` writes these fixtures again. Six others it can't write: `yamux.json` and `noise.json` are recordings of connections to one of upstream's nodes, the latter with a second handshake that another implementation computed, `gossipsub.json` holds messages that such nodes sent on several connections, `sending.json` holds transactions as such nodes pass them on, and a block that has them, `payments.json` holds the blocks and answers of such nodes while this port made three payments, and `checkpoint.json` holds the same about two payments, before and after the next macro block. The script needs Git, Perl, Rust 1.97.1 or newer, [the packages that upstream is built with](https://github.com/nimiq/core-rs-albatross#installation), and a few minutes.
 
 During development the port was also compared with upstream on random chains (more than 400,000 pushed blocks) and on random input for each layer. The only differences were the intended ones below. That comparison is not part of this folder.
 
-The client as a whole is tested in a simulated network whose nodes go away, fall silent or send false blocks. It has also followed local networks of upstream's own nodes for hours, through broken connections, slow lines and validator elections. It has followed Nimiq's public test network too. **It hasn't been tried on the main network yet.**
+The client as a whole is tested in a simulated network whose nodes go away, fall silent or send false blocks. It has also followed local networks of upstream's own nodes for hours, through broken connections, slow lines and validator elections. There, what `account` shows for 44 addresses of all kinds was the same as what the nodes themselves say for the same block, while payments went on. So was the `history` of 104 addresses, with 2,619 entries. `send` paid there while connections broke, while blocks were replaced, while all nodes were started again and while validators were elected, and what it said about payments that arrived, failed or expired was what the nodes say.
+
+On Nimiq's public test network, only `sync` was tried. **Nothing was tried on the main network yet.**
 
 ### Blocks of the real network
 
@@ -95,7 +177,7 @@ The recorder uses upstream's network code. It downloads every election block sin
 
 It needs Git, Perl, Rust 1.97.1 or newer, [the packages that upstream is built with](https://github.com/nimiq/core-rs-albatross#installation), and a network that allows WebSocket connections. The build takes minutes and 5 GB in a temporary folder. To record more than once, set `CARGO_TARGET_DIR` to a folder that keeps most of it.
 
-The file holds blocks, results and the time of the recording, and nothing about your computer or the nodes it talked to. The nodes see your address, as they do with any client.
+The file holds blocks, results and the time of the recording, and nothing about your computer or the nodes it talked to. The nodes see the internet address of your computer, as they do with any client.
 
 ## Where it differs on purpose
 
@@ -123,6 +205,7 @@ Medians of `blood bench` on a shared 4-core cloud machine, so only a rough guide
 |---|---|
 | [`client/`](client/) | the client as a whole: the event loop, and which nodes to connect to |
 | [`sync/`](sync/) | what to ask which node, and how to judge the nodes |
+| [`lookup/`](lookup/) | what to ask nodes about accounts, the history of an address and transactions, which answers count, and whether something can still change |
 | [`peer/`](peer/) | one connection: Nimiq's messages on one side, encrypted bytes on the other |
 | [`transport/`](transport/), [`noise/`](noise/), [`multistream/`](multistream/), [`yamux/`](yamux/), [`gossipsub/`](gossipsub/), [`protobuf/`](protobuf/), [`messages/`](messages/) | the parts of a connection: WebSocket and TLS, encryption, choice of protocols, streams, new blocks, requests |
 | [`chain/`](chain/) | the chain itself: pushing blocks, branches, jumping ahead, lookups |

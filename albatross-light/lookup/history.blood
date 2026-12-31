@@ -1,0 +1,359 @@
+/// What has happened to an address.
+///
+/// Nodes only tell the hashes of what they know of, and nobody can prove that nothing is missing. So several nodes are
+/// asked, and then each thing that any of them has named is to be proven.
+namespace albatross_light.lookup
+
+/// The most entries that one question can be about. Nodes don't name more of them.
+pub const MAX_ENTRIES: u64 = albatross_light.messages.MAX_RECEIPTS.to_u64()
+
+/// So many nodes are asked what they know of.
+priv const NAMERS: u64 = 3
+/// After the first of them has answered, how long to wait for the others.
+priv const GATHERING: u64 = 5 * SECOND
+/// They are asked for so many more than are wanted, as some may be impossible to prove.
+priv const SPARE: u64 = 20
+/// How long to wait for the block of something that a node has named, if ours hasn't got that far. There can be several
+/// skip blocks in a row, which take a few seconds each.
+priv const COMING: u64 = 20 * SECOND
+/// If it takes longer to prove everything, what is proven until then is told, and again each time as much later.
+priv const INTERIM: u64 = 10 * SECOND
+/// If a peer has named so many things that turned out to be wrong, nothing counts that nobody else has named.
+priv const MAX_STRIKES: u64 = 3
+
+/// The question what has happened to an address.
+priv struct HistoryQuestion {
+    address: albatross_light.account.Address
+    /// How many entries are wanted.
+    count: u64
+    /// The peers whose lists have come.
+    namers: Vec<Namer>
+    /// The number of the errand for the lists, until there are enough of them.
+    errand: Option<u64>
+    /// When the first one came.
+    first_at: Option<u64>
+    is_gathered: bool
+    claims: Claims
+    /// `Claims.changes` when it was looked at last.
+    changes: u64
+    /// `Courier.awake` when something was proven for the last time, or was no longer proven, or was given up. After
+    /// `PATIENCE`, all is given up that has had its turn.
+    changed_at: u64
+    /// `Courier.awake` when something began to lack a proof, or when an interim result was told after that.
+    unsettled_at: Option<u64>
+    /// What was told last.
+    told: Option<Listing>
+    /// What was said since then of blocks that don't count any more.
+    revoked: Option<Finding>
+}
+
+/// A peer that has told what it knows of.
+@derive(Copy)
+priv struct Namer {
+    peer: u64
+    /// Whether it may know of more than it could tell.
+    has_more: bool
+    /// How many of the things that it has named turned out to be wrong.
+    strikes: u64
+}
+
+/// All in a finding that can change.
+@derive(Eq)
+priv struct Listing { entries: Vec<Shown>, unproven: u64, lost: u64, has_more: bool, is_last: bool }
+
+priv fn new_history_question(address: albatross_light.account.Address, count: u64) -> HistoryQuestion {
+    HistoryQuestion {
+        address, count, namers: [], errand: .None, first_at: .None, is_gathered: false, claims: new_claims()
+        changes: 0, changed_at: 0, unsettled_at: .None, told: .None, revoked: .None
+    }
+}
+
+/// Does what the question needs now, and adds to `found` what there is to tell.
+priv fn look_at_history(
+    mut q: HistoryQuestion, mut c: Courier, chain: albatross_light.chain.Blockchain, mut found: Vec<Finding>,
+) {
+    if !q.is_gathered && !gather(mut q, mut c, mut found) { return }
+    look_at_claims(mut q.claims, mut c, chain)
+    if q.claims.changes != q.changes {
+        q.changes = q.claims.changes
+        q.changed_at = c.awake
+    }
+    revoke_entries(mut q, mut found)
+    drop_wrong(mut q, c, chain)
+    wait_for_blocks(mut q, mut c, chain)
+    let order = in_order(q, chain)
+    let wanted = choose(q, c, chain.policy(), order)
+    let is_pending = wanted.any { place => q.claims.all[place].entry is .None }
+    if is_pending && has_waited(mut c, q.changed_at, PATIENCE) {
+        // Those that had to wait until now have as much time.
+        q.changed_at = c.awake
+        drop_unproven(mut q, c, wanted)
+        order = in_order(q, chain)
+        wanted = choose(q, c, chain.policy(), order)
+    }
+    pursue(mut q.claims, mut c, chain, wanted)
+    let is_waiting = q.claims.all.any { claim => is_coming(claim, chain) }
+    tell_history(mut q, mut c, order, wanted, is_waiting, mut found)
+}
+
+/// Collects what nodes know of. Returns whether that is done.
+priv fn gather(mut q: HistoryQuestion, mut c: Courier, mut found: Vec<Finding>) -> bool {
+    let max = std.num.min(MAX_ENTRIES, q.count + SPARE)
+    let errand = q.errand ?? give(mut c, Order {
+        what: .Receipts { address: q.address, max: max.to_u16(), after: .None }
+        services: albatross_light.messages.TRANSACTION_INDEX, wanted: NAMERS
+    })
+    q.errand = .Some(errand)
+    for answer in take_answers(mut c, errand) {
+        if answer.response is .Receipts(receipts) {
+            add_receipts(mut q, answer.peer, receipts, max)
+            praise(mut c, errand, answer.peer)
+        } else {
+            blame(mut c, errand, answer.peer)
+        }
+    }
+    if q.namers.is_empty() {
+        if silence_of(c, errand) is .Some(why) { found.push(.Unanswered(why)) }
+        return false
+    }
+    let first_at = q.first_at ?? c.now
+    q.first_at = .Some(first_at)
+    let until = first_at.saturating_add(GATHERING)
+    if q.namers.len() < NAMERS && !is_exhausted(c, errand) && c.now < until {
+        wake_at(mut c, until)
+        return false
+    }
+    finish(mut c, errand)
+    q.changed_at = c.awake
+    q.is_gathered = true
+    true
+}
+
+/// Takes what a node says that it knows of: at most `max` things, which is how many it was asked for.
+priv fn add_receipts(
+    mut q: HistoryQuestion, peer: u64, receipts: Vec<albatross_light.messages.Receipt>, max: u64,
+) {
+    q.namers.push(Namer { peer, has_more: receipts.len() >= max, strikes: 0 })
+    // The places of the claims, to find them.
+    let places: Map<albatross_light.transaction.TransactionHash, Vec<u64>> = Map.new()
+    for i in 0..q.claims.all.len() { places.push_entry(q.claims.all[i].hash, i) }
+    for i in 0..std.num.min(receipts.len(), max) {
+        let albatross_light.messages.Receipt { hash, block_number } = receipts[i]
+        // Two nodes can have different blocks for the same hash, if one of them is on another branch.
+        let known: Option<u64> = .None
+        for place in places.get_view(hash) ?? [] {
+            if q.claims.all[place].number == .Some(block_number) { known = .Some(place) }
+        }
+        if known is .Some(place) {
+            add_namer(mut q.claims.all[place], peer)
+        } else {
+            places.push_entry(hash, q.claims.all.len())
+            q.claims.all.push(new_claim(hash, .Some(block_number), [peer]))
+        }
+    }
+}
+
+/// Gives up what has nothing to do with the address, and what those who have named it can't prove.
+priv fn drop_wrong(mut q: HistoryQuestion, c: Courier, chain: albatross_light.chain.Blockchain) {
+    for place in 0..q.claims.all.len() {
+        let claim = q.claims.all[place]
+        if claim.is_dropped { continue }
+        let is_wrong = if claim.entry is .Some(entry) { !involves(entry, q.address) }
+            else { !claim.is_double && is_hopeless(claim, c, chain.policy()) }
+        if is_wrong { drop_claim(mut q, place) }
+    }
+    drop_discredited(mut q)
+}
+
+/// Gives up which of these claims nobody has proven for a long time, except for those whose first turn is still to come
+/// or has just begun.
+priv fn drop_unproven(mut q: HistoryQuestion, c: Courier, places: Vec<u64>) {
+    for place in places {
+        let claim = q.claims.all[place]
+        let is_new = claim.rounds == 0
+            || claim.rounds == 1 && claim.asked_at is .Some(at) && c.now - at < GIVE_UP
+        if claim.entry is .None && !is_new { drop_claim(mut q, place) }
+    }
+    drop_discredited(mut q)
+}
+
+/// Whether this is about the address: it has sent or got something, or a reward was paid to it.
+priv fn involves(entry: albatross_light.history.Entry, address: albatross_light.account.Address) -> bool {
+    match entry.what {
+        .Transaction(executed) => executed.transaction.sender == address || executed.transaction.recipient == address,
+        .Reward { recipient, .. } => recipient == address,
+        .Penalty { .. } | .Jail { .. } | .Equivocation { .. } => false,
+    }
+}
+
+/// Gives up a claim, and remembers who has made it. It's nobody's fault if it was proven before, or if nobody was
+/// asked.
+priv fn drop_claim(mut q: HistoryQuestion, place: u64) {
+    q.claims.all[place].is_dropped = true
+    let claim = q.claims.all[place]
+    if claim.entry is .None && (claim.was_proven || !claim.was_asked) { return }
+    for n in mut q.namers {
+        if claim.named_by.contains(n.peer) { n.strikes += 1 }
+    }
+}
+
+/// Gives up all unproven claims that were only made by peers who don't deserve that anybody pursues them.
+priv fn drop_discredited(mut q: HistoryQuestion) {
+    let out = [n.peer for n in q.namers if is_discredited(q, n)]
+    if out.is_empty() { return }
+    for place in 0..q.claims.all.len() {
+        let claim = q.claims.all[place]
+        if claim.was_proven || !claim.named_by.all({ peer => out.contains(peer) }) { continue }
+        q.claims.all[place].is_dropped = true
+    }
+}
+
+/// Whether more was wrong than right of what only this peer has named.
+priv fn is_discredited(q: HistoryQuestion, n: Namer) -> bool {
+    if n.strikes < MAX_STRIKES { return false }
+    n.strikes > q.claims.all.count({ claim =>
+        claim.entry is .Some(_) && !claim.is_dropped && !claim.is_double
+            && claim.named_by.all({ peer => peer == n.peer })
+    })
+}
+
+/// Gives up what was named if our chain doesn't get its block after a while.
+priv fn wait_for_blocks(mut q: HistoryQuestion, mut c: Courier, chain: albatross_light.chain.Blockchain) {
+    for place in 0..q.claims.all.len() {
+        if !is_coming(q.claims.all[place], chain) {
+            q.claims.all[place].waits_since = .None
+            continue
+        }
+        let since = q.claims.all[place].waits_since ?? c.awake
+        q.claims.all[place].waits_since = .Some(since)
+        if has_waited(mut c, since, COMING) { q.claims.all[place].is_dropped = true }
+    }
+}
+
+/// Whether a claim has to wait for its block.
+priv fn is_coming(claim: Claim, chain: albatross_light.chain.Blockchain) -> bool {
+    !claim.is_dropped && !claim.is_double
+        && known_number(claim, 0, chain.policy()) is .Some(number) && number > last_signed(chain).block_number()
+}
+
+/// The places of the claims that count and whose blocks have come, the newest first.
+priv fn in_order(q: HistoryQuestion, chain: albatross_light.chain.Blockchain) -> Vec<u64> {
+    let all = q.claims.all
+    let order: Vec<u64> = []
+    for place in 0..all.len() {
+        if !all[place].is_dropped && !all[place].is_double && !is_coming(all[place], chain) { order.push(place) }
+    }
+    // Those with the same number stay in the order in which the nodes have named them.
+    order.sort_by { a, b => (all[b].number ?? 0).cmp(all[a].number ?? 0) }
+    order
+}
+
+priv fn first_of(places: Vec<u64>, count: u64) -> Vec<u64> { places.slice(0, std.num.min(count, places.len())) }
+
+/// Which of these claims to pursue now: for each peer that has named some, the first ones of its own, as many as are
+/// wanted. So whatever others name, all that it can prove gets its turn. Once so many are proven, those before the last
+/// one of them are enough.
+///
+/// If somebody couldn't prove a claim, or nobody can be asked for it, the next one is pursued besides.
+priv fn choose(
+    q: HistoryQuestion, c: Courier, policy: albatross_light.block.Policy, order: Vec<u64>,
+) -> Vec<u64> {
+    let all = q.claims.all
+    let chosen: Vec<u64> = []
+    let proven: u64 = 0
+    // For each peer, how many of its claims are proven, or will be if it's right.
+    let taken = Vec.filled(q.namers.len(), 0u64)
+    let lacking = [services for services in [NEW_PROOFS, OLD_PROOFS] if able_peers(c, services).is_empty()]
+    for place in order {
+        if proven == q.count { break }
+        let claim = all[place]
+        let is_proven = claim.entry is .Some(_)
+        let own = [i for i in 0..q.namers.len() if claim.named_by.contains(q.namers[i].peer)]
+        if !is_proven && claim.rounds == 0 && own.all({ i => taken[i] >= q.count }) { continue }
+        chosen.push(place)
+        if is_proven { proven += 1 }
+        let is_likely = claim.misses.is_empty() && !lacking.contains(services_for(claim, policy))
+        if is_proven || is_likely { for i in own { taken[i] += 1 } }
+    }
+    chosen
+}
+
+/// Tells if an entry of the last list doesn't count any more because of what has become of its block. If there are
+/// several, that's about the oldest.
+priv fn revoke_entries(mut q: HistoryQuestion, mut found: Vec<Finding>) {
+    let .Some(told) = q.told else { return }
+    let gone = q.claims.all.filter { claim => claim.entry is .None && claim.fate is .Replaced | .Missed }
+    if gone.is_empty() { return }
+    let now: Option<Finding> = .None
+    for shown in told.entries {
+        let hash = shown.entry.hash()
+        if gone.find_index({ claim => claim.hash == hash }) is .Some(i) {
+            now = .Some(.Revoked { number: shown.entry.block_number, is_replaced: gone[i].fate is .Replaced })
+        }
+    }
+    let .Some(finding) = now else { return }
+    if q.revoked == .Some(finding.clone()) { return }
+    q.revoked = .Some(finding.clone())
+    found.push(finding)
+}
+
+/// Tells what is proven once that is everything, or if it takes long. Nothing is told twice, unless something of it
+/// didn't count in between.
+priv fn tell_history(
+    mut q: HistoryQuestion, mut c: Courier, order: Vec<u64>, wanted: Vec<u64>, is_waiting: bool,
+    mut found: Vec<Finding>,
+) {
+    let all = q.claims.all
+    let is_settled = first_of(order, q.count).all { place => all[place].entry is .Some(_) }
+    if is_settled {
+        q.unsettled_at = .None
+    } else {
+        let since = q.unsettled_at ?? c.awake
+        q.unsettled_at = .Some(since)
+        if !has_waited(mut c, since, INTERIM) { return }
+        q.unsettled_at = .Some(c.awake)
+    }
+    let listing = Listing {
+        entries: [], unproven: 0, lost: 0, has_more: order.len() > q.count, is_last: is_settled && !is_waiting
+    }
+    for place in order {
+        if listing.entries.len() == q.count { break }
+        let .Some(entry) = all[place].entry else { continue }
+        let is_final = all[place].open_block is .None
+        listing.entries.push(Shown { entry: entry.clone(), is_final })
+        if !is_final { listing.is_last = false }
+    }
+    count_missing(q, wanted, mut listing)
+    if q.namers.any({ n => n.has_more && !is_discredited(q, n) }) { listing.has_more = true }
+    if q.told is .None && listing.entries.is_empty() {
+        if !is_settled || is_waiting { return }
+        // Nodes have named something, but it couldn't be found out whether any of it is right.
+        if listing.has_more && listing.unproven == 0 && listing.lost == 0 {
+            let has_able = !able_peers(c, NEW_PROOFS).is_empty()
+            found.push(.Unanswered(if has_able { .NoGoodAnswer } else { .NoFitNode }))
+            return
+        }
+    }
+    if q.told is .Some(told) && told == listing && q.revoked is .None { return }
+    let Listing { entries, unproven, lost, has_more, is_last } = listing.clone()
+    q.told = .Some(listing)
+    q.revoked = .None
+    found.push(.History { address: q.address, entries, nodes: q.namers.len(), unproven, lost, has_more, is_last })
+}
+
+/// Counts what isn't in the list although nodes have named it: what was given up, and what is still pursued.
+priv fn count_missing(q: HistoryQuestion, wanted: Vec<u64>, mut listing: Listing) {
+    let all = q.claims.all
+    let missing = [place for place in 0..all.len() if all[place].is_dropped && !all[place].is_double]
+    for place in wanted { if all[place].entry is .None { missing.push(place) } }
+    for place in missing {
+        let claim = all[place]
+        if is_lost(claim) {
+            listing.lost += 1
+        } else if claim.was_asked {
+            listing.unproven += 1
+        } else if q.namers.any({ n => claim.named_by.contains(n.peer) && !is_discredited(q, n) }) {
+            listing.has_more = true
+        }
+    }
+}

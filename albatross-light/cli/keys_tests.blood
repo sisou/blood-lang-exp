@@ -1,0 +1,199 @@
+namespace albatross_light.cli
+
+/// The machine that runs the tests, but without its terminal and without a network.
+priv bundle Desktop = { std.sys.Env.Test, std.sys.Stdio.Capture, Offline }
+
+/// The machine as it is.
+priv bundle Machine = { std.sys.SystemEnv, std.sys.SystemFs }
+
+/// A key, and the address that upstream's code gives it.
+priv const KEY: str = "9d23290e8f3bc17ed3bd528303dee916589ab5244b19622cabf3c989ff402647"
+priv const KEY_ADDRESS: str = "NQ02 1PF8 XJUU TXMU ETJB 2GYH CPYB GNP8 KX2N"
+
+/// Runs `address` with a file that has this text. Returns what is wrong with it, or the address.
+priv fn address_in(path: str, text: str) -> str
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl, System }
+    fails { std.Malformed, std.sys.IoError, NotFound }
+{
+    std.sys.write_text(path, text)?
+    let ran = run(["address", "$path"])?
+    std.sys.Fs.remove(path)?
+    if ran.status == 0 { return ran.out.strip_suffix("\n")? }
+    ran.err.strip_prefix("albatross-light: $path: ")?.strip_suffix("\n")?
+}
+
+test "a new key is in a file that only its owner can read, and it can be used" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("keys")?
+        defer dir.close_quiet()
+        let (one, other) = (dir.join("one")?, dir.join("other")?)
+        provide { Desktop } {
+            let ran = run(["keygen", "$one"])?
+            assert ran.status == 0 && ran.out.starts_with("NQ") && ran.out.len() == 45
+            for part in ["in $one.\n", "can spend what the address owns", "There is no other copy"] {
+                assert ran.err.contains(part)
+            }
+            let text = std.sys.Fs.read_text(one)?
+            assert text.len() == 65 && text.ends_with("\n")
+            assert !ran.err.contains(text[..64]) && !ran.out.contains(text[..64])
+            assert std.sys.Fs.stat(one)?.mode & 0x1ff == 0x180
+            let shown = run(["address", "$one"])?
+            assert shown.status == 0 && shown.out == ran.out && shown.err == ""
+            // Each one is another key.
+            assert run(["keygen", "$other"])?.out != ran.out && std.sys.Fs.read_text(other)? != text
+        }
+    }
+}
+
+test "a key never takes the place of anything" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("keys")?
+        defer dir.close_quiet()
+        provide { Desktop } {
+            let (file, folder, link, target) = (dir.join("a")?, dir.join("b")?, dir.join("c")?, dir.join("d")?)
+            std.sys.write_text(file, "mine")?
+            std.sys.Fs.create_dir(folder)?
+            std.sys.Fs.symlink(target, link)?
+            for path in [file.clone(), folder, link] {
+                let ran = run(["keygen", "$path"])?
+                assert ran.status == 1 && ran.out == ""
+                let why = "there is something with this name already, and no key is ever overwritten"
+                assert ran.err == "albatross-light: $path: $why\n"
+            }
+            assert std.sys.Fs.read_text(file)? == "mine" && !std.sys.Fs.exists(target)?
+        }
+    }
+}
+
+/// A disk whose files have these permissions. All else is like `std.sys.Fs`.
+priv layer Permitting(mode: u16): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        // The first digit says that it is a file.
+        stat.mode = 0x8000 | mode
+        stat
+    }
+    ..
+}
+
+test "a key file is only used if nobody but its owner can do anything with it" {
+    // The owner can read, read and write, or do everything.
+    for owner in [0x100u16, 0x180, 0x1c0] {
+        for others in 0u16..64 {
+            provide { Sandbox, Permitting(owner | others) } {
+                let refusal = "others than its owner have access to it, so it isn't used: see chmod 600"
+                assert address_in("key", "$KEY\n")? == if others == 0 { KEY_ADDRESS } else { refusal }
+            }
+        }
+    }
+}
+
+test "a key file holds 64 hex digits, and nothing of it is ever told" {
+    provide { Sandbox } {
+        for text in ["$KEY\n", KEY, "$KEY\r\n", "${std.text.ascii_upper_str(KEY)}\n"] {
+            assert address_in("key", text)? == KEY_ADDRESS
+        }
+        for text in [
+            "", "\n", "$KEY\n\n", "$KEY\r", "$KEY ", " $KEY", "$KEY\r\r", "$KEY\n\r", "${KEY[..63]}", "${KEY[..63]}\n"
+            "${KEY}0", "0x$KEY", "g${KEY[1..]}", "${KEY[..63]}g", "${KEY[..30]} ${KEY[31..]}", "$KEY$KEY\n"
+            "${KEY[..32]}\n${KEY[32..]}\n", "\u{1b}[2J${KEY}",
+        ] {
+            assert address_in("key", text)? == "not a key file: that has 64 hex digits and nothing else"
+        }
+    }
+}
+
+test "the permissions of a real file count" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("keys")?
+        defer dir.close_quiet()
+        let path = dir.join("key")?
+        std.sys.write_text(path, KEY)?
+        // The system can be set up so that new files are always private.
+        let is_private = std.sys.Fs.stat(path)?.mode & 0x3f == 0
+        provide { Desktop } {
+            let ran = run(["address", "$path"])?
+            assert (ran.status == 0) == is_private && ran.err.contains("others than its owner") == !is_private
+        }
+    }
+}
+
+test "what isn't a file is no key file" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("keys")?
+        defer dir.close_quiet()
+        let (folder, nothing) = (dir.path(), dir.join("none")?)
+        provide { Desktop } {
+            for (path, reason) in [
+                (folder.clone(), "not a file"), ("/dev/zero", "not a file"), (nothing, "No such file or directory")
+            ] {
+                let ran = run(["address", "$path"])?
+                assert ran.status == 1 && ran.out == "" && ran.err == "albatross-light: $path: $reason\n"
+            }
+            for (args, complaint) in [
+                ("keygen -", "a key is only written to a file"), ("address -", "a key is only read from a file")
+            ] {
+                let ran = run(args.split(" "))?
+                assert ran.status == 1 && ran.out == "" && ran.err == "albatross-light: $complaint\n"
+            }
+            assert run(["keygen", "$folder/none/key"])?.err.ends_with("/none/key: No such file or directory\n")
+            assert run(["keygen"])?.status == 2 && run(["address"])?.status == 2
+        }
+    }
+}
+
+/// A disk that is full, or that keeps something else than what was written. All else is like `std.sys.Fs`.
+priv layer BadDisk(is_full: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if is_full {
+            std.sys.Fs.write_all(fd, bytes[..10])?
+            fail std.sys.io(.Other { code: 28 }, "")
+        }
+        let changed = bytes.to_vec()
+        changed[0] = if changed[0] == '0' { '1' } else { '0' }
+        std.sys.Fs.write_all(fd, changed)?
+    }
+    ..
+}
+
+/// A disk where all files are pipes that nobody writes to. Whoever waits for one is told so here.
+priv layer Pipes(): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .Read { fail std.sys.io(.TimedOut, "") }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        stat.kind = .Other
+        stat
+    }
+    ..
+}
+
+test "nobody waits for a pipe" {
+    provide { Sandbox, Pipes } { assert address_in("pipe", KEY)? == "not a file" }
+}
+
+test "the name of a key file can't change the terminal" {
+    provide { Sandbox } {
+        let shown = "a\\n\\x1b[2Jb"
+        for (command, problem) in [("address", "No such file or directory"), ("keygen", "No space left on device")] {
+            provide { BadDisk(true) } {
+                assert run(["$command", "a\n\u{1b}[2Jb"])?.err == "albatross-light: $shown: $problem\n"
+            }
+        }
+        assert run(["keygen", "a\n\u{1b}[2Jb"])?.err.starts_with("This is the address of the new key in $shown.\n")
+    }
+}
+
+test "if a key can't be written as it should, no address is told and no file is left" {
+    for (is_full, reason) in [
+        (true, "No space left on device"), (false, "the file doesn't have what was written to it")
+    ] {
+        provide { Sandbox, BadDisk(is_full) } {
+            let ran = run(["keygen", "/key"])?
+            assert ran.status == 1 && ran.out == "" && ran.err == "albatross-light: /key: $reason\n"
+            assert !std.sys.Fs.exists("/key")?
+        }
+    }
+}

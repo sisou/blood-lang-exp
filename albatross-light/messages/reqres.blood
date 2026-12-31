@@ -147,7 +147,8 @@ priv fn push_hashes(mut out: Vec<u8>, hashes: Vec<albatross_light.block.BlockHas
 /// The longest answer of any kind, without its length. Nodes accept and send no longer ones. = `MAX_RESPONSE_SIZE`
 priv const MAX_ANSWER: u64 = 10 * 1024 * 1024
 
-/// More than the largest election block has, one with a validator for each slot. That has 177 KB.
+/// The longest block in an answer. The largest one that there can be is an election block with a validator for each
+/// slot, and has 176 KB.
 priv const MAX_BLOCK: u64 = 192 * 1024
 
 /// How many election blocks an answer can have for each of those that were asked for. Nodes send no more than the
@@ -160,8 +161,7 @@ pub fn Request.max_answer(r: Request) -> u64 {
     match r {
         .Head => 1024,
         .MacroChain { max_epochs, .. } => 1024 + 32 * max_epochs.to_u64(),
-        // The largest election block, with a validator for each slot, has 177 KB, the micro blocks of a
-        // batch have 30 KB in all.
+        // The largest election block has 176 KB, the micro blocks of a batch have 30 KB in all.
         .Block(_) | .MissingBlocks { .. } => 256 * 1024,
         // No body has more than 100,000 bytes. = `Policy::MAX_SIZE_MICRO_BODY`
         .Body(_) => 128 * 1024,
@@ -263,7 +263,11 @@ priv fn read_response(mut r: std.bytes.Reader, request: Request) -> Response
             let count = albatross_light.block.read_u64(mut r)?
             if count > MAX_LINKS * asked.len() { fail Failure.Garbled }
             let blocks: Vec<albatross_light.block.MacroBlock> = []
-            for _ in 0..count { blocks.push(albatross_light.block.read_macro_block(mut r)?) }
+            for _ in 0..count {
+                let inner = std.bytes.Reader.new(room_for_block(r))
+                blocks.push(albatross_light.block.read_macro_block(mut inner)?)
+                let _ = r.skip(inner.pos())
+            }
             .Elections(blocks)
         }
     }
@@ -298,9 +302,15 @@ priv fn read_block_hash(mut r: std.bytes.Reader) -> albatross_light.block.BlockH
 priv fn read_block(mut r: std.bytes.Reader) -> albatross_light.block.Block
     fails { albatross_light.block.DecodeError }
 {
-    let (block, used) = albatross_light.block.Block.decode_prefix(r.view_of()[r.pos()..])?
+    let (block, used) = albatross_light.block.Block.decode_prefix(room_for_block(r))?
     let _ = r.skip(used)
     block
+}
+
+/// The bytes that the next block can take up. A longer one ends too early, and so nobody has to keep it.
+priv fn room_for_block(r: std.bytes.Reader) -> [u8] {
+    let rest = r.view_of()[r.pos()..]
+    rest[..std.num.min(rest.len(), MAX_BLOCK)]
 }
 
 /// The answer to a node's request, with its length, as it goes over the stream. `request` is given without its

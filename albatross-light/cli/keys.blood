@@ -1,0 +1,156 @@
+/// Key files, and the commands `keygen` and `address`.
+///
+/// A key file holds the secret seed of an Ed25519 key: 64 hex digits and a newline. Whoever can read it can spend what
+/// the address owns, so it's only used if nobody but its owner can. What is in it is never shown, and overwritten in
+/// memory as soon as nobody needs it any more.
+namespace albatross_light.cli
+
+/// The most bytes of a key file, whose line can end as on Windows.
+priv const MAX_KEY_FILE: u64 = 66
+
+/// Only the owner can read and write.
+priv const OWNER_ONLY: u32 = 0x180
+/// What nobody else may be allowed to do.
+priv const OTHERS: u16 = 0x3f
+
+/// Makes a new key and writes it into a new file. Returns the exit status.
+priv fn make_key(file: cli.RawOperand) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    if file.is_stdin() {
+        complain("a key is only written to a file")
+        return 1
+    }
+    let seed = std.crypto.Secret.ed25519_keygen() catch { error => fail std.sys.io_of(error.code, "random") }
+    defer seed.wipe()
+    write_key(file.path, seed) catch {
+        Unusable { reason } => {
+            complain("${file_name(file)}: $reason")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("${address_of(seed).to_text()}\n")?
+    std.sys.Stdio.eprintln("""
+        This is the address of the new key in ${file_name(file)}.
+        Whoever has this file can spend what the address owns, and without it nobody can.
+        There is no other copy, so make one and keep it in a safe place.
+        """)
+    0
+}
+
+/// Shows the address of the key in a file. Returns the exit status.
+priv fn show_address(file: cli.RawOperand) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let seed = open_key(file) catch {
+        Unusable { reason } => {
+            complain(reason)
+            return 1
+        }
+    }
+    defer seed.wipe()
+    std.sys.Stdio.write_out("${address_of(seed).to_text()}\n")?
+    0
+}
+
+/// How to call a key file. Its name can have any characters, and these messages are important.
+priv fn file_name(file: cli.RawOperand) -> str { std.text.escape_term_hazards(title(file)) }
+
+/// The address whose coins this key can spend.
+priv fn address_of(seed: std.crypto.Secret<[u8; 32]>) -> albatross_light.account.Address {
+    albatross_light.account.Address.of_key(seed.ed25519_public())
+}
+
+/// Reads the key file that the user has named. The reason why it's unusable names the file.
+priv fn open_key(file: cli.RawOperand) -> std.crypto.Secret<[u8; 32]> needs { std.sys.Fs } fails { Unusable } {
+    if file.is_stdin() { fail Unusable { reason: "a key is only read from a file" } }
+    read_key(file.path) catch { Unusable { reason } => fail Unusable { reason: "${file_name(file)}: $reason" } }
+}
+
+/// Writes a new key file. If that fails, there is no such file.
+priv fn write_key(path: std.path.OsPath, seed: std.crypto.Secret<[u8; 32]>) needs { std.sys.Fs } fails { Unusable } {
+    let fd = std.sys.Fs.open_mode_os(path, .CreateNew, OWNER_ONLY) catch {
+        std.sys.IoError { kind: .Exists, .. } =>
+            fail Unusable { reason: "there is something with this name already, and no key is ever overwritten" }
+        std.sys.IoError { kind, .. } => fail Unusable { reason: kind.message() }
+    }
+    let written = try write_digits(fd, seed)
+    std.sys.Fs.close_quiet(move fd)
+    // The address is told only if the key can be used later.
+    let failure: Option<str> = match written {
+        .Err(error) => .Some(error.kind.message()),
+        .Ok(_) => match move (try read_key(path)) {
+            .Err(Unusable { reason }) => .Some(reason),
+            .Ok(again) => {
+                let is_same = std.bytes.eq(again.expose_bytes(), seed.expose_bytes())
+                again.wipe()
+                if is_same { .None } else { .Some("the file doesn't have what was written to it") }
+            }
+        },
+    }
+    if failure is .Some(reason) {
+        std.sys.Fs.remove_os(path) ?? ()
+        fail Unusable { reason: reason.clone() }
+    }
+    // The file's name has to outlast a power failure as well. Not every system can promise that.
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(path.parent() ?? "")) ?? ()
+}
+
+priv fn write_digits(fd: std.os.Fd, seed: std.crypto.Secret<[u8; 32]>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let digits = Vec.with_capacity<u8>(65)
+    defer std.mem.volatile_zero(mut digits)
+    for byte in seed.expose_bytes() {
+        digits.push(std.enc.hex_digit_lower((byte >> 4).to_u64()))
+        digits.push(std.enc.hex_digit_lower((byte & 15).to_u64()))
+    }
+    digits.push('\n')
+    std.sys.Fs.write_all(fd, digits)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Reads a key file. The reason why it's unusable says nothing about what is in it.
+priv fn read_key(path: std.path.OsPath) -> std.crypto.Secret<[u8; 32]> needs { std.sys.Fs } fails { Unusable } {
+    // A pipe that nobody writes to would never end.
+    let fd = std.sys.Fs.open_os(path, .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => fail Unusable { reason: kind.message() }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    // This is about the file that is open, whatever happens to its name.
+    let stat = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => fail Unusable { reason: kind.message() }
+    }
+    if stat.kind != .File { fail Unusable { reason: "not a file" } }
+    if stat.mode & OTHERS != 0 {
+        fail Unusable { reason: "others than its owner have access to it, so it isn't used: see chmod 600" }
+    }
+    let wrong = "not a key file: that has 64 hex digits and nothing else"
+    if stat.len > MAX_KEY_FILE { fail Unusable { reason: wrong } }
+    let read = std.sys.Fs.read_regular_bounded_fd(fd, MAX_KEY_FILE) catch {
+        std.sys.IoError { kind, .. } => fail Unusable { reason: kind.message() }
+    }
+    let bytes = read.into_vec()
+    defer std.mem.volatile_zero(mut bytes)
+    let is_sound = match bytes.len() {
+        64 => true,
+        65 => bytes[64] == '\n',
+        66 => bytes[64] == '\r' && bytes[65] == '\n',
+        _ => false,
+    }
+    let zeros: [u8; 32] = [0; 32]
+    let seed = std.crypto.Secret.init_with(zeros) { mut out =>
+        for i in 0u64..32 {
+            if !is_sound { break }
+            let high = std.enc.hex_nibble(bytes[2 * i])
+            let low = std.enc.hex_nibble(bytes[2 * i + 1])
+            is_sound = high is .Some(_) && low is .Some(_)
+            out[i] = (high ?? 0) << 4 | (low ?? 0)
+        }
+    }
+    if !is_sound {
+        seed.wipe()
+        fail Unusable { reason: wrong }
+    }
+    seed
+}

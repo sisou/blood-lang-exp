@@ -1,0 +1,284 @@
+/// What the commands have in common that connect to a network. Most of it is for those that ask nodes something: to
+/// catch up with the chain, and to wait for answers. What such a command finds out is for standard output, and all that
+/// is told here goes to standard error.
+namespace albatross_light.cli
+
+/// How long the client can take for something before the user is told what keeps it. The same goes for the next thing
+/// that keeps it. As long as nothing changes, it isn't told again.
+priv const GRACE: u64 = 10_000_000_000
+
+/// How often to look whether the user has typed something.
+priv const GLANCE: u64 = 100_000_000
+
+/// A client that works for a command.
+priv struct Session {
+    client: albatross_light.client.Client
+    /// The block that the client starts from.
+    start: albatross_light.block.Checkpoint
+    /// The one to start from if the nodes don't have it. See `Start`.
+    trusted: albatross_light.block.Checkpoint
+    saved: Vec<Saved>
+    /// Findings that nobody has asked for yet, with the numbers of their questions.
+    found: Vec<(u64, albatross_light.lookup.Finding)>
+    report: Report
+}
+
+/// Why a command can't go on.
+@derive(Copy, Eq)
+priv enum Stop {
+    /// The user pressed Ctrl-C, or the program was asked to end.
+    Interrupted
+    /// The chain isn't the one that this program knows: it has this election block.
+    WrongChain(albatross_light.block.BlockHash)
+}
+
+/// What to do once there is a client. All that can be checked without one has been checked.
+priv enum Task {
+    /// See `tell_accounts`.
+    Accounts(Vec<albatross_light.account.Address>)
+    /// See `tell_history`.
+    History { address: albatross_light.account.Address, count: u64 }
+    /// See `tell_transaction`.
+    Transaction(albatross_light.transaction.TransactionHash)
+    /// See `make_payment`.
+    Payment(Plan)
+}
+
+priv fn work_on(mut s: Session, task: Task) -> u8 needs { System } fails { Stop, std.sys.IoError } {
+    match task {
+        .Accounts(addresses) => tell_accounts(mut s, addresses)?,
+        .History { address, count } => tell_history(mut s, address, count)?,
+        .Transaction(hash) => tell_transaction(mut s, hash)?,
+        .Payment(plan) => make_payment(mut s, plan)?,
+    }
+}
+
+/// Connects to a network, does something there and disconnects. Returns the exit status, which is 1 if the task has
+/// failed.
+priv fn in_session(network: Network, reach: Reach, task: Task) -> u8
+    needs { System }
+    fails { std.sys.IoError }
+{
+    // If nobody reads an output any more, the next word to it would end the program, even in the middle of a payment.
+    // From now on, only the writing fails.
+    std.sys.Process.ignore_sigpipe()
+    let start = prepare(network, reach) catch {
+        Unusable { reason } => {
+            complain(reason)
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln("connecting to ${network_word(network)}, catching up ...")
+    let session = open_session(move start)?
+    let status = try { work_on(mut session, task)? } catch {
+        // Whoever reads the answer has seen enough of it.
+        std.sys.IoError { kind: .BrokenPipe, .. } => 1
+        std.sys.IoError { kind, .. } => {
+            complain("cannot go on: ${kind.message()}")
+            1
+        }
+        why => {
+            end_early(mut session, why)
+            1
+        }
+    }
+    close_session(move session, status)
+}
+
+/// Disconnects at the end of a command, and returns its exit status.
+priv fn close_session(move s: Session, status: u8) -> u8
+    needs { std.sys.Process, albatross_light.transport.Services }
+{
+    let Session { client, .. } = move s
+    // The answer of a name server that nobody needs any more can take half a minute.
+    if client.disconnect() { std.sys.Process.exit(status) }
+    client.close()
+    status
+}
+
+priv fn open_session(move start: Start) -> Session
+    needs { albatross_light.transport.Services }
+    fails { std.sys.IoError }
+{
+    let Start { chain, trusted, found, nodes, roots, saved } = move start
+    let first = found ?? trusted
+    Session {
+        client: albatross_light.client.Client.open(move chain, .Some(first), nodes, move roots)?
+        start: first, trusted, saved, found: [], report: Report { due: std.sys.Clock.now() + GRACE }
+    }
+}
+
+/// Tells why a command has stopped.
+priv fn end_early(mut s: Session, why: Stop) needs { std.sys.Fs, std.sys.Stdio } {
+    match why {
+        .Interrupted => {
+            // The next run can go on from here.
+            write_down(mut s.saved, s.client.chain(), false, std.u64.MAX)
+            complain("stopped")
+        }
+        // But not from a block of another chain.
+        .WrongChain(hash) =>
+            complain("the chain has an election block that isn't the one this program knows: ${hash.to_hex()}")
+    }
+}
+
+priv fn network_word(network: Network) -> str {
+    match network { .Main => "main", .Test => "test", .Unit => "unit" }
+}
+
+/// Lets the client work until it is up to date. Questions can be asked from then on.
+priv fn catch_up(mut s: Session) needs { System } fails { Stop, std.sys.IoError } {
+    while s.client.status() != .Synced { go_on(mut s, .None)? }
+}
+
+/// Lets the client work until there is a finding about this question. There has to be one to come.
+priv fn next_finding(mut s: Session, question: u64) -> albatross_light.lookup.Finding
+    needs { System }
+    fails { Stop, std.sys.IoError }
+{
+    loop {
+        if take_finding(mut s, question) is .Some(finding) { return finding }
+        go_on(mut s, .None)?
+    }
+}
+
+/// The oldest finding about this question that nobody has asked for yet.
+priv fn take_finding(mut s: Session, question: u64) -> Option<albatross_light.lookup.Finding> {
+    let i = s.found.find_index({ found => found.0 == question })?
+    let found = s.found.try_remove(i)?
+    .Some(found.1)
+}
+
+/// If the client has stood still for so long, the program was probably stopped for a while, like with Ctrl-Z.
+priv const PAUSE: u64 = 1_000_000_000
+
+/// Asks the user something on the terminal, and returns the line that comes back without its end. It's empty if none
+/// comes back. The client goes on with its work, and is up to date when it asks. Only for a user who `can_answer`.
+priv fn ask_user(mut s: Session, question: str) -> str needs { System } fails { Stop, std.sys.IoError } {
+    loop {
+        if !is_in_front() { std.sys.Stdio.eprintln("this runs in the background, and has a question once it doesn't") }
+        while !is_in_front() || s.client.status() != .Synced { go_on(mut s, .Some(std.sys.Clock.now() + GLANCE))? }
+        if ask_once(mut s, question)? is .Some(answer) { return answer }
+    }
+}
+
+/// The same, as long as the program is in the foreground. What the client has to tell waits until this ends. Returns
+/// `None` if the program was in the background or stopped, as the user may not see the question any more.
+priv fn ask_once(mut s: Session, question: str) -> Option<str> needs { System } fails { Stop, std.sys.IoError } {
+    let prompt = open_prompt(question)?
+    defer close_prompt(mut prompt)
+    // Ctrl-C doesn't end the line of the question.
+    errdefer std.sys.Stdio.eprintln("")
+    let held: Vec<str> = []
+    let answer: Option<str> = .None
+    while answer is .None {
+        let start = std.sys.Clock.now()
+        hold(mut held, advance(mut s, .Some(start + GLANCE))?)
+        // Reading in the background would stop the program, and later wait until the user presses Enter.
+        if !is_in_front() || std.sys.Clock.now() - start >= PAUSE { break }
+        answer = read_line(mut prompt)?
+    }
+    for line in held { std.sys.Stdio.eprintln(line) }
+    answer
+}
+
+/// The most lines that are kept for later. A terminal can be left alone for days.
+priv const MAX_HELD: u64 = 20
+
+priv fn hold(mut held: Vec<str>, move lines: Vec<str>) {
+    held.append_move(lines)
+    // The last ones say how things are now.
+    held.drop_front(std.u64.saturating_sub(held.len(), MAX_HELD))
+}
+
+/// Lets the client work until something has happened, or until `until`, and tells what the user should know.
+priv fn go_on(mut s: Session, until: Option<u64>) needs { System } fails { Stop, std.sys.IoError } {
+    for line in advance(mut s, until)? { std.sys.Stdio.eprintln(line) }
+}
+
+/// The same, but it returns the lines for the user. Findings are kept, also if this fails because there is a reason to
+/// `Stop`.
+priv fn advance(mut s: Session, until: Option<u64>) -> Vec<str> needs { System } fails { Stop, std.sys.IoError } {
+    let news: Vec<albatross_light.client.News> = []
+    s.client.poll(mut news, until)?
+    let lines = take_news(mut s, move news)?
+    let (now, status) = (std.sys.Clock.now(), s.client.status())
+    if report_line(mut s.report, status, s.client.chain(), s.start.block_number, now) is .Some(line) {
+        lines.push(line.clone())
+    }
+    write_down(mut s.saved, s.client.chain(), !(status is .Connecting | .Syncing), now)
+    lines
+}
+
+/// Keeps findings, starts again if the nodes don't have the block to start from, and returns what else the user should
+/// know. Findings are kept also if this fails.
+priv fn take_news(mut s: Session, move news: Vec<albatross_light.client.News>) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { Stop }
+{
+    let lines: Vec<str> = []
+    let is_lost = false
+    let stop: Option<Stop> = .None
+    for item in move news {
+        match move item {
+            .Interrupted if stop is .None => stop = .Some(.Interrupted)
+            .Chain(.CheckpointMismatch(hash)) => stop = .Some(.WrongChain(hash))
+            .Found { question, finding } => s.found.push((question, finding))
+            .Doubt(.Start) if s.start != s.trusted => is_lost = true
+            .Doubt(doubt) => lines.push("warning: ${doubt_text(doubt)}")
+            // As long as others help, it doesn't matter.
+            .Unreachable { address, why } if s.client.connected() == 0 =>
+                lines.push("no connection to ${address.name()}: ${end_text(why)}")
+            .Lost { address, why, nodes: 0 } => lines.push("lost ${address.name()}, the last node: ${end_text(why)}")
+            _ => {}
+        }
+    }
+    if stop is .Some(why) { fail why }
+    if is_lost { lines.append_move(start_again(mut s)) }
+    lines
+}
+
+/// Lets the client start from the trusted block again, because the nodes don't have the one that it has started from.
+/// Returns the lines for the user.
+priv fn start_again(mut s: Session) -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = [
+        "the nodes don't have block ${s.start.block_number}, which the last run got to"
+        "starting again from block ${s.trusted.block_number}"
+    ]
+    s.start = s.trusted
+    for place in mut s.saved { forget(mut place, s.start.block_number) }
+    s.client.restart(.Some(s.start))
+    lines
+}
+
+/// What the user was told about the client's progress.
+@derive(Copy)
+priv struct Report {
+    /// When to tell what keeps the client from being up to date, if it isn't by then.
+    due: u64
+    /// What was told last, and while the client was catching up, how far it was.
+    last: Option<(albatross_light.sync.Status, u32)> = .None
+}
+
+/// What to say about the client's progress now, if anything: that it is up to date, once, and what keeps it if that
+/// takes long. `from` is the number of the block that the client starts from, and has to fetch first.
+priv fn report_line(
+    mut r: Report, status: albatross_light.sync.Status, chain: albatross_light.chain.Blockchain, from: u32, now: u64,
+) -> Option<str> {
+    if status != .Synced && now < r.due { return .None }
+    r.due = now + GRACE
+    let number = chain.head().block_number()
+    let current = (status, if status == .Syncing { number } else { 0 })
+    if r.last == .Some(current) { return .None }
+    r.last = .Some(current)
+    let head = head_text(chain)
+    .Some(match status {
+        .Synced => "synced: $head",
+        .Connecting => "still waiting for nodes",
+        .Syncing if number < from => "still catching up",
+        .Syncing => "still catching up: $head",
+        .Waiting => "too few nodes agree to be sure: $head",
+        // Either the chain stands still, or the clock is wrong.
+        .Stalled => "the latest block is more than a minute old by the clock of this computer: $head",
+    })
+}

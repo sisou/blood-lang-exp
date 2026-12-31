@@ -56,31 +56,6 @@ priv const REST: u64 = 2 * SECOND
 /// After this time without another one, strikes are forgotten.
 priv const FORGIVEN: u64 = 300 * SECOND
 
-/// The time in which nodes count how often they are asked, see `network-interface/src/request/mod.rs`.
-priv const SPAN: u64 = 10 * SECOND
-
-/// Limits how often something happens: so many times at once, or spread over `SPAN`.
-@derive(Copy)
-priv struct Budget {
-    /// What each time costs. The currency is time.
-    cost: u64
-    /// What is left, up to `SPAN`.
-    saved: u64
-    /// When `saved` was right.
-    at: u64
-}
-
-priv fn new_budget(most: u64, now: u64) -> Budget { Budget { cost: SPAN / most, saved: SPAN, at: now } }
-
-/// Whether it may happen now, and if so, it does.
-priv fn spend(mut b: Budget, now: u64) -> bool {
-    b.saved = std.num.min(SPAN, b.saved.saturating_add(now - b.at))
-    b.at = now
-    if b.saved < b.cost { return false }
-    b.saved -= b.cost
-    true
-}
-
 /// A peer, its claims and its record.
 priv struct Peer {
     id: u64
@@ -109,20 +84,23 @@ priv struct Peer {
     /// Whether the last blocks that it was asked for were good.
     proven: bool
     /// At most four fifths of what nodes allow, see `consensus/src/messages/mod.rs`.
-    heads: Budget
-    epoch_lists: Budget
-    elections: Budget
-    fills: Budget
+    heads: albatross_light.messages.Budget
+    epoch_lists: albatross_light.messages.Budget
+    elections: albatross_light.messages.Budget
+    fills: albatross_light.messages.Budget
     /// Blocks that it announced. Upstream takes as many.
-    announced: Budget
+    announced: albatross_light.messages.Budget
 }
 
 priv fn new_peer(id: u64, now: u64) -> Peer {
     Peer {
         id, tip: .None, next: [], epochs: [], first_epoch: 0, open: [], head_asked: .None, agrees: .None
         behind_since: .None, last_used: 0, strikes: 0, struck: now, rest_until: now, proven: false
-        heads: new_budget(40, now), epoch_lists: new_budget(15, now), elections: new_budget(150, now)
-        fills: new_budget(150, now), announced: new_budget(20, now)
+        heads: albatross_light.messages.Budget.new(40, now)
+        epoch_lists: albatross_light.messages.Budget.new(15, now)
+        elections: albatross_light.messages.Budget.new(150, now)
+        fills: albatross_light.messages.Budget.new(150, now)
+        announced: albatross_light.messages.Budget.new(20, now)
     }
 }
 

@@ -6,110 +6,11 @@ namespace albatross_light.cli
 priv struct Follow {
     @cli.Command(positional: true, default: "main", help: "The network")
     network: Network
-    // Trust comes from the signatures of the validators, not from who a node is.
-    @cli.Command(
-        value_name: "ADDRESS"
-        help: "Call this node first instead of the built-in ones; can be repeated. A peer id at its end isn't checked"
-    )
-    node: Vec<str>
-    @cli.Command(value_name: "FILE", help: "The first block of the chain, an election block, for a network of your own")
-    genesis: Option<std.path.OsPath>
-    @cli.Command(value_name: "FILE", help: "Trust the certificates in this PEM file instead of the system's")
-    roots: Option<std.path.OsPath>
-    @cli.Command(help: "Start from the first known block again, not from where the client got the last time")
-    fresh: bool
+    reach: Reach
     @cli.Command(help: "Stop as soon as the client is up to date")
     once: bool
     @cli.Command(help: "Show only blocks that are final")
     quiet: bool
-}
-
-/// What the client starts with.
-priv struct Start {
-    chain: albatross_light.chain.Blockchain
-    /// The election block to start from. It is trusted, whether the chain has it already or not.
-    trusted: albatross_light.block.Checkpoint
-    /// A later one that this program has found in an earlier run, to start from instead.
-    found: Option<albatross_light.block.Checkpoint>
-    nodes: Vec<albatross_light.transport.Address>
-    roots: tls.TrustStore
-    /// Where to keep the last election block for the next run: one place or none. An element of a `Vec` can be changed
-    /// in place, unlike the value in an `Option`.
-    saved: Vec<Saved>
-}
-
-priv fn prepare(plan: Follow) -> Start
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, std.sys.Env }
-    fails { Unusable }
-{
-    let network = network_id(plan.network)
-    let anchor = albatross_light.block.election_checkpoint(network)
-    let chain = match plan.genesis {
-        .Some(path) => {
-            let file = cli.RawOperand { path: path.clone() }
-            let block = read_block(read_input(file)?) catch {
-                Unusable { reason } => fail Unusable { reason: "${title(file)}: $reason" }
-            }
-            let policy = albatross_light.block.Policy.for_network(network)
-            let .Macro(genesis) = move block else { fail Unusable { reason: "${title(file)}: not an election block" } }
-            anchor = .None
-            albatross_light.chain.Blockchain.with_genesis(network, policy, move genesis)
-        }
-        .None => albatross_light.chain.Blockchain.new(network),
-    }
-    let .Some(chain) = move chain else {
-        fail Unusable { reason: "no chain of ${network.name()} can start from this block" }
-    }
-    let trusted = anchor ?? albatross_light.block.Checkpoint {
-        block_number: chain.head().block_number(), hash: chain.head().hash()
-    }
-    let saved: Vec<Saved> = match move place_for(network, chain.policy(), trusted) {
-        .Some(place) => [place],
-        .None => [],
-    }
-    let found: Option<albatross_light.block.Checkpoint> = .None
-    for place in mut saved {
-        place.is_doubtful = plan.fresh
-        if plan.fresh { continue }
-        found = read_saved(place) catch {
-            Unusable { reason } => {
-                // It is only there to save time.
-                complain("starting from the first known block: $reason")
-                Option<albatross_light.block.Checkpoint>.None
-            }
-        }
-        if found is .Some(block) && block.block_number <= trusted.block_number { found = .None }
-        if found is .Some(block) { place.number = block.block_number }
-    }
-    let nodes = albatross_light.client.seeds(network)
-    if !plan.node.is_empty() { nodes = [] }
-    for text in plan.node {
-        nodes.push(albatross_light.transport.Address.parse(text) catch {
-            _ => fail Unusable { reason: "$text: not an address like /dns4/seed.example.com/tcp/443/wss" }
-        })
-    }
-    if nodes.is_empty() {
-        fail Unusable { reason: "no nodes of ${network.name()} are known: name some with --node" }
-    }
-    let roots = match plan.roots {
-        .Some(path) => {
-            let file = cli.RawOperand { path: path.clone() }
-            let pem = read_input(file) catch {
-                Unusable { reason } => fail Unusable { reason: "${title(file)}: $reason" }
-            }
-            let roots = tls.TrustStore.from_pem(pem) catch {
-                error => fail Unusable { reason: "${title(file)}: no certificates: ${tls_text(error)}" }
-            }
-            if roots.len() == 0 { fail Unusable { reason: "${title(file)}: no certificates" } }
-            roots
-        }
-        .None => tls.TrustStore.system() catch {
-            error => fail Unusable {
-                reason: "the certificates of this system can't be read, name others with --roots: ${tls_text(error)}"
-            }
-        },
-    }
-    Start { chain, trusted, found, nodes, roots, saved }
 }
 
 /// Follows the chain of a network until the user ends it. Returns the exit status.
@@ -117,70 +18,58 @@ priv fn follow(plan: Follow) -> u8
     needs { System }
     fails { std.sys.IoError }
 {
-    let start = prepare(plan) catch {
+    let start = prepare(plan.network, plan.reach) catch {
         Unusable { reason } => {
             complain(reason)
             return 1
         }
     }
-    let Start { chain, trusted, found, nodes, roots, saved } = move start
-    let first = found ?? trusted
-    say("${network_id(plan.network).name()} from block ${first.block_number}, ${counted(nodes.len(), "known node")}")?
-    let client = albatross_light.client.Client.open(move chain, .Some(first), nodes, move roots)?
-    defer client.close()
-    let status = watch(mut client, plan, first, trusted, mut saved) catch {
+    let first = start.found ?? start.trusted
+    let nodes = counted(start.nodes.len(), "known node")
+    say("${network_id(plan.network).name()} from block ${first.block_number}, $nodes")?
+    let session = open_session(move start)?
+    let status = watch(mut session, plan) catch {
         std.sys.IoError { kind, .. } => {
             complain("cannot go on: ${kind.message()}")
             1
         }
     }
-    // The answer of a name server that nobody needs any more can take half a minute.
-    if client.disconnect() { std.sys.Process.exit(status) }
-    status
+    close_session(move session, status)
 }
 
-/// Tells what the client does until it's time to stop. It starts from the block `start`, or if that turns out to be
-/// no good, from the block `trusted`. Returns the exit status.
-priv fn watch(
-    mut client: albatross_light.client.Client, plan: Follow, move start: albatross_light.block.Checkpoint,
-    trusted: albatross_light.block.Checkpoint, mut saved: Vec<Saved>,
-) -> u8
+/// Tells what the client does until it's time to stop. Returns the exit status.
+priv fn watch(mut s: Session, plan: Follow) -> u8
     needs { std.sys.Stdio, std.sys.Fs, albatross_light.transport.Services }
     fails { std.sys.IoError }
 {
-    let log = Log { quiet: plan.quiet, from: start.block_number }
-    // Whether the nodes don't have this block.
-    let is_lost = false
+    let log = Log { quiet: plan.quiet, from: s.start.block_number }
     let news: Vec<albatross_light.client.News> = []
     loop {
-        client.poll(mut news, .None)?
+        s.client.poll(mut news, .None)?
+        // Whether the nodes don't have the block that the client has started from.
+        let is_lost = false
         for item in news {
             match item {
                 .Interrupted => {
-                    write_down(mut saved, client.chain(), false, std.u64.MAX)
-                    say("stopped at ${head_text(client.chain())}")?
+                    write_down(mut s.saved, s.client.chain(), false, std.u64.MAX)
+                    say("stopped at ${head_text(s.client.chain())}")?
                     return if plan.once { 1 } else { 0 }
                 }
                 .Chain(.CheckpointMismatch(hash)) => {
-                    complain("the chain has an election block that isn't the one this program knows: ${hash.to_hex()}")
+                    end_early(mut s, .WrongChain(hash))
                     return 1
                 }
-                .Doubt(.Start) if start != trusted => is_lost = true
-                _ => for line in news_lines(mut log, item, client.chain()) { say(line)? }
+                .Doubt(.Start) if s.start != s.trusted => is_lost = true
+                _ => for line in news_lines(mut log, item, s.client.chain()) { say(line)? }
             }
         }
-        if is_lost && start != trusted {
-            is_lost = false
-            say("the nodes don't have block ${start.block_number}, which the last run got to")?
-            say("starting again from block ${trusted.block_number}")?
-            start = trusted
-            log.from = start.block_number
-            for place in mut saved { forget(mut place, start.block_number) }
-            client.restart(.Some(start))
+        if is_lost {
+            for line in start_again(mut s) { say(line)? }
+            log.from = s.start.block_number
         }
         let now = std.sys.Clock.now()
-        for line in status_lines(mut log, client.status(), client.chain(), now) { say(line)? }
-        write_down(mut saved, client.chain(), !(log.last is .Connecting | .Syncing), now)
+        for line in status_lines(mut log, s.client.status(), s.client.chain(), now) { say(line)? }
+        write_down(mut s.saved, s.client.chain(), !(log.last is .Connecting | .Syncing), now)
         if plan.once && log.last == .Synced { return 0 }
     }
 }
@@ -236,7 +125,7 @@ priv fn news_lines(
         .Lost { address, why, nodes } => ["lost ${address.name()}, ${counted(nodes, "node")} left: ${end_text(why)}"],
         .Unreachable { address, why } => ["no connection to ${address.name()}: ${end_text(why)}"],
         .Doubt(doubt) => ["warning: ${doubt_text(doubt)}"],
-        .Interrupted => [],
+        .Interrupted | .Found { .. } => [],
         .Chain(event) => match event {
             .Fork(proof) => {
                 // There can be any number of blocks, but one line says it all.

@@ -16,7 +16,7 @@ priv fn take_announcement(
     mut s: Sync, i: u64, move block: albatross_light.block.Block, mut actions: Vec<Action>,
 ) {
     let now = s.now
-    if !spend(mut s.peers[i].announced, now) { return }
+    if !s.peers[i].announced.spend(now) { return }
     let claim = Claim { number: block.block_number(), hash: block.hash() }
     if claim.number < macro_number(s) { return }
     if s.chain.contains(claim.hash, true) { return agree(mut s, i, claim.number) }

@@ -1,0 +1,318 @@
+namespace albatross_light.cli
+
+/// The start of a call of `account`.
+priv const ACCOUNT: str = "account unit --genesis genesis.dat"
+
+test "a command that needs the network names what is wrong with its options" {
+    provide { Sandbox } {
+        for (args, complaint) in [
+            ("account unit $ALICE", "no nodes of UnitAlbatross are known: name some with --node")
+            ("account test $ALICE --node localhost:8443",
+                "localhost:8443: not an address like /dns4/seed.example.com/tcp/443/wss")
+            ("$ACCOUNT $NODE_1 $ALICE", "genesis.dat: No such file or directory")
+        ] {
+            let ran = run(args.split(" "))?
+            assert ran.status == 1 && ran.out == "" && ran.err == "albatross-light: $complaint\n"
+        }
+    }
+}
+
+test "a command that needs the network tells what keeps it, and ends with Ctrl-C" {
+    provide { Sandbox } {
+        // There is no node.
+        found_accounts(0, 204, 25 * SECOND)?
+        let ran = run("$ACCOUNT $NODE_1 $ALICE".split(" "))?
+        assert ran.status == 1 && ran.out == "" && std.sys.Clock.now() == 25 * SECOND
+        let lines = [line.clone() for line in ran.err.split("\n") if !line.starts_with("no connection to ")]
+        assert lines == [
+            "connecting to unit, catching up ...", "still waiting for nodes", "albatross-light: stopped", ""
+        ]
+        assert ran.err.contains("\nno connection to 127.0.0.1:9001: Connection refused\n")
+    }
+}
+
+test "a command whose progress nobody reads any more still gives its answer" {
+    for (out_until, err_until, status) in [(std.u64.MAX, 0u64, 0u8), (0, std.u64.MAX, 1), (0, 0, 1)] {
+        provide { Sandbox, Attentive, Unread(out_until, err_until) } {
+            found_accounts(1, 204, 100 * SECOND)?
+            let ran = run("$ACCOUNT $NODE_1 $ALICE".split(" "))?
+            assert ran.status == status && ran.out.contains("\nfinal ") == (status == 0)
+            // Whoever stops to read the answer knows why there isn't more of it.
+            assert !ran.err.contains("albatross-light: ")
+        }
+    }
+}
+
+test "the progress is only told if it takes long, and what has been told isn't repeated" {
+    let blocks = provide { std.sys.SystemFs } { albatross_light.testkit.load_blocks("long_chain", 456)? }
+    provide { std.sys.Clock.Test } {
+        let (before, after) = (chain_of(blocks[..1])?, chain_of(blocks[..2])?)
+        let report = Report { due: GRACE }
+        let told: Vec<str> = []
+        for (second, status, is_after) in [
+            (0u64, albatross_light.sync.Status.Connecting, false), (9, .Connecting, false), (10, .Connecting, false)
+            (11, .Connecting, false), (20, .Connecting, false), (29, .Syncing, false), (30, .Syncing, false)
+            (31, .Syncing, true), (40, .Syncing, true), (50, .Syncing, true), (51, .Synced, true), (52, .Synced, true)
+            // A short gap is nothing to worry about.
+            (53, .Waiting, true), (54, .Synced, true), (55, .Waiting, true), (63, .Waiting, true), (64, .Waiting, true)
+            (74, .Waiting, false), (90, .Waiting, true), (91, .Synced, true), (92, .Stalled, true)
+            (101, .Stalled, true), (102, .Synced, true)
+        ] {
+            let chain = if is_after { after } else { before }
+            let line = report_line(mut report, status, chain, 457, second * SECOND)
+            if line is .Some(text) { told.push("$second: $text") }
+        }
+        assert told == [
+            "10: still waiting for nodes"
+            // The client doesn't even have the block that it starts from.
+            "30: still catching up"
+            "40: still catching up: block 457 in epoch 3"
+            "51: synced: block 457 in epoch 3"
+            "64: too few nodes agree to be sure: block 457 in epoch 3"
+            "91: synced: block 457 in epoch 3"
+            "101: the latest block is more than a minute old by the clock of this computer: block 457 in epoch 3"
+            "102: synced: block 457 in epoch 3"
+        ]
+    }
+}
+
+test "a command that needs the network goes on from where the last run got to" {
+    provide { Sandbox } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        found_long_network()?
+        // Its node can't say anything about accounts.
+        let args = "$ACCOUNT $NODE_1 $ALICE"
+        let ran = run(args.split(" "))?
+        assert ran.status == 1 && ran.out == "" && ran.err == """
+            connecting to unit, catching up ...
+            synced: block 460 in epoch 3
+            albatross-light: no answer: none of the connected nodes can prove this
+
+            """
+        let text = std.sys.Fs.read_text(SAVED)?
+        assert text.starts_with("{\"election_block\": 456, ")
+
+        // Nobody has this block. The only node seems to be no good until the client starts again.
+        std.sys.write_text(SAVED, "{\"election_block\": 584, \"hash\": \"${"ab".repeat(32)}\"}")?
+        assert run(args.split(" "))?.err.starts_with("""
+            connecting to unit, catching up ...
+            lost 127.0.0.1:9001, the last node: it doesn't have the blocks that it said it had
+            the nodes don't have block 584, which the last run got to
+            starting again from block 200
+            still waiting for nodes
+            synced: block 460 in epoch 3
+
+            """)
+        assert std.sys.Fs.read_text(SAVED)? == text
+    }
+}
+
+test "a session that ends early keeps the last election block, but none of another chain" {
+    for is_wrong in [false, true] {
+        provide { Sandbox } {
+            std.sys.Env.Test.set("HOME", "/home/me")
+            found_long_network()?
+            let s = session_among(1)?
+            defer s.client.close()
+            while s.client.chain().head().block_number() < 460 {
+                let _ = s.client.poll(mut [], .None)?
+            }
+            let hash = s.trusted.hash
+            end_early(mut s, if is_wrong { .WrongChain(hash) } else { .Interrupted })
+            assert std.sys.Fs.exists(SAVED)? == !is_wrong
+            assert std.sys.Stdio.Capture.stderr_text()? == if is_wrong {
+                let problem = "the chain has an election block that isn't the one this program knows"
+                "albatross-light: $problem: ${hash.to_hex()}\n"
+            } else {
+                "albatross-light: stopped\n"
+            }
+        }
+    }
+}
+
+test "while the user thinks about a question, the client goes on" {
+    provide { Sandbox, Keyboard(8 * SECOND) } {
+        found_accounts(1, 204, 100 * SECOND)?
+        let s = session_among(1)?
+        defer s.client.close()
+        catch_up(mut s)?
+        std.sys.Stdio.Capture.clear_stderr()
+        let head = s.client.chain().head().block_number()
+        // The node goes away, but that has to wait.
+        albatross_light.testkit.Town.change { mut w => w.hosts[0].until = 7 * SECOND }
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        assert ask_user(mut s, "Well? ")? == "yes"
+        let now = std.sys.Clock.now()
+        assert now >= 8 * SECOND && now < 8 * SECOND + GLANCE && s.client.chain().head().block_number() > head
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text == "Well? lost 127.0.0.1:9001, the last node: the node ended the connection\n"
+    }
+}
+
+/// Says who has the terminal, as Linux does: the shell, whose process group is 7, or the program, whose group is 42.
+priv fn give_terminal(group: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/self")?
+    std.sys.write_text("/proc/self/stat", "42 (a) b (c) S 7 42 7 34816 $group 4194304 1\n")?
+}
+
+/// Has the program in the background from one time to another.
+priv layer Background(from: u64, to: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64
+        fails { std.sys.IoError }
+    {
+        let count = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        let now = std.sys.Clock.now()
+        give_terminal(if now >= from && now < to { 7 } else { 42 })?
+        count
+    }
+    ..
+}
+
+test "a question waits until the program is in the foreground" {
+    provide { Sandbox, Keyboard(0), Background(0, 5 * SECOND) } {
+        found_accounts(1, 204, 100 * SECOND)?
+        give_terminal(7)?
+        let s = session_among(1)?
+        defer s.client.close()
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        assert ask_user(mut s, "Well? ")? == "yes"
+        assert std.sys.Clock.now() >= 5 * SECOND && std.sys.Clock.now() < 5 * SECOND + 4 * GLANCE
+        assert std.sys.Stdio.Capture.stderr_text()? == """
+            this runs in the background, and has a question once it doesn't
+            synced: block 204 in epoch 1
+            ${"Well? "}
+            """
+    }
+    // Nobody tells, or there is nobody else.
+    for (text, is_front) in [
+        ("", true), ("42 (a) S 7 42 7 34816 42 1", true), ("42 (a) S 7 42 7 0 -1 1", true)
+        ("42 (a) S 7 42 7 34816 7 1", false), ("42 (42 42 42 42 42 42) S 7 42 7 34816 7 1", false)
+    ] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/proc/self")?
+            std.sys.write_text("/proc/self/stat", text)?
+            assert is_in_front() == is_front
+        }
+    }
+    provide { std.sys.MemFs } { assert is_in_front() }
+}
+
+test "nothing is read in the background, and the question is asked again after that" {
+    for end in [7 * SECOND, 4 * SECOND] {
+        provide { Sandbox, Keyboard(3 * SECOND), Background(3 * SECOND, 6 * SECOND) } {
+            found_payments(1, 462, end)?
+            let s = session_among(1)?
+            defer s.client.close()
+            catch_up(mut s)?
+            std.sys.Stdio.Capture.clear_stderr()
+            // At first, this is meant for somebody else.
+            std.sys.Stdio.Capture.feed_text("yes\n")
+            let answer = ask_user(mut s, "Well? ") catch { Stop.Interrupted => "ended", _ => ? }
+            let told = std.sys.Stdio.Capture.stderr_text()?
+            let line = "Well? this runs in the background, and has a question once it doesn't\n"
+            let now = std.sys.Clock.now()
+            if end > 6 * SECOND {
+                assert answer == "yes" && told == "${line}Well? " && now >= 6 * SECOND && now < end
+                assert head_number(s) >= 468
+            } else {
+                assert answer == "ended" && told == line && now == end
+            }
+        }
+    }
+}
+
+/// Stops the program from one time to another, like Ctrl-Z does, but the world goes on. This happens while the program
+/// waits for something, or right before it looks for an answer to its question.
+priv layer Stopped(from: u64, to: u64, is_waiting: bool): std.sys.Poll
+    needs { std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl }
+{
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64
+        fails { std.sys.IoError }
+    {
+        let now = std.sys.Clock.now()
+        if (timeout_ns != .Some(0)) == is_waiting && now >= from && now < to { std.sim.ClockCtrl.set_mono(to) }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "if the program was stopped at a question, it catches up and asks again" {
+    provide { Sandbox, Keyboard(2 * SECOND), Stopped(SECOND, 80 * SECOND, true) } {
+        found_accounts(1, 204, 100 * SECOND)?
+        let s = session_among(1)?
+        defer s.client.close()
+        catch_up(mut s)?
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        assert ask_user(mut s, "Well? ")? == "yes"
+        assert std.sys.Clock.now() >= 80 * SECOND && std.sys.Clock.now() < 81 * SECOND
+        assert s.client.status() == .Synced && std.sys.Stdio.Capture.stderr_text()?.ends_with("Well? ")
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Well? ")
+    }
+}
+
+test "only the last lines wait for the end of a question" {
+    let held: Vec<str> = []
+    for n in 0..MAX_HELD / 2 { hold(mut held, ["$n", "$n again", "$n for the last time"]) }
+    assert held.len() == MAX_HELD && held[MAX_HELD - 3..] == ["9", "9 again", "9 for the last time"]
+}
+
+test "Ctrl-C ends a question" {
+    provide { Sandbox, Keyboard(8 * SECOND) } {
+        found_accounts(1, 204, 5 * SECOND)?
+        let s = session_among(1)?
+        defer s.client.close()
+        catch_up(mut s)?
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        let answer = ask_user(mut s, "Well? ") catch { Stop.Interrupted => "ended", _ => ? }
+        assert answer == "ended"
+        assert std.sys.Clock.now() == 5 * SECOND
+        assert std.sys.Stdio.Capture.stderr_text()? == "Well? \n"
+    }
+}
+
+test "what a session is told goes to the user only if it matters" {
+    provide { Sandbox } {
+        found_accounts(1, 204, 100 * SECOND)?
+        let s = session_among(1)?
+        defer s.client.close()
+        let address = albatross_light.transport.Address { host: "::1", port: 8443, secure: false }
+        let id = albatross_light.testkit.identity(1).id()
+        let hash = s.trusted.hash
+        let cases: Vec<(albatross_light.client.News, str)> = [
+            (.Connected { address: address.clone(), id, nodes: 1 }, "")
+            (.Lost { address: address.clone(), why: .Duplicate, nodes: 1 }, "")
+            (.Lost { address: address.clone(), why: .Duplicate, nodes: 0 },
+                "lost [::1]:8443, the last node: it is connected under another address")
+            (.Unreachable { address: address.clone(), why: .Banned },
+                "no connection to [::1]:8443: it sent false blocks a while ago")
+            (.Doubt(.Start),
+                "warning: the nodes don't have the block that this client starts from: is this the right network?")
+            (.Doubt(.Clock),
+                "warning: the blocks of several nodes seem to be from the future: is the clock of this computer right?")
+            (.Chain(.Extended(hash)), "")
+            (.Found { question: 7, finding: .NotFound(3) }, "")
+        ]
+        for (item, line) in move cases { assert std.text.join(take_news(mut s, [item])?, "\n") == line }
+        assert s.found == [(7, .NotFound(3))]
+        // What comes together with Ctrl-C isn't lost.
+        let both: Vec<albatross_light.client.News> = [.Interrupted, .Found { question: 8, finding: .NotFound(4) }]
+        assert (try take_news(mut s, both)) is .Err(.Interrupted)
+        assert s.found == [(7, .NotFound(3)), (8, .NotFound(4))]
+        // As long as others help, it doesn't matter that one can't be reached.
+        catch_up(mut s)?
+        assert take_news(mut s, [.Unreachable { address, why: .Banned }])?.is_empty()
+        // Each question gets its own findings, the oldest first.
+        s.found.push((8, .NotFound(5)))
+        assert next_finding(mut s, 8)? == .NotFound(4) && next_finding(mut s, 8)? == .NotFound(5)
+        assert next_finding(mut s, 7)? == .NotFound(3) && s.found.is_empty()
+        // The same goes for what comes together with a wrong chain.
+        let all: Vec<albatross_light.client.News> = [
+            .Interrupted, .Chain(.CheckpointMismatch(hash)), .Interrupted
+            .Found { question: 9, finding: .NotFound(6) }
+        ]
+        assert (try take_news(mut s, all)) is .Err(.WrongChain(other)) && other == hash
+        assert s.found == [(9, .NotFound(6))]
+    }
+}

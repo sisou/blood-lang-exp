@@ -1,0 +1,309 @@
+/// Which peer to ask for what, how often, and how long to wait.
+///
+/// Nobody is dropped for bad answers here. Such a node can still be good for the chain, and `albatross_light.sync`
+/// judges that.
+namespace albatross_light.lookup
+
+/// If there is no good answer after this time, or nobody can tell yet whether it's good, another peer is asked as well.
+/// Each time that it passes, one more is asked at once.
+priv const HEDGE: u64 = 3 * SECOND
+/// But no more than so many beside those that are wanted anyway.
+priv const MAX_ASIDE: u64 = 3
+/// How long to wait for an answer, and then as long again until the question can judge it.
+priv const GIVE_UP: u64 = 10 * SECOND
+/// How long a peer isn't asked for something after it said that it was asked too often.
+priv const REST: u64 = 10 * SECOND
+/// If only peers are left that have failed, how long to wait before they are asked again: at first, and at most.
+priv const PAUSE: u64 = 2 * SECOND
+priv const MAX_PAUSE: u64 = 10 * SECOND
+/// So many answers of an errand can wait to be judged. That's one for each of the nodes that a client is connected to.
+priv const MAX_UNDECIDED: u64 = 10
+
+/// Requests that nodes count together, and that a node either answers all or none of.
+@derive(Copy, Eq)
+priv enum Kind { Block, MissingBlocks, Accounts, Receipts, Transactions, Elections, Other }
+
+/// How often a peer is asked in ten seconds. Nodes allow more, see `consensus/src/messages/mod.rs`: this is no more
+/// than four fifths of it, and much less for blocks, as `Sync` asks the same peers for them.
+priv const LIMITS: [(Kind, u64); 7] = [
+    (.Block, 40), (.MissingBlocks, 20), (.Accounts, 40), (.Receipts, 15), (.Transactions, 200), (.Elections, 40),
+    (.Other, 10),
+]
+
+priv fn kind_of(what: albatross_light.messages.Request) -> Kind {
+    match what {
+        .Block(_) | .Body(_) => .Block,
+        .MissingBlocks { .. } => .MissingBlocks,
+        .Accounts(_) => .Accounts,
+        .Receipts { .. } => .Receipts,
+        .Transactions { .. } => .Transactions,
+        .Elections { .. } => .Elections,
+        .Head | .MacroChain { .. } => .Other,
+    }
+}
+
+/// What a peer can be asked of one kind.
+@derive(Copy)
+priv struct Lane {
+    kind: Kind
+    budget: albatross_light.messages.Budget
+    /// Not before this time.
+    rest_until: u64
+    /// Whether it doesn't answer such requests at all.
+    is_closed: bool
+    /// Whether the last such request brought nothing good.
+    is_failing: bool
+}
+
+/// A connected peer.
+priv struct Peer {
+    id: u64
+    services: u32
+    /// Whether it takes transactions at the moment.
+    takes: bool
+    lanes: Vec<Lane>
+    /// Whether its last answer was good.
+    is_proven: bool
+    /// `Courier.uses` when it was last asked.
+    last_used: u64
+    /// When it came.
+    since: u64
+}
+
+/// The place of a peer. `None` if it has left.
+priv fn peer_at(c: Courier, id: u64) -> Option<u64> { c.peers.find_index { p => p.id == id } }
+
+/// Whether a connected peer has come after this time.
+priv fn is_newer(c: Courier, id: u64, at: u64) -> bool { peer_at(c, id) is .Some(i) && c.peers[i].since > at }
+
+/// Adds a peer. It takes no transactions until it says so.
+priv fn enter(mut c: Courier, id: u64, services: u32) {
+    if peer_at(c, id) is .Some(_) { return }
+    let lanes: Vec<Lane> = []
+    for (kind, most) in LIMITS {
+        let budget = albatross_light.messages.Budget.new(most, c.now)
+        lanes.push(Lane { kind, budget, rest_until: 0, is_closed: false, is_failing: false })
+    }
+    c.peers.push(Peer { id, services, takes: false, lanes, is_proven: false, last_used: 0, since: c.now })
+}
+
+/// Forgets a peer. Answers that it has given stay: no proof is worth less because of that.
+priv fn leave(mut c: Courier, id: u64) {
+    c.peers.retain { p => p.id != id }
+    for e in mut c.errands {
+        e.attempts.retain { a => a.peer != id || a.answered_at is .Some(_) }
+        e.good.retain { peer => peer != id }
+        e.failed.retain { peer => peer != id }
+        e.tried.retain { peer => peer != id }
+    }
+    for p in mut c.publications { p.handouts.retain { h => h.peer != id } }
+}
+
+/// Lets time pass. Errands only wait while there is a peer, and not for longer than until the desk wanted to be called:
+/// this computer may have slept.
+priv fn advance(mut c: Courier, now: u64) {
+    if c.had_peers {
+        let passed = std.num.min(now, c.alarm ?? now).saturating_sub(c.now)
+        for e in mut c.errands { e.waited = e.waited.saturating_add(passed) }
+        c.awake = c.awake.saturating_add(passed)
+    }
+    c.had_peers = !c.peers.is_empty()
+    c.now = std.num.max(c.now, now)
+}
+
+/// The place of the errand that this peer has an open request for.
+priv fn open_errand(c: Courier, peer: u64, request: u64) -> Option<u64> {
+    c.errands.find_index { e =>
+        e.attempts.any { a => a.peer == peer && a.request == request && a.answered_at is .None }
+    }
+}
+
+/// Takes in an answer, if somebody waits for it.
+priv fn deliver(mut c: Courier, peer: u64, request: u64, move response: albatross_light.messages.Response) {
+    let .Some(i) = open_errand(c, peer, request) else { return }
+    let now = c.now
+    let undecided = c.errands[i].attempts.filter { a => a.answered_at is .Some(_) }
+    if undecided.len() >= MAX_UNDECIDED {
+        undecided.sort_by { a, b => (a.answered_at ?? 0).cmp(b.answered_at ?? 0) }
+        fail_attempt(mut c, i, undecided[0].peer)
+    }
+    for a in mut c.errands[i].attempts { if a.request == request { a.answered_at = .Some(now) } }
+    c.errands[i].answers.push(Answer { peer, response })
+}
+
+/// Notes that a request has ended without an answer.
+priv fn give_back(mut c: Courier, peer: u64, request: u64, failure: albatross_light.messages.Failure) {
+    let .Some(i) = open_errand(c, peer, request) else { return }
+    if failure != .RateLimited && failure != .Refused { return fail_attempt(mut c, i, peer) }
+    // This tells nothing about the errand, but the peer has had its turn.
+    c.errands[i].attempts.retain { a => a.request != request }
+    if !c.errands[i].tried.contains(peer) { c.errands[i].tried.push(peer) }
+    let kind = kind_of(c.errands[i].order.what)
+    set_failing(mut c, peer, kind, true)
+    let until = c.now.saturating_add(REST)
+    if peer_at(c, peer) is .Some(p) {
+        for lane in mut c.peers[p].lanes {
+            if lane.kind != kind { continue }
+            if failure == .Refused { lane.is_closed = true } else { lane.rest_until = until }
+        }
+    }
+}
+
+/// Notes that a peer hasn't done errand `i`. It isn't asked again as long as others can be asked.
+priv fn fail_attempt(mut c: Courier, i: u64, peer: u64) {
+    c.errands[i].attempts.retain { a => a.peer != peer }
+    c.errands[i].answers.retain { a => a.peer != peer }
+    if peer_at(c, peer) is .Some(_) {
+        if !c.errands[i].failed.contains(peer) { c.errands[i].failed.push(peer) }
+        if !c.errands[i].tried.contains(peer) { c.errands[i].tried.push(peer) }
+    }
+    disprove(mut c, peer, kind_of(c.errands[i].order.what))
+}
+
+/// Others are to be asked before this peer from now on.
+priv fn disprove(mut c: Courier, peer: u64, kind: Kind) {
+    if peer_at(c, peer) is .Some(p) { c.peers[p].is_proven = false }
+    set_failing(mut c, peer, kind, true)
+}
+
+/// Notes whether the last request of this kind to a peer was in vain.
+priv fn set_failing(mut c: Courier, peer: u64, kind: Kind, is_failing: bool) {
+    let .Some(p) = peer_at(c, peer) else { return }
+    for lane in mut c.peers[p].lanes { if lane.kind == kind { lane.is_failing = is_failing } }
+}
+
+/// Gives up what takes too long: answers that haven't come, and those that nobody could judge.
+priv fn give_up_late(mut c: Courier) {
+    for i in 0..c.errands.len() {
+        for a in c.errands[i].attempts.clone() {
+            if c.now - (a.answered_at ?? a.asked_at) < GIVE_UP { continue }
+            if a.answered_at is .None { c.actions.push(.Forget { peer: a.peer, request: a.request }) }
+            fail_attempt(mut c, i, a.peer)
+        }
+    }
+}
+
+/// Whether a peer can do this at all.
+priv fn is_fit(p: Peer, order: Order) -> bool {
+    p.services & order.services == order.services && (order.only.is_empty() || order.only.contains(p.id))
+        && !order.avoid.contains(p.id) && !lane_of(p, kind_of(order.what)).is_closed
+}
+
+priv fn lane_of(p: Peer, kind: Kind) -> view Lane {
+    // There is one for each kind.
+    p.lanes[p.lanes.find_index({ lane => lane.kind == kind }) ?? 0]
+}
+
+/// Whether a peer could be asked, now or a little later.
+priv fn is_candidate(p: Peer, e: Errand) -> bool {
+    is_fit(p, e.order) && !e.good.contains(p.id) && !e.failed.contains(p.id) && !e.attempts.any({ a => a.peer == p.id })
+}
+
+/// Whether another peer should have answered in the meantime.
+priv fn is_late(c: Courier, a: Attempt) -> bool { c.now - a.asked_at >= HEDGE }
+
+/// Whether another peer is to be asked. Those that take too long don't count any more, and those that have come after
+/// this time don't count either.
+priv fn wants_more(c: Courier, e: Errand, at: u64) -> bool {
+    let aside = std.num.min(MAX_ASIDE, e.waited / HEDGE)
+    let busy = e.attempts.count({ a => !is_late(c, a) && !is_newer(c, a.peer, at) })
+    e.served < e.order.wanted && e.served + busy < e.order.wanted + aside
+}
+
+/// From when on a peer can be asked for something of this kind.
+priv fn ready_at(p: Peer, order: Order) -> u64 {
+    let lane = lane_of(p, kind_of(order.what))
+    std.num.max(lane.rest_until, lane.budget.ready_at())
+}
+
+/// The place of the peer to ask next, if one can be asked right now.
+priv fn next_peer(c: Courier, e: Errand) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..c.peers.len() {
+        if !is_candidate(c.peers[i], e) || ready_at(c.peers[i], e.order) > c.now { continue }
+        if best is .None || best is .Some(b) && comes_before(c.peers[i], c.peers[b], e) { best = .Some(i) }
+    }
+    best
+}
+
+/// Whether to ask `p` before `q`: those that were here when the errand was given, then those that the question prefers,
+/// then those that have answered well, and then the one that wasn't asked for the longest time.
+priv fn comes_before(p: Peer, q: Peer, e: Errand) -> bool {
+    let (is_new, other_is_new) = (p.since > e.given_at, q.since > e.given_at)
+    let (a, b) = (e.order.prefer.contains(p.id), e.order.prefer.contains(q.id))
+    is_new.cmp(other_is_new).then(b.cmp(a)).then(q.is_proven.cmp(p.is_proven))
+        .then(p.last_used.cmp(q.last_used)) == .Less
+}
+
+/// Asks as many peers as the errands need, and finds out when to look again.
+priv fn dispatch(mut c: Courier) {
+    for i in 0..c.errands.len() {
+        if c.errands[i].again_at is .Some(at) && at <= c.now {
+            c.errands[i].again_at = .None
+            c.errands[i].failed = []
+        }
+        while wants_more(c, c.errands[i], c.now) && next_peer(c, c.errands[i]) is .Some(p) { ask(mut c, i, p) }
+        // If it still wants more, there is nobody who could be asked right now. Those who have come since the errand
+        // was given don't keep the others from another turn.
+        let is_stuck = wants_more(c, c.errands[i], c.errands[i].given_at) && !c.errands[i].failed.is_empty()
+        if is_stuck && c.errands[i].again_at is .None {
+            let pause = c.errands[i].pause
+            c.errands[i].again_at = .Some(c.now.saturating_add(pause))
+            c.errands[i].pause = std.num.min(2 * pause, MAX_PAUSE)
+        }
+        set_alarm(mut c, i)
+    }
+}
+
+/// Asks the peer at this place to do errand `i`.
+priv fn ask(mut c: Courier, i: u64, place: u64) {
+    let now = c.now
+    let what = c.errands[i].order.what.clone()
+    let kind = kind_of(what)
+    for lane in mut c.peers[place].lanes {
+        // `ready_at` has made sure that there is enough.
+        if lane.kind == kind { let _ = lane.budget.spend(now) }
+    }
+    c.uses += 1
+    c.peers[place].last_used = c.uses
+    let (peer, request) = (c.peers[place].id, c.last_request + 1)
+    c.last_request = request
+    c.errands[i].attempts.push(Attempt { peer, request, asked_at: now, answered_at: .None })
+    c.errands[i].was_sent = true
+    c.actions.push(.Ask { peer, request, what })
+}
+
+/// Has the desk called when there is something to do for errand `i`.
+priv fn set_alarm(mut c: Courier, i: u64) {
+    let times: Vec<u64> = []
+    let e = c.errands[i]
+    for a in e.attempts {
+        times.push(a.asked_at.saturating_add(HEDGE))
+        times.push((a.answered_at ?? a.asked_at).saturating_add(GIVE_UP))
+    }
+    if e.served < e.order.wanted && e.waited < MAX_ASIDE * HEDGE && c.peers.any({ p => is_candidate(p, e) }) {
+        times.push(c.now.saturating_add(HEDGE - e.waited % HEDGE))
+    }
+    if e.again_at is .Some(at) { times.push(at) }
+    if wants_more(c, e, c.now) {
+        for p in c.peers {
+            if is_candidate(p, e) { times.push(ready_at(p, e.order)) }
+        }
+    }
+    if e.served == 0 && !c.peers.is_empty() { times.push(c.now.saturating_add(PATIENCE.saturating_sub(e.waited))) }
+    for at in times { wake_at(mut c, at) }
+}
+
+/// The service bits of an errand that another peer could do, and that no connected one does, or 0. That a peer offers
+/// something is no more than a promise.
+priv fn lacking(c: Courier) -> u32 {
+    let open = c.errands.find_index { e => e.order.only.is_empty() && !c.peers.any({ p => can_be_relied_on(c, p, e) }) }
+    if open is .Some(i) { c.errands[i].order.services } else { 0 }
+}
+
+/// Whether a peer does an errand, or may well do it.
+priv fn can_be_relied_on(c: Courier, p: Peer, e: Errand) -> bool {
+    if !is_fit(p, e.order) { return false }
+    let is_late = e.attempts.any { a => a.peer == p.id && is_late(c, a) }
+    e.good.contains(p.id) || !is_late && !lane_of(p, kind_of(e.order.what)).is_failing
+}

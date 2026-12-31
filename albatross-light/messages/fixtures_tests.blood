@@ -120,6 +120,34 @@ test "answers are read like upstream does" {
     }
 }
 
+/// The largest block that there can be, as bytes: an election block with a validator for each slot, all of whom have
+/// signed it. It's made of another one. `extra` is how many bytes of extra data it has, of which 32 are allowed.
+priv fn largest_block(election: albatross_light.block.Block, extra: u64) -> Vec<u8>
+    fails { std.NotFound, std.Malformed }
+{
+    let .Some(block) = election.as_macro() else { fail std.NotFound {} }
+    let .Some(validators) = block.header().elected() else { fail std.NotFound {} }
+    let header = block.header().to_owned()
+    header.version = std.u16.MAX
+    header.block_number = std.u32.MAX
+    header.round = std.u32.MAX
+    header.timestamp = std.u64.MAX
+    // One for each power of two of the number of epochs.
+    header.interlink = .Some(Vec.filled(32, block.hash()))
+    header.extra_data = Vec.filled(extra, 1u8)
+    header.history_root = albatross_light.testkit.unhex_32(REWARD_LEAF)?
+    let few = albatross_light.block.Block.Macro(albatross_light.block.MacroBlock.new(header, .None, .None)).encode()
+    let old: Vec<u8> = []
+    for v in validators.view_of() { push_validator(mut old, v, v.first_slot, v.end_slot) }
+    let bytes = few[..std.bytes.find(few, 0, few.len(), old) - 1].to_vec()
+    albatross_light.block.push_varint(mut bytes, 512)
+    for slot in 0u16..512 { push_validator(mut bytes, validators.view_of()[0], slot, slot + 1) }
+    // Any set of slots, no body, and the round and the signature.
+    let set = "08 ${"ffffffffffffffffff01".repeat(8)}"
+    bytes.push_bytes(unhex("$set 00 01 ffffffff0f ${"01".repeat(95)} $set")?)
+    bytes
+}
+
 test "the largest answer is within the limit" {
     provide { std.sys.SystemFs } {
         let raw = albatross_light.testkit.load("messages.json")?
@@ -127,34 +155,42 @@ test "the largest answer is within the limit" {
         let gossip = std.json.Cursor.new(raw).field("gossip")?
         let election = bytes_of(gossip.index(3)?.field("block")?, "bytes")?
         let skip = bytes_of(gossip.index(1)?.field("block")?, "bytes")?
-        let block = albatross_light.block.Block.decode(election)?
-        let .Some(m) = block.as_macro() else {
-            assert false
-            return
-        }
-        let .Some(validators) = m.header().validators else {
-            assert false
-            return
-        }
-        let old: Vec<u8> = []
-        for v in validators.view_of() { push_validator(mut old, v, v.first_slot, v.end_slot) }
-        let start = std.bytes.find(election, 0, election.len(), old)
-
-        // One validator for each slot, instead of three.
+        let block = largest_block(albatross_light.block.Block.decode(election)?, 32)?
         let answer: Vec<u8> = [0, 0, 60]
-        answer.push_bytes(election[..start - 1])
-        albatross_light.block.push_varint(mut answer, 512)
-        for slot in 0u16..512 { push_validator(mut answer, validators.view_of()[0], slot, slot + 1) }
-        answer.push_bytes(election[start + old.len()..])
-        let largest = answer.len() - 3
+        answer.push_bytes(block)
         for _ in 0..59 { answer.push_bytes(skip) }
         let request = sample_requests()?[3].clone()
         assert answer.len() > 200_000 && answer.len() < request.max_answer()
         assert Response.decode(answer, request)? is .MissingBlocks(blocks) && blocks.len() == 60
 
         // The same block with a proof for a transaction that fills a whole body, and as many blocks as can link two.
-        assert largest + 64 * 32 + 100_000 < sample_requests()?[7].max_answer()
-        assert 32 * largest < sample_requests()?[8].max_answer()
+        assert block.len() + 64 * 32 + 100_000 < sample_requests()?[7].max_answer()
+        assert 32 * block.len() < sample_requests()?[8].max_answer()
+    }
+}
+
+test "no block in an answer can be much longer than the largest one that there is" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("messages.json")?
+        let gossip = std.json.Cursor.new(raw).field("gossip")?
+        let election = albatross_light.block.Block.decode(bytes_of(gossip.index(3)?.field("block")?, "bytes")?)?
+        let requests = sample_requests()?
+        // Up to the limit there can be more extra data than allowed, whose length takes two more bytes then.
+        let spare = MAX_BLOCK - largest_block(election, 32)?.len()
+        assert spare > 20_000 && largest_block(election, 30 + spare)?.len() == MAX_BLOCK
+        for (extra, is_read) in [(32u64, true), (30 + spare, true), (32 + spare, false), (150_000, false)] {
+            let block = largest_block(election, extra)?
+            // Where there can only be macro blocks, none says that it is one, so they are a byte shorter.
+            let cases: Vec<(u64, Vec<u8>, [u8])> = [
+                (2, unhex("00 00")?, block), (3, unhex("00 00 01")?, block)
+                (7, unhex("00 00 01 00 01 00 01 $REWARD")?, block), (8, unhex("00 00 01")?, block[1..])
+            ]
+            for (kind, answer, bytes) in move cases {
+                answer.push_bytes(bytes)
+                let result = try Response.decode(answer, requests[kind])
+                assert if is_read { result.is_ok() } else { result is .Err(.Garbled) }
+            }
+        }
     }
 }
 

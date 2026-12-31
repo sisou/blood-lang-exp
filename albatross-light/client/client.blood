@@ -1,5 +1,5 @@
 /// The loop that ties it all together: it moves bytes between the transport and the peers, does what
-/// `Sync` wants, and keeps up the number of connections.
+/// `Sync` and the desk for questions want, and keeps up the number of connections.
 namespace albatross_light.client
 
 /// How many nodes the client wants to be connected to.
@@ -41,6 +41,9 @@ pub enum News {
     Chain(albatross_light.chain.Event)
     /// The blocks of several nodes were refused for the same reason. The fault may be ours.
     Doubt(albatross_light.sync.Doubt)
+    /// There is something to say about a question. After the last finding, the question doesn't exist any more, see
+    /// `albatross_light.lookup.Finding.is_last`.
+    Found { question: u64, finding: albatross_light.lookup.Finding }
     /// The user pressed Ctrl-C, or the program was asked to end.
     Interrupted
 }
@@ -65,6 +68,7 @@ priv struct Link {
 pub struct Client {
     priv transport: albatross_light.transport.Transport
     priv sync: albatross_light.sync.Sync
+    priv desk: albatross_light.lookup.Desk
     priv book: Book
     priv links: Vec<Link>
     /// Nodes of other networks have another one, and refuse to talk.
@@ -87,14 +91,64 @@ pub fn Client.open(
     for byte in seed[..8] { random = random << 8 | byte.to_u64() }
     let transport = albatross_light.transport.Transport.open(move roots)?
     Client {
-        transport, sync: albatross_light.sync.Sync.new(move chain, anchor, now), book: Book.new(nodes, random)
-        links: [], genesis, next_tick: now
+        transport, sync: albatross_light.sync.Sync.new(move chain, anchor, now), desk: albatross_light.lookup.Desk.new()
+        book: Book.new(nodes, random), links: [], genesis, next_tick: now
     }
 }
 
 /// Starts from another election block than `open` was told, or from the chain's first block. Of use if no node has the
 /// one from before: see `Doubt.Start`.
 pub fn Client.restart(mut c: Client, anchor: Option<albatross_light.block.Checkpoint>) { c.sync.restart(anchor) }
+
+/// Asks what these addresses own, and what is staked in their name. There can be 1 to
+/// `albatross_light.lookup.MAX_ADDRESSES`, but not the staking contract. Returns the number of the question, which its
+/// news carry.
+///
+/// What nodes prove can only be judged by a client that is up to date, so the first question has to wait until `status`
+/// is `Synced`.
+///
+/// The nodes that are asked learn that somebody at this computer's address is interested in these addresses.
+pub fn Client.ask_accounts(mut c: Client, addresses: Vec<albatross_light.account.Address>) -> u64
+    requires addresses.len() > 0 && addresses.len() <= albatross_light.lookup.MAX_ADDRESSES
+{
+    c.desk.ask_accounts(addresses)
+}
+
+/// Asks what has happened to an address: the last `count` things that nodes know of, which can be 1 to
+/// `albatross_light.lookup.MAX_ENTRIES`. Returns the number of the question. For when to ask and who learns of it, see
+/// `ask_accounts`.
+pub fn Client.ask_history(mut c: Client, address: albatross_light.account.Address, count: u64) -> u64
+    requires count > 0 && count <= albatross_light.lookup.MAX_ENTRIES
+{
+    c.desk.ask_history(address, count)
+}
+
+/// Asks for the transaction with this hash. Returns the number of the question. For when to ask and who learns of it,
+/// see `ask_accounts`.
+pub fn Client.ask_transaction(mut c: Client, hash: albatross_light.transaction.TransactionHash) -> u64 {
+    c.desk.ask_transaction(hash)
+}
+
+/// Hands a payment to nodes until it is in the chain, and finds out what becomes of it. `head` is the number of the
+/// last block of `chain` when it was signed. Nobody else may have the payment yet. Returns the number of the question.
+///
+/// Whatever happens to the client later, the payment can get into the chain until the last block that can have it, see
+/// `albatross_light.transaction.last_block`. To pay the same once more is another payment, so that has to wait until
+/// this question has ended.
+///
+/// The nodes that get the payment learn that it comes from this computer's address.
+pub fn Client.pay(mut c: Client, move signed: albatross_light.transaction.Signed, head: u32) -> u64 {
+    c.desk.pay(signed, head)
+}
+
+/// Ends a question before its last finding. There will be no news of it any more, and no node is asked for it. A
+/// payment that nodes have got can still get into the chain.
+pub fn Client.forget_question(mut c: Client, question: u64) needs { std.sys.Clock } {
+    let actions: Vec<albatross_light.lookup.Action> = []
+    c.desk.close(question, mut actions)
+    let news: Vec<News> = []
+    serve(mut c, move actions, mut news)
+}
 
 /// Bytes nobody can predict.
 priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { std.sys.IoError } {
@@ -136,6 +190,7 @@ pub fn Client.poll(mut c: Client, mut news: Vec<News>, until: Option<u64>)
 {
     news.clear()
     c.book.is_short = c.connected() < ENOUGH || c.sync.is_stuck()
+    c.book.lacks = c.desk.lacks()
     c.connect()
     c.flush()?
     let events: Vec<albatross_light.transport.Event> = []
@@ -147,10 +202,13 @@ pub fn Client.poll(mut c: Client, mut news: Vec<News>, until: Option<u64>)
         c.sync.step(std.sys.Clock.now(), mut actions)
         c.perform(move actions, mut news)?
     }
+    c.look(mut news)
 }
 
 /// Says goodbye to all nodes. Returns whether `close` would have to wait for lookups of names.
-pub fn Client.disconnect(mut c: Client) -> bool needs { albatross_light.transport.Services } { c.transport.disconnect() }
+pub fn Client.disconnect(mut c: Client) -> bool needs { albatross_light.transport.Services } {
+    c.transport.disconnect()
+}
 
 /// Says goodbye to all nodes, and gives everything back.
 pub fn Client.close(move c: Client) needs { albatross_light.transport.Services } {
@@ -165,8 +223,8 @@ priv fn Client.wake_at(c: Client, until: Option<u64>) -> u64 {
     for link in c.links {
         if !link.peer.is_empty() { at = std.num.min(at, link.peer[0].deadline()) }
     }
-    if c.links.len() < WANTED { at = std.num.min(at, c.book.next().unwrap_or(std.u64.MAX)) }
-    at
+    at = std.num.min(at, c.desk.next().unwrap_or(std.u64.MAX))
+    std.num.min(at, c.book.next().unwrap_or(std.u64.MAX))
 }
 
 /// Starts new connections if there are too few.
@@ -239,6 +297,13 @@ priv fn Client.on_time(mut c: Client, mut news: Vec<News>)
     c.perform(move actions, mut news)?
 }
 
+/// Lets the desk look at what has changed.
+priv fn Client.look(mut c: Client, mut news: Vec<News>) needs { std.sys.Clock } {
+    let actions: Vec<albatross_light.lookup.Action> = []
+    c.desk.look(c.sync.chain(), std.sys.Clock.now(), mut actions)
+    serve(mut c, move actions, mut news)
+}
+
 /// Deals with what a node said.
 priv fn Client.on_peer(mut c: Client, id: u64, move events: Vec<albatross_light.peer.Event>, mut news: Vec<News>)
     needs { albatross_light.transport.Services }
@@ -246,9 +311,10 @@ priv fn Client.on_peer(mut c: Client, id: u64, move events: Vec<albatross_light.
 {
     let now = std.sys.Clock.now()
     let actions: Vec<albatross_light.sync.Action> = []
+    let wishes: Vec<albatross_light.lookup.Action> = []
     for event in move events {
         match move event {
-            .Joined { id: peer, .. } => {
+            .Joined { id: peer, services } => {
                 let .Some(i) = c.find(id) else { return }
                 if c.book.is_banned(peer, now) {
                     c.end(id, .Banned, mut news)?
@@ -261,23 +327,37 @@ priv fn Client.on_peer(mut c: Client, id: u64, move events: Vec<albatross_light.
                     }
                 }
                 c.links[i].joined_at = .Some(now)
-                c.book.joined(c.links[i].place)
+                c.book.joined(c.links[i].place, services)
                 news.push(.Connected { address: c.links[i].address.clone(), id: peer, nodes: c.connected() })
                 c.sync.joined(id, now, mut actions)
+                c.desk.joined(id, services)
             }
             .Announced(block) => c.sync.announced(id, move block, now, mut actions)
-            .Answered { request, response } => c.sync.answered(id, request, move response, now, mut actions)
-            .Failed { request, failure } => c.sync.failed(id, request, failure, now, mut actions)
+            .Answered { request, response } => {
+                if albatross_light.lookup.is_ours(request) {
+                    c.desk.answered(id, request, move response, c.sync.chain(), now, mut wishes)
+                } else {
+                    c.sync.answered(id, request, move response, now, mut actions)
+                }
+            }
+            .Failed { request, failure } => {
+                if albatross_light.lookup.is_ours(request) {
+                    c.desk.failed(id, request, failure, c.sync.chain(), now, mut wishes)
+                } else {
+                    c.sync.failed(id, request, failure, now, mut actions)
+                }
+            }
             .Contacts(contacts) => {
                 let .Some(i) = c.find(id) else { return }
                 let teller = c.links[i].place
                 for contact in contacts {
-                    for address in contact.addresses { c.book.learn(address, teller, now) }
+                    for address in contact.addresses { c.book.learn(address, contact.services, teller, now) }
                 }
             }
-            .Takes(_) => {}
+            .Takes(takes) => c.desk.takes(id, takes)
         }
     }
+    serve(mut c, move wishes, mut news)
     c.perform(move actions, mut news)?
 }
 
@@ -305,6 +385,28 @@ priv fn Client.perform(mut c: Client, move actions: Vec<albatross_light.sync.Act
     }
 }
 
+/// Does what the desk wants.
+priv fn serve(mut c: Client, move actions: Vec<albatross_light.lookup.Action>, mut news: Vec<News>)
+    needs { std.sys.Clock }
+{
+    let now = std.sys.Clock.now()
+    for action in move actions {
+        match move action {
+            .Ask { peer, request, what } => {
+                if c.find(peer) is .Some(i) { c.links[i].peer[0].ask(request, what, now) }
+            }
+            .Forget { peer, request } => {
+                if c.find(peer) is .Some(i) { c.links[i].peer[0].forget(request) }
+            }
+            .Publish { peer, question, bytes } => {
+                let was_sent = c.find(peer) is .Some(i) && c.links[i].peer[0].publish(bytes)
+                c.desk.published(question, peer, was_sent)
+            }
+            .Tell { question, finding } => news.push(.Found { question, finding })
+        }
+    }
+}
+
 /// Forgets a connection, and ends it if it still stands.
 priv fn Client.end(mut c: Client, id: u64, move why: End, mut news: Vec<News>)
     needs { albatross_light.transport.Services }
@@ -314,6 +416,7 @@ priv fn Client.end(mut c: Client, id: u64, move why: End, mut news: Vec<News>)
     c.transport.close(id)?
     let link = c.links.swap_remove(i) catch { NotFound {} => return }
     for peer in mut link.peer { peer.wipe() }
+    c.desk.left(id)
     let now = std.sys.Clock.now()
     let lasted = now - link.joined_at.unwrap_or(now)
     let how: Ending = match why {

@@ -1,0 +1,36 @@
+/// How often nodes can be asked.
+namespace albatross_light.messages
+
+/// The time in which nodes count how often they are asked, in nanoseconds. See `network-interface/src/request/mod.rs`.
+priv const SPAN: u64 = 10_000_000_000
+
+/// Limits how often something happens: so many times at once, or spread over ten seconds. The most that nodes allow of
+/// each kind of request is in `consensus/src/messages/mod.rs`.
+///
+/// Times are nanoseconds of a clock that only goes forward; if it goes back, it counts as standing still.
+@derive(Copy)
+pub struct Budget {
+    /// What each time costs. The currency is time.
+    priv cost: u64
+    /// What is left, up to `SPAN`.
+    priv saved: u64
+    /// When `saved` was right.
+    priv at: u64
+}
+
+/// A budget for `most` times in ten seconds, of which nothing is spent yet.
+pub fn Budget.new(most: u64, now: u64) -> Budget requires most > 0 {
+    Budget { cost: SPAN / most, saved: SPAN, at: now }
+}
+
+/// Whether it may happen now, and if so, it does.
+pub fn Budget.spend(mut b: Budget, now: u64) -> bool {
+    b.saved = std.num.min(SPAN, b.saved.saturating_add(now.saturating_sub(b.at)))
+    b.at = std.num.max(b.at, now)
+    if b.saved < b.cost { return false }
+    b.saved -= b.cost
+    true
+}
+
+/// From when on it may happen again. This can be in the past.
+pub fn Budget.ready_at(b: Budget) -> u64 { b.at.saturating_add(b.cost.saturating_sub(b.saved)) }

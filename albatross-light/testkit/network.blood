@@ -63,6 +63,59 @@ pub fn found_chain(name: str, first: u32, head: u32, last: u32, nodes: u8)
         if count > 0 && blocks[count - 1].block_number() == block.block_number() { blocks.truncate(count - 1) }
         blocks.push(block)
     }
+    found_blocks(blocks, head, last, nodes)
+}
+
+/// Founds a network of so many honest nodes that offer all services, with the chain in `fixtures/payments.json`, which
+/// begins with the election block 456. It ends with block `head` for now, and one day with block `last`, which can be
+/// up to 523. The nodes know the bodies of its blocks, and can prove what has happened in it and what some addresses
+/// own.
+pub fn found_payments(head: u32, last: u32, nodes: u8)
+    needs { std.sys.Fs, Town, std.sim.ClockCtrl }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, albatross_light.block.DecodeError }
+{
+    found_recorded("payments", head, last, nodes)?
+}
+
+/// The same with the chain and the answers in `fixtures/NAME.json`, which has the same form.
+///
+/// In `checkpoint` they are about two payments, in blocks 588 and 590 of a chain from 584 to 619. What nodes can prove
+/// about these is recorded for the time after block 591, and for the time after the macro block 616.
+pub fn found_recorded(name: str, head: u32, last: u32, nodes: u8)
+    needs { std.sys.Fs, Town, std.sim.ClockCtrl }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, albatross_light.block.DecodeError }
+{
+    let doc = std.json.Cursor.new(load("$name.json")?)
+    let blocks: Vec<albatross_light.block.Block> = []
+    let list = doc.field("blocks")?
+    while list.next_elem()? is .Some(c) {
+        blocks.push(albatross_light.block.Block.decode(std.enc.hex_decode_vec(c.as_str()?)?)?)
+    }
+    let replies: Vec<Reply> = []
+    let answers = doc.field("answers")?
+    while answers.next_elem()? is .Some(c) {
+        let reply = reply_to(c.field("request")?, c.field("response")?)?
+        if c.opt_str("head")? is .Some(hash) {
+            reply.head = .Some(albatross_light.block.BlockHash { bytes: unhex_32(hash)? })
+        }
+        replies.push(reply)
+    }
+    found_blocks(blocks, head, last, nodes)
+    Town.change { mut w =>
+        for host in mut w.hosts {
+            host.services = ALL_SERVICES
+            host.replies = replies.clone()
+        }
+    }
+}
+
+/// What nodes offer that store all blocks and an index of the transactions, but nothing from before genesis.
+priv const ALL_SERVICES: u32 = 91
+
+priv fn found_blocks(move given: Vec<albatross_light.block.Block>, head: u32, last: u32, nodes: u8)
+    needs { Town, std.sim.ClockCtrl }
+{
+    let blocks = given
     let place = blocks.find_index({ block => block.block_number() == head })
     assert place is .Some(_)
     let height = place ?? 0

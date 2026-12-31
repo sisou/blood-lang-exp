@@ -11,6 +11,9 @@ priv const SHORT_REST: u64 = SECOND
 
 priv const LONGEST_REST: u64 = 600 * SECOND
 
+/// So many connections more there can be while a question needs something that no connected node offers.
+priv const EXTRA: u64 = 2
+
 /// See `Book.longest_rest_short`.
 priv const LONGEST_REST_SHORT: u64 = 10 * SECOND
 
@@ -46,6 +49,9 @@ priv struct Entry {
     is_ready: bool = false
     /// Whether an earlier connection has led to a node that was.
     is_proven: bool = false
+    /// What the node offers, see `albatross_light.messages.ACCOUNTS_PROOF` and the others. A node has said so itself if
+    /// it was ever ready to help, and otherwise others have told it. `None` if nobody has.
+    services: Option<u32> = .None
     /// Failures in a row.
     failures: u32 = 0
     /// How the last connection ended, when, and how long to wait from then on.
@@ -81,6 +87,9 @@ pub struct Book {
     priv next_place: u64
     /// Whether the client is short of nodes. Then none of them rests for long.
     pub is_short: bool = false
+    /// Service bits that a question needs and that no connected node offers, or 0. Then nodes that offer all of them
+    /// are called first, and there can be `EXTRA` more connections.
+    pub lacks: u32 = 0
     /// Nodes that aren't talked to, and until when.
     priv bans: Vec<(albatross_light.noise.PeerId, u64)>
     priv rng: std.rand.Rng
@@ -105,16 +114,25 @@ priv fn Book.add(mut book: Book, move entry: Entry) {
     book.entries.push(entry)
 }
 
-/// Takes an address that a node told, which is connected and has the place `teller` in this book. Only secure ones are
-/// of use: with others, a node could make the client talk to any program in the local network.
-pub fn Book.learn(mut book: Book, address: albatross_light.transport.Address, teller: u64, now: u64) {
+/// Takes an address that a node told, and what the node there is said to offer. The one that told it is connected and
+/// has the place `teller` in this book. Only secure addresses are of use: with others, a node could make the client
+/// talk to any program in the local network.
+pub fn Book.learn(
+    mut book: Book, address: albatross_light.transport.Address, services: u32, teller: u64, now: u64,
+) {
     if !address.secure { return }
     if find_address(book, address) is .Some(i) {
-        book.entries[i].told_at = now
+        let entry = book.entries[i].clone()
+        entry.told_at = now
+        // Anybody can claim to be at the address of a seed.
+        if !entry.seed && !entry.is_ready && !entry.is_proven { entry.services = .Some(services) }
+        book.entries[i] = entry
         return
     }
     if !book.make_room(teller, now) { return }
-    book.add(Entry { place: 0, address: address.clone(), seed: false, told_by: teller, told_at: now })
+    let entry = Entry { place: 0, address: address.clone(), seed: false, told_by: teller, told_at: now }
+    entry.services = .Some(services)
+    book.add(entry)
 }
 
 /// Sees to it that there is room for an address that `teller` told. Returns whether there is.
@@ -196,51 +214,84 @@ priv fn Book.ready_at(book: Book, entry: Entry, alone: bool) -> u64 {
     entry.ended_at.saturating_add(if is_soon { std.num.min(entry.rest, longest) } else { entry.rest })
 }
 
-/// Picks an address to connect to now, if there is one, and the number that `ended` wants for it. No more
-/// than `wanted` are in use at the same time. At most half of them are ones that nodes told, so
-/// that a few hostile nodes can't fill all places with their friends.
+/// Which addresses to choose from.
+@derive(Copy, Eq)
+priv enum Group {
+    /// Those that the client was started with.
+    Seeds
+    /// Those that nodes told.
+    Told
+    /// Those of nodes that offer what the client lacks.
+    Fit
+}
+
+priv fn Book.is_in(book: Book, entry: Entry, group: Group) -> bool {
+    match group {
+        .Seeds => entry.seed,
+        .Told => !entry.seed,
+        .Fit => entry.services is .Some(services) && services & book.lacks == book.lacks,
+    }
+}
+
+/// Whether there is no room for this entry beside those in use, whose number `in_use` returns, if no more than `wanted`
+/// shall be used at the same time. At most half of them are ones that nodes told, so that a few hostile nodes can't
+/// fill all places with their friends.
+///
+/// While the client lacks something, there is room for `EXTRA` more that offer it, and for seeds of which it isn't
+/// known what they offer.
+priv fn Book.is_excess(book: Book, entry: Entry, used: (u64, u64), wanted: u64) -> bool {
+    let (seeds, others) = used
+    if seeds + others < wanted && (entry.seed || others < wanted / 2) { return false }
+    if book.lacks == 0 || seeds + others >= wanted + EXTRA { return true }
+    if entry.seed && entry.services is .None { return false }
+    !book.is_in(entry, .Fit) || !entry.seed && others >= wanted / 2 + EXTRA
+}
+
+/// Picks an address to connect to now, if there is one, and the number that `ended` wants for it. See `Book.is_excess`
+/// for how many can be in use at the same time.
 pub fn Book.pick(mut book: Book, now: u64, wanted: u64) -> Option<(u64, albatross_light.transport.Address)> {
-    let (seeds, others) = book.in_use()
-    if seeds + others >= wanted { return .None }
-    let alone = seeds + others == 0
-    let chosen = if seeds < wanted - wanted / 2 { book.any_ready(now, alone, true) } else { Option<u64>.None }
-    if chosen is .None && others < wanted / 2 { chosen = book.any_ready(now, alone, false) }
-    if chosen is .None { chosen = book.any_ready(now, alone, true) }
+    let (seeds, _) = book.in_use()
+    let chosen = if book.lacks != 0 { book.any_ready(now, wanted, .Fit) } else { Option<u64>.None }
+    if chosen is .None && seeds < wanted - wanted / 2 { chosen = book.any_ready(now, wanted, .Seeds) }
+    if chosen is .None { chosen = book.any_ready(now, wanted, .Told) }
+    if chosen is .None { chosen = book.any_ready(now, wanted, .Seeds) }
     let .Some(at) = chosen else { return .None }
     book.entries[at].busy = true
     .Some((book.entries[at].place, book.entries[at].address.clone()))
 }
 
-/// The position of an entry that may be used now, by chance.
-priv fn Book.any_ready(mut book: Book, now: u64, alone: bool, seed: bool) -> Option<u64> {
+/// The position of an entry of this group that may be used now, by chance.
+priv fn Book.any_ready(mut book: Book, now: u64, wanted: u64, group: Group) -> Option<u64> {
+    let used = book.in_use()
     let chosen: Option<u64> = .None
     let count: u64 = 0
     for i in 0..book.entries.len() {
         let entry = book.entries[i]
-        if entry.busy || entry.seed != seed || book.ready_at(entry, alone) > now { continue }
+        if entry.busy || !book.is_in(entry, group) || book.is_excess(entry, used, wanted) { continue }
+        if book.ready_at(entry, used == (0, 0)) > now { continue }
         count += 1
         if book.rng.below(count) == 0 { chosen = .Some(i) }
     }
     chosen
 }
 
-/// When `pick` finds something at the earliest, if fewer than `WANTED` addresses are in use and nothing changes in
-/// between. `None` if it never does.
+/// When `pick` finds something at the earliest if `WANTED` addresses are wanted and nothing changes in between. `None`
+/// if it never does.
 pub fn Book.next(book: Book) -> Option<u64> {
-    let (seeds, others) = book.in_use()
+    let used = book.in_use()
     let next: Option<u64> = .None
     for entry in book.entries {
-        // `pick` doesn't use more than half of the connections for addresses that nodes told.
-        if entry.busy || !entry.seed && others >= WANTED / 2 { continue }
-        next = .Some(std.num.min(next.unwrap_or(std.u64.MAX), book.ready_at(entry, seeds + others == 0)))
+        if entry.busy || book.is_excess(entry, used, WANTED) { continue }
+        next = .Some(std.num.min(next.unwrap_or(std.u64.MAX), book.ready_at(entry, used == (0, 0))))
     }
     next
 }
 
-/// Notes that the node at a place is ready to help.
-pub fn Book.joined(mut book: Book, place: u64) {
+/// Notes that the node at a place is ready to help, and what it offers.
+pub fn Book.joined(mut book: Book, place: u64, services: u32) {
     let .Some(i) = book.entries.find_index({ entry => entry.place == place }) else { return }
     book.entries[i].is_ready = true
+    book.entries[i].services = .Some(services)
 }
 
 /// Notes that the connection to a place has ended. Returns whether that is news: not if one attempt after the

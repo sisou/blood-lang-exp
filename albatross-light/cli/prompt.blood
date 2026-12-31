@@ -1,0 +1,91 @@
+/// Questions on the terminal.
+namespace albatross_light.cli
+
+/// The descriptors of standard input and standard error.
+priv const INPUT: i32 = 0
+priv const ERRORS: i32 = 2
+
+/// The token of standard input. Nothing else has this one.
+priv const TYPED: std.sys.Token = std.sys.Token { raw: std.u64.MAX }
+
+/// The most bytes that count as an answer.
+priv const MAX_LINE: u64 = 1000
+
+/// Whether there is somebody who can read a question and answer it. A file or another program can't.
+priv fn can_answer() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(INPUT) && std.sys.Stdio.is_tty(ERRORS)
+}
+
+/// Whether the user's terminal belongs to this program right now, and not to the shell that runs it in the background.
+/// Linux tells that. Elsewhere it counts as true.
+priv fn is_in_front() -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/stat") ?? return true
+    // The name of the program is in brackets, and can have any characters.
+    let parts = text.split(")")
+    let fields = std.text.split_whitespace(parts[parts.len() - 1])
+    // The process group of the program, and the one that has the terminal, which is -1 if there is none.
+    fields.len() < 6 || fields[5] == "-1" || fields[2] == fields[5]
+}
+
+/// A question that waits for its answer. It has to be closed.
+priv struct Prompt {
+    /// Tells when there is something to read, as reading waits for it otherwise.
+    poller: std.sys.Poller
+    typed: std.bytes.Bytes
+    /// Whether the user has typed more than any answer has.
+    is_too_long: bool = false
+}
+
+/// Writes the question. What was typed before it can't be meant as its answer, and is thrown away. Fails if nobody can
+/// see the question. The program has to be in front, or the shell could be left with a terminal in the wrong mode.
+priv fn open_prompt(question: str) -> Prompt
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Tty }
+    fails { std.sys.IoError }
+{
+    let prompt = Prompt { poller: std.sys.Poll.open()?, typed: std.bytes.Bytes.new() }
+    errdefer close_prompt(mut prompt)
+    std.sys.Poll.register(mut prompt.poller, INPUT, TYPED, .of(.Readable))?
+    drop_typed()?
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(question))?
+    prompt
+}
+
+/// Throws away what was typed so far, also a line without Enter, which the terminal keeps to itself. It forgets all of
+/// it when its mode changes, so that is changed and put back at once.
+priv fn drop_typed() needs { std.sys.Tty } fails { std.sys.IoError } {
+    let terminal = std.os.from_raw(INPUT)
+    // It isn't ours to close.
+    defer { let _ = std.os.into_raw(move terminal) }
+    let mode = std.sys.Tty.raw_mode(terminal)?
+    std.sys.Tty.restore(terminal, mode)?
+}
+
+priv fn close_prompt(mut prompt: Prompt) needs { std.sys.Poll } { std.sys.Poll.close(mut prompt.poller) ?? () }
+
+/// Whether there is something to read, or the input has ended.
+priv fn is_ready(mut prompt: Prompt) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut prompt.poller, mut ready, .Some(0))? > 0
+}
+
+/// The answer without the end of its line, or `None` if the user hasn't pressed Enter yet. This doesn't wait as long as
+/// the program is in front. The answer is empty if it is longer than `MAX_LINE`, or if the input ends before Enter.
+priv fn read_line(mut prompt: Prompt) -> Option<str> needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    if !is_ready(mut prompt)? { return .None }
+    let count = std.sys.Stdio.read_in(mut prompt.typed)?
+    if count == 0 {
+        std.sys.Stdio.eprintln("")
+        return .Some("")
+    }
+    let text = std.text.from_utf8_lossy(prompt.typed)
+    let is_whole = text.contains("\n")
+    // The rest of the line has to be read as well, or the next program would take it for a line of its own.
+    if prompt.typed.len() > MAX_LINE {
+        prompt.is_too_long = true
+        prompt.typed.clear()
+    }
+    if !is_whole { return .None }
+    if prompt.is_too_long { return .Some("") }
+    let line = text.split("\n")[0]
+    .Some(if line.ends_with("\r") { line[..line.len() - 1].clone() } else { line.clone() })
+}

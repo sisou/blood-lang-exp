@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerates ../fixtures by running upstream's own Rust code, all but the recordings of real connections:
-# chain_testnet.json, gossipsub.json, noise.json, sending.json and yamux.json.
+# chain_testnet.json, checkpoint.json, gossipsub.json, noise.json, payments.json, sending.json and yamux.json.
 #
 #   ./generate.sh                           downloads upstream into a temporary folder
 #   UPSTREAM=path/to/clone ./generate.sh    copies an existing clone instead (it is not modified)

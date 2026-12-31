@@ -57,7 +57,7 @@ priv struct Node {
     /// Whether it comes back when it was dropped or has left. If it was banned, after a minute.
     returns: bool = false
     /// How often it may still be asked for its head, for election blocks' hashes, for a block, and for blocks.
-    limits: Vec<Budget> = []
+    limits: Vec<albatross_light.messages.Budget> = []
 }
 
 /// Something that is going to happen.
@@ -172,7 +172,7 @@ priv fn join_node(mut net: Net, move node: Node) -> u64 needs { std.sys.Clock, s
     let peer = net.last_peer
     node.peer = peer
     // As in upstream's `consensus/src/messages/mod.rs`.
-    node.limits = [new_budget(most, net.now) for most in [50u64, 20, 200, 200]]
+    node.limits = [albatross_light.messages.Budget.new(most, net.now) for most in [50u64, 20, 200, 200]]
     net.nodes.push(node)
     net.sync.joined(peer, net.now, mut net.actions)
     settle(mut net)
@@ -314,7 +314,7 @@ priv fn act(mut net: Net) needs { std.test.Asserts } {
                     }
                 }
                 let now = net.now
-                assert node < net.nodes.len() && spend(mut net.nodes[node].limits[kind], now)
+                assert node < net.nodes.len() && net.nodes[node].limits[kind].spend(now)
                 assert !net.asked.any({ a => a.request >= request })
                 if what is .MissingBlocks { locators, .. } { check_locators(net.sync.chain(), locators) }
                 respond(mut net, peer, request, what)

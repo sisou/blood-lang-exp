@@ -1,0 +1,153 @@
+/// Old election blocks. The chain doesn't store them, but nodes prove with them what has happened in their epochs.
+///
+/// The election head names some of the election blocks before it, these name others, and so on. A node that has proven
+/// something with one of them also has those in between, which show that there is a way to it from our election head.
+/// So it's asked for them, and nobody else's answer counts against its proof. Others are only asked if it's gone or
+/// doesn't offer that.
+///
+/// Just after an epoch has ended, a node may not have our election head yet. Then it can't answer, and is asked again.
+namespace albatross_light.lookup
+
+/// The ways to so many blocks are asked for at once. With more, the answer could get too long.
+priv const MAX_TARGETS: u64 = 4
+
+/// Which election blocks are known to be in the chain.
+priv struct Ancestry {
+    /// The number of the last election head.
+    head: u32
+    /// What it and those before it have led to.
+    links: albatross_light.history.Links
+    searches: Vec<Search>
+}
+
+/// An open request for links to the blocks with these numbers, with which one peer has proven something.
+priv struct Search { giver: u64, errand: u64, numbers: Vec<u32> }
+
+priv fn new_ancestry() -> Ancestry { Ancestry { head: 0, links: albatross_light.history.Links.new(), searches: [] } }
+
+/// What the block of a proof is worth.
+@derive(Copy, Eq, Show)
+priv enum Worth {
+    /// It belongs to the chain for ever.
+    Final
+    /// It belongs to the chain, but can still be replaced.
+    Open
+    /// It can still become part of the chain.
+    Later
+    /// It could be an old election block, but there is no way to it yet.
+    Unlinked
+    /// It isn't part of the chain, or nobody will ever know.
+    Nothing
+}
+
+priv fn worth_of(a: Ancestry, chain: albatross_light.chain.Blockchain, e: Evidence) -> Worth {
+    let hash = e.block.hash()
+    match standing_of(chain, hash) {
+        .Final => return .Final,
+        .Open => return .Open,
+        .Unvouched | .Aside | .Unknown => {}
+    }
+    let (number, policy) = (e.block.block_number(), chain.policy())
+    if number > macro_number(chain) { return .Later }
+    if a.links.contains(hash) { return .Final }
+    // Genesis is built in, so another block in its place is wrong.
+    let is_old = number > policy.genesis_block_number() && number < a.head
+    if !e.block.is_macro() || !policy.is_election_block_at(number) || !is_old { return .Nothing }
+    // Whoever has it knows the way to it.
+    if e.missed_by.contains(e.peer) { .Nothing } else { .Unlinked }
+}
+
+/// Adds the links that have come: those that were asked for, and those in the blocks that came with proofs.
+priv fn learn_links(
+    mut a: Ancestry, mut c: Courier, chain: albatross_light.chain.Blockchain, mut inquiries: Vec<Inquiry>,
+) {
+    let election = chain.election_head()
+    if a.head != election.header().block_number {
+        a.head = election.header().block_number
+        a.links.trust(election)
+    }
+    add_held(mut a, inquiries)
+    for s in move std.mem.take(mut a.searches) {
+        if read_links(mut a, mut c, s, mut inquiries) { finish(mut c, s.errand) } else { a.searches.push(s) }
+    }
+}
+
+/// Adds the links in the blocks that came with proofs. Each can lead to others, in any order.
+priv fn add_held(mut a: Ancestry, inquiries: Vec<Inquiry>) {
+    let left: Vec<(u64, u64)> = []
+    for i in 0..inquiries.len() {
+        for k in 0..inquiries[i].held.len() { left.push((i, k)) }
+    }
+    loop {
+        let rest: Vec<(u64, u64)> = []
+        for (i, k) in left {
+            let is_added = inquiries[i].held[k].block.as_macro() is .Some(block) && a.links.add(block)
+            if !is_added { rest.push((i, k)) }
+        }
+        if rest.len() == left.len() { return }
+        left = rest
+    }
+}
+
+/// Reads the answers to a request for links, and says whether it is done. If there is an error, somebody has to be
+/// asked again.
+priv fn read_links(mut a: Ancestry, mut c: Courier, s: Search, mut inquiries: Vec<Inquiry>) -> bool {
+    let is_done = false
+    for answer in take_answers(mut c, s.errand) {
+        let .Elections(blocks) = answer.response else {
+            blame(mut c, s.errand, answer.peer)
+            continue
+        }
+        for block in blocks { let _ = a.links.add(block) }
+        add_held(mut a, inquiries)
+        let has_missed = false
+        for q in mut inquiries {
+            for e in mut q.held {
+                if e.peer != s.giver || !s.numbers.contains(e.block.block_number()) { continue }
+                if a.links.contains(e.block.hash()) { continue }
+                e.missed_by.push(answer.peer)
+                has_missed = true
+            }
+        }
+        if has_missed { blame(mut c, s.errand, answer.peer) } else { praise(mut c, s.errand, answer.peer) }
+        is_done = true
+    }
+    is_done
+}
+
+priv fn links_order(head: u32, move blocks: Vec<u32>) -> Order {
+    Order { what: .Elections { head, blocks }, services: albatross_light.messages.FULL_BLOCKS }
+}
+
+priv fn end_links(mut a: Ancestry, mut c: Courier) {
+    for s in move std.mem.take(mut a.searches) { finish(mut c, s.errand) }
+}
+
+/// Asks for links to the blocks of the answers that wait for them.
+priv fn link_up(
+    mut a: Ancestry, mut c: Courier, chain: albatross_light.chain.Blockchain, inquiries: Vec<Inquiry>,
+) {
+    // Whose proofs need links to which blocks, and who has been asked in vain.
+    let needs: Vec<(u64, u32, Vec<u64>)> = []
+    for q in inquiries {
+        for e in q.held {
+            if worth_of(a, chain, e) is .Unlinked { needs.push((e.peer, e.block.block_number(), e.missed_by.clone())) }
+        }
+    }
+    for s in move std.mem.take(mut a.searches) {
+        let is_needed = needs.any { n => n.0 == s.giver && s.numbers.contains(n.1) }
+        if is_needed && !is_orphaned(c, s.errand) { a.searches.push(s) } else { finish(mut c, s.errand) }
+    }
+    for (giver, _, missed_by) in needs {
+        if a.searches.any({ s => s.giver == giver }) { continue }
+        let numbers: Vec<u32> = []
+        for (other, number, _) in needs {
+            if other != giver || numbers.contains(number) { continue }
+            if numbers.len() < MAX_TARGETS { numbers.push(number) }
+        }
+        let order = links_order(a.head, numbers.clone())
+        if c.peers.any({ p => p.id == giver && is_fit(p, order) }) { order.only = [giver] }
+        else { order.avoid = missed_by.clone() }
+        a.searches.push(Search { giver, errand: give(mut c, order), numbers })
+    }
+}

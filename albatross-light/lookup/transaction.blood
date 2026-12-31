@@ -1,0 +1,94 @@
+/// Whether something with a certain hash has happened.
+namespace albatross_light.lookup
+
+/// After the first node that doesn't know it, how long to wait for those that couldn't be asked. They can try again.
+priv const DENIAL: u64 = 10 * SECOND
+
+/// The question what has a certain hash. It asks one node after the other for a proof.
+priv struct TransactionQuestion {
+    /// Has only one.
+    claims: Claims
+    /// `Courier.awake` when there began to be no proof.
+    searched_since: Option<u64>
+    /// `Courier.awake` when the first node said that it doesn't know it.
+    denied_since: Option<u64>
+    /// The connected nodes that haven't said yet whether they know it.
+    unheard: Vec<u64>
+    /// Whether one of them has left. It may come back.
+    has_lost_one: bool
+    /// What was told last.
+    told: Option<Shown>
+    /// What `Revoked` has said since then of its block.
+    revoked: Option<Fate>
+}
+
+priv fn new_transaction_question(hash: albatross_light.transaction.TransactionHash) -> TransactionQuestion {
+    let claims = new_claims()
+    claims.all.push(new_claim(hash, .None, []))
+    TransactionQuestion {
+        claims, searched_since: .None, denied_since: .None, unheard: [], has_lost_one: false, told: .None
+        revoked: .None
+    }
+}
+
+/// Does what the question needs now, and adds to `found` what there is to tell.
+priv fn look_at_transaction(
+    mut q: TransactionQuestion, mut c: Courier, chain: albatross_light.chain.Blockchain, mut found: Vec<Finding>,
+) {
+    look_at_claims(mut q.claims, mut c, chain)
+    if q.claims.all[0].entry is .Some(entry) {
+        q.searched_since = .None
+        q.denied_since = .None
+        q.unheard = []
+        q.has_lost_one = false
+        let shown = Shown { entry: entry.clone(), is_final: q.claims.all[0].open_block is .None }
+        if q.told is .Some(told) && told == shown && q.revoked is .None { return }
+        q.told = .Some(shown.clone())
+        q.revoked = .None
+        found.push(.Transaction(shown))
+        return
+    }
+    revoke(mut q, mut found)
+    if why_to_stop(mut q, mut c) is .Some(finding) {
+        end_claims(mut q.claims, mut c)
+        found.push(finding)
+        return
+    }
+    pursue(mut q.claims, mut c, chain, [0])
+}
+
+/// Tells what has become of the block of what was told, unless it still belongs to the main chain: then only the proof
+/// doesn't count any more, and there is a new one soon.
+priv fn revoke(mut q: TransactionQuestion, mut found: Vec<Finding>) {
+    let .Some(told) = q.told else { return }
+    let fate = q.claims.all[0].fate
+    if q.revoked == .Some(fate) || !(fate is .Replaced | .Missed) { return }
+    q.revoked = .Some(fate)
+    found.push(.Revoked { number: told.entry.block_number, is_replaced: fate is .Replaced })
+}
+
+/// The last finding, if it's time to give up.
+priv fn why_to_stop(mut q: TransactionQuestion, mut c: Courier) -> Option<Finding> {
+    let since = q.searched_since ?? c.awake
+    q.searched_since = .Some(since)
+    let is_late = has_waited(mut c, since, PATIENCE)
+    let able = able_peers(c, NEW_PROOFS)
+    let claim = q.claims.all[0]
+    let unheard = [peer for peer in able if !claim.misses.any({ m => m.peer == peer && m.has_answered })]
+    if q.unheard.any({ peer => peer_at(c, peer) is .None }) { q.has_lost_one = true }
+    q.unheard = unheard.clone()
+    if claim.denials == 0 {
+        if !is_late { return .None }
+        return .Some(.Unanswered(if able.is_empty() { .NoFitNode } else { .NoGoodAnswer }))
+    }
+    let denied_since = q.denied_since ?? c.awake
+    q.denied_since = .Some(denied_since)
+    let has_had_time = has_waited(mut c, denied_since, DENIAL) && able.all { peer => turns_of(claim, peer) > 0 }
+    // Whoever could still know it is waited for: the nodes that are here, one that has left, and those that have shown
+    // it with a block that isn't ours, or with one that was replaced.
+    let is_enough = !able.is_empty() && (unheard.is_empty() || has_had_time) && !q.has_lost_one
+        && !claim.was_shown && !claim.was_proven
+    // Somebody may have proven it, with a block that hasn't come yet.
+    let is_judging = q.claims.inquiries.any { i => !i.held.is_empty() }
+    if is_late || is_enough && !is_judging { .Some(.NotFound { nodes: claim.denials }) } else { .None }
+}

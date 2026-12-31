@@ -1,0 +1,608 @@
+/// The courier without a desk: `turn` calls it like the desk does.
+namespace albatross_light.lookup
+
+/// What the courier wants at this time, given in seconds after its first turn.
+priv fn turn(mut c: Courier, second: u64) -> str { turn_at(mut c, 100 * SECOND + second * SECOND) }
+
+priv fn turn_at(mut c: Courier, now: u64) -> str {
+    advance(mut c, now)
+    c.alarm = .None
+    give_up_late(mut c)
+    dispatch(mut c)
+    let wanted: Vec<str> = []
+    for action in move std.mem.take(mut c.actions) {
+        match action {
+            .Ask { peer, .. } => wanted.push("ask $peer"),
+            .Forget { peer, .. } => wanted.push("forget $peer"),
+            .Publish { peer, .. } => wanted.push("publish to $peer"),
+            .Tell { .. } => assert false,
+        }
+    }
+    std.text.join(wanted, ", ")
+}
+
+/// The seconds until the courier wants to be called.
+priv fn rest_of(c: Courier) -> u64 {
+    let ns = (c.alarm ?? std.u64.MAX) - c.now
+    assert ns % SECOND == 0
+    ns / SECOND
+}
+
+/// A courier with peers 1 to `count`, which offer everything.
+priv fn courier_with(count: u64) -> Courier {
+    let c = new_courier()
+    for peer in 1..=count { enter(mut c, peer, std.u32.MAX) }
+    assert turn(mut c, 0) == ""
+    c
+}
+
+priv const RECEIPTS: albatross_light.messages.Request = .Receipts {
+    address: albatross_light.account.STAKING_CONTRACT, max: 1, after: .None
+}
+
+priv fn receipts_order() -> Order {
+    Order { what: RECEIPTS, services: albatross_light.messages.TRANSACTION_INDEX }
+}
+
+priv fn body_order() -> Order {
+    Order { what: .Body(made_up_hash(1)), services: albatross_light.messages.FULL_BLOCKS }
+}
+
+/// The number of the open request of a peer. It has to be the only one.
+priv fn request_to(c: Courier, peer: u64) -> u64 {
+    let open: Vec<u64> = []
+    for e in c.errands {
+        for a in e.attempts {
+            if a.peer == peer && a.answered_at is .None { open.push(a.request) }
+        }
+    }
+    assert open.len() == 1
+    open[0]
+}
+
+/// Has a peer answer something.
+priv fn answer_to(mut c: Courier, peer: u64) {
+    let request = request_to(c, peer)
+    deliver(mut c, peer, request, .Unknown)
+}
+
+/// Has a peer answer something that is of no use.
+priv fn answer_badly(mut c: Courier, errand: u64, peer: u64) {
+    answer_to(mut c, peer)
+    let answers = take_answers(mut c, errand)
+    assert answers.len() == 1 && answers[0].peer == peer && is_undecided(c, errand, peer)
+    blame(mut c, errand, peer)
+    assert !is_undecided(c, errand, peer)
+}
+
+/// The same, if there are other answers.
+priv fn answer_badly_again(mut c: Courier, errand: u64, peer: u64) {
+    answer_to(mut c, peer)
+    assert take_answers(mut c, errand).any({ answer => answer.peer == peer })
+    blame(mut c, errand, peer)
+}
+
+/// Has a peer answer well.
+priv fn answer_well(mut c: Courier, errand: u64, peer: u64) {
+    answer_to(mut c, peer)
+    assert take_answers(mut c, errand).len() == 1 && take_answers(mut c, errand).is_empty()
+    praise(mut c, errand, peer)
+    assert !is_undecided(c, errand, peer)
+}
+
+priv fn fail_request(mut c: Courier, peer: u64, failure: albatross_light.messages.Failure) {
+    let request = request_to(c, peer)
+    give_back(mut c, peer, request, failure)
+}
+
+test "every three seconds without a good answer, one more peer is asked at once, and each has ten seconds" {
+    let c = courier_with(11)
+    let errand = give(mut c, receipts_order())
+    assert turn(mut c, 0) == "ask 1" && rest_of(c) == 3
+    assert turn_at(mut c, c.now + 3 * SECOND - 1) == ""
+    assert turn(mut c, 3) == "ask 2, ask 3" && rest_of(c) == 3
+    assert turn_at(mut c, c.now + 3 * SECOND - 1) == ""
+    assert turn(mut c, 6) == "ask 4, ask 5, ask 6" && rest_of(c) == 3
+    // Not after each bad answer.
+    answer_badly(mut c, errand, 4)
+    assert turn(mut c, 7) == "ask 7" && rest_of(c) == 2
+    assert turn(mut c, 9) == "ask 8, ask 9, ask 10" && rest_of(c) == 1
+    // The first one is given up, but the others still have time.
+    assert turn_at(mut c, c.now + SECOND - 1) == ""
+    assert turn(mut c, 10) == "forget 1, ask 11" && rest_of(c) == 2
+    // Those that have failed get another turn after a pause. More than four at once would be too many.
+    assert turn(mut c, 12) == "" && turn(mut c, 13) == "forget 2, forget 3"
+    assert turn(mut c, 14) == "ask 1, ask 2, ask 3, ask 4"
+}
+
+test "an answer counts until the request is given up, and only from the peer that was asked" {
+    let c = courier_with(2)
+    let errand = give(mut c, receipts_order())
+    let _ = turn(mut c, 0)
+    let request = request_to(c, 1)
+    deliver(mut c, 2, request, .Unknown)
+    deliver(mut c, 1, request + 1, .Unknown)
+    give_back(mut c, 2, request, .Refused)
+    assert take_answers(mut c, errand).is_empty() && !is_undecided(c, errand, 1)
+    let _ = turn(mut c, 3)
+    advance(mut c, c.now + 7 * SECOND - 1)
+    deliver(mut c, 1, request, .Unknown)
+    // It answers once.
+    deliver(mut c, 1, request, .Unknown)
+    assert take_answers(mut c, errand).len() == 1 && is_undecided(c, errand, 1)
+
+    let late = request_to(c, 2)
+    assert turn(mut c, 13) == "forget 2"
+    deliver(mut c, 2, late, .Unknown)
+    assert take_answers(mut c, errand).is_empty()
+}
+
+test "after a bad answer or a failure the next peer is asked at once" {
+    let c = courier_with(4)
+    let errand = give(mut c, receipts_order())
+    assert turn(mut c, 0) == "ask 1"
+    answer_badly(mut c, errand, 1)
+    assert turn(mut c, 1) == "ask 2"
+    fail_request(mut c, 2, .Ended)
+    assert turn(mut c, 1) == "ask 3"
+    fail_request(mut c, 3, .Garbled)
+    assert turn(mut c, 1) == "ask 4" && !is_exhausted(c, errand)
+    // There is nobody else.
+    assert turn(mut c, 5) == ""
+    fail_request(mut c, 4, .NoProtocol)
+    assert is_exhausted(c, errand)
+}
+
+test "if all peers have failed, they are asked again, with longer and longer pauses" {
+    let c = courier_with(2)
+    let errand = give(mut c, receipts_order())
+    let time: u64 = 0
+    for pause in [2u64, 4, 8, 10, 10, 10] {
+        // Each has had its turn once the first round is over.
+        assert is_exhausted(c, errand) == (time > 0)
+        if time < 3 {
+            assert turn(mut c, time) == "ask 1"
+            answer_badly(mut c, errand, 1)
+            assert turn(mut c, time) == "ask 2"
+        } else {
+            assert turn(mut c, time) == "ask 1, ask 2"
+            answer_badly(mut c, errand, 1)
+        }
+        answer_badly(mut c, errand, 2)
+        assert is_exhausted(c, errand) && tried_for(c, errand) == [1, 2]
+        assert turn(mut c, time) == "" && c.alarm is .Some(at) && at <= c.now + pause * SECOND
+        assert turn_at(mut c, c.now + pause * SECOND - 1) == ""
+        time += pause
+    }
+}
+
+test "those that failed are asked again while others are silent, rest or can't be judged" {
+    let c = courier_with(3)
+    let errand = give(mut c, receipts_order())
+    let _ = turn(mut c, 0)
+    answer_badly(mut c, errand, 1)
+    assert turn(mut c, 0) == "ask 2" && turn(mut c, 2) == "" && turn(mut c, 3) == "ask 3"
+    fail_request(mut c, 3, .RateLimited)
+    // Peer 2 can still answer, and peer 3 can be asked again at 13.
+    assert turn(mut c, 3) == "" && turn(mut c, 4) == "" && turn(mut c, 5) == "ask 1"
+    answer_to(mut c, 2)
+    answer_badly_again(mut c, errand, 1)
+    // Then the second pause begins.
+    assert !is_exhausted(c, errand) && turn(mut c, 5) == "" && turn(mut c, 8) == "" && rest_of(c) == 1
+    assert turn(mut c, 9) == "ask 1" && is_undecided(c, errand, 2)
+    // Whoever is asked again has had its turn all the same.
+    blame(mut c, errand, 2)
+    assert is_exhausted(c, errand) && tried_for(c, errand) == [1, 3, 2]
+}
+
+test "a peer that says nothing has had its turn when it is given up" {
+    let c = courier_with(2)
+    let errand = give(mut c, receipts_order())
+    let _ = turn(mut c, 0)
+    answer_badly(mut c, errand, 1)
+    // The first one is asked again in the meantime.
+    assert turn(mut c, 0) == "ask 2" && turn(mut c, 3) == "" && turn(mut c, 5) == "ask 1" && turn(mut c, 8) == ""
+    assert turn_at(mut c, c.now + 2 * SECOND - 1) == "" && !is_exhausted(c, errand)
+    assert turn(mut c, 10) == "forget 2" && is_exhausted(c, errand)
+    // A new one hasn't had its turn yet, and one that leaves is forgotten.
+    enter(mut c, 3, std.u32.MAX)
+    assert !is_exhausted(c, errand) && turn(mut c, 11) == "ask 3"
+    leave(mut c, 3)
+    assert is_exhausted(c, errand)
+    leave(mut c, 1)
+    assert tried_for(c, errand) == [2]
+}
+
+test "a new peer doesn't have to wait for the end of a pause" {
+    let c = courier_with(1)
+    let errand = give(mut c, receipts_order())
+    let _ = turn(mut c, 0)
+    answer_badly(mut c, errand, 1)
+    assert turn(mut c, 0) == "" && rest_of(c) == 2
+    enter(mut c, 2, std.u32.MAX)
+    assert !is_exhausted(c, errand) && turn(mut c, 1) == "ask 2"
+    // The first one has its turn after the pause, but the new one goes first.
+    assert turn(mut c, 2) == "" && turn(mut c, 4) == "ask 1"
+}
+
+test "however many peers come later, those that failed have another turn when it's due" {
+    let c = courier_with(2)
+    let errand = give(mut c, receipts_order())
+    for peer in 1u64..=2 {
+        assert turn(mut c, 0) == "ask $peer"
+        answer_badly(mut c, errand, peer)
+    }
+    let turns: Vec<u64> = []
+    let _ = turn(mut c, 1)
+    for second in 2u64..=30 {
+        // One comes every second, and none of them ever answers.
+        enter(mut c, 1 + second, std.u32.MAX)
+        for word in turn(mut c, second).split(", ") {
+            if word != "ask 1" && word != "ask 2" { continue }
+            turns.push(second)
+            answer_badly_again(mut c, errand, if word == "ask 1" { 1 } else { 2 })
+        }
+    }
+    // The pauses are 2, 4, 8 and 10 seconds, and then it takes until one of the others is late.
+    assert "$turns" == "[3, 4, 8, 8, 17, 18, 28, 28]"
+}
+
+test "a peer that has nobody for a kind of request isn't asked for that again" {
+    let c = courier_with(2)
+    let first = give(mut c, receipts_order())
+    let _ = turn(mut c, 0)
+    fail_request(mut c, 1, .Refused)
+    assert turn(mut c, 0) == "ask 2"
+    answer_badly(mut c, first, 2)
+    assert turn(mut c, 0) == "" && turn(mut c, 2) == "ask 2"
+    finish(mut c, first)
+    let second = give(mut c, receipts_order())
+    assert turn(mut c, 100) == "forget 2, ask 2"
+    fail_request(mut c, 2, .Refused)
+    assert turn(mut c, 100) == "" && is_exhausted(c, second)
+    // For everything else it's as good as any other.
+    let _ = give(mut c, body_order())
+    assert turn(mut c, 100) == "ask 1"
+    // After another connection it can be another node.
+    leave(mut c, 1)
+    enter(mut c, 3, std.u32.MAX)
+    assert turn(mut c, 100) == "ask 3, ask 2"
+}
+
+test "a peer that is asked too often gets a rest from this kind of request, and that is no failure" {
+    let c = courier_with(1)
+    let errand = give(mut c, receipts_order())
+    let _ = turn(mut c, 0)
+    fail_request(mut c, 1, .RateLimited)
+    assert c.errands[0].failed.is_empty() && tried_for(c, errand) == [1]
+    assert turn(mut c, 0) == "" && rest_of(c) == 3
+    let other = give(mut c, body_order())
+    assert turn(mut c, 5) == "ask 1"
+    finish(mut c, other)
+    assert turn_at(mut c, c.now + 5 * SECOND - 1) == "forget 1"
+    assert turn(mut c, 10) == "ask 1"
+}
+
+test "peers are asked less often than they allow" {
+    let address = albatross_light.account.STAKING_CONTRACT
+    let cases: Vec<(albatross_light.messages.Request, u64)> = [
+        (.Accounts([albatross_light.trie.Key.account(address)]), 40), (RECEIPTS, 15), (.Body(made_up_hash(1)), 40)
+        (.Block(made_up_hash(1)), 40), (.MissingBlocks { target: made_up_hash(1), locators: [] }, 20)
+        (.Transactions { hashes: [], block_number: .None }, 200), (.Elections { head: 456, blocks: [] }, 40)
+        (.Head, 10), (.MacroChain { locators: [], max_epochs: 1 }, 10)
+    ]
+    for (what, most) in cases {
+        let c = courier_with(2)
+        for _ in 0..3 * most { let _ = give(mut c, Order { what: what.clone(), services: 0 }) }
+        let wanted = turn(mut c, 0)
+        for peer in ["1", "2"] { assert wanted.split(", ").count({ word => word == "ask $peer" }) == most }
+        // Then one after the other.
+        let pause = 10 * SECOND / most
+        assert c.alarm is .Some(at) && at <= c.now + pause && at + 1000 > c.now + pause
+        let at = c.alarm ?? 0
+        assert turn_at(mut c, at - 1) == "" && turn_at(mut c, at) == "ask 1, ask 2"
+    }
+}
+
+test "blocks and their bodies count together" {
+    let c = courier_with(1)
+    for i in 0u64..30 {
+        let hash = made_up_hash(i)
+        let _ = give(mut c, Order { what: .Body(hash), services: 0 })
+        let _ = give(mut c, Order { what: .Block(hash), services: 0 })
+    }
+    assert turn(mut c, 0).split(", ").len() == 40
+}
+
+test "peers that the question prefers go first, then those that have answered well, then the one that rested longest" {
+    let c = courier_with(6)
+    // How long ago they were asked, and who has answered well the last time: 2, 4 and 6.
+    for (peer, last_used) in [(1u64, 3u64), (2, 6), (3, 1), (4, 5), (5, 2), (6, 4)] {
+        c.peers[peer - 1].last_used = last_used
+        c.peers[peer - 1].is_proven = peer % 2 == 0
+    }
+    let cases: Vec<(Vec<u64>, Vec<u64>, Vec<u64>)> = [
+        ([], [], [6, 4, 2, 3, 5, 1]), ([1, 2], [], [2, 1, 6, 4, 3, 5]), ([5], [6, 3], [5, 4, 2, 1])
+        ([1, 5, 9], [5], [1, 6, 4, 2, 3])
+    ]
+    for (prefer, avoid, order) in cases {
+        let own = c.clone()
+        let errand = give(mut own, Order { prefer: prefer.clone(), avoid: avoid.clone(), ..receipts_order() })
+        let asked: Vec<u64> = []
+        loop {
+            let wanted = turn(mut own, 0)
+            if wanted.is_empty() { break }
+            let peer = std.num.parse_u64(wanted[4..])?
+            asked.push(peer)
+            answer_badly(mut own, errand, peer)
+        }
+        assert asked == order && is_exhausted(own, errand)
+    }
+}
+
+test "an answer makes a peer a better or a worse choice" {
+    let c = courier_with(3)
+    let first = give(mut c, receipts_order())
+    assert turn(mut c, 0) == "ask 1"
+    answer_well(mut c, first, 1)
+    finish(mut c, first)
+    // The others had a longer rest, but nobody knows whether they are any good.
+    let second = give(mut c, receipts_order())
+    assert turn(mut c, 0) == "ask 1"
+    answer_badly(mut c, second, 1)
+    assert turn(mut c, 0) == "ask 2"
+    finish(mut c, second)
+    let _ = give(mut c, receipts_order())
+    assert turn(mut c, 0) == "forget 2, ask 3"
+}
+
+test "a peer that takes too long isn't the first choice any more" {
+    let c = courier_with(3)
+    for (second, is_first) in [(2u64, true), (3, false)] {
+        let _ = turn(mut c, 10 * second)
+        c.peers[0].is_proven = true
+        let errand = give(mut c, Order { prefer: [1], ..receipts_order() })
+        assert turn(mut c, 10 * second) == "ask 1"
+        let _ = turn(mut c, 10 * second + second)
+        finish(mut c, errand)
+        assert c.peers[0].is_proven == is_first
+    }
+}
+
+test "only peers that offer everything that is needed are asked" {
+    let c = new_courier()
+    let index = albatross_light.messages.TRANSACTION_INDEX
+    let old = albatross_light.messages.PRE_GENESIS_TRANSACTIONS
+    let _ = give(mut c, Order { what: RECEIPTS, services: index | old })
+    assert turn(mut c, 0) == "" && lacking(c) == index | old
+    for (peer, services) in [(1u64, 0u32), (2, index), (3, old), (4, std.u32.MAX - index)] {
+        enter(mut c, peer, services)
+        assert turn(mut c, 0) == "" && lacking(c) == index | old
+    }
+    enter(mut c, 5, index | old | 1)
+    assert turn(mut c, 0) == "ask 5" && lacking(c) == 0
+    // What it offers but doesn't do is missing too.
+    fail_request(mut c, 5, .Refused)
+    assert lacking(c) == index | old
+}
+
+test "of several things that nobody offers, the oldest is reported first" {
+    let c = courier_with(0)
+    assert lacking(c) == 0
+    let first = give(mut c, receipts_order())
+    let _ = give(mut c, body_order())
+    assert lacking(c) == albatross_light.messages.TRANSACTION_INDEX
+    enter(mut c, 1, albatross_light.messages.TRANSACTION_INDEX)
+    assert lacking(c) == albatross_light.messages.FULL_BLOCKS
+    leave(mut c, 1)
+    finish(mut c, first)
+    assert lacking(c) == albatross_light.messages.FULL_BLOCKS
+}
+
+test "as long as the only peer that offers something doesn't do it, others are looked for" {
+    let index = albatross_light.messages.TRANSACTION_INDEX
+    let failures: [albatross_light.messages.Failure; 3] = [.Ended, .Garbled, .RateLimited]
+    for failure in failures {
+        let c = courier_with(1)
+        let errand = give(mut c, receipts_order())
+        assert turn(mut c, 0) == "ask 1" && lacking(c) == 0
+        fail_request(mut c, 1, failure)
+        assert turn(mut c, 0) == "" && lacking(c) == index
+        // Also if it's asked again, but only for what it doesn't do.
+        assert turn(mut c, 10) == "ask 1" && lacking(c) == index
+        let other = give(mut c, body_order())
+        finish(mut c, errand)
+        assert turn(mut c, 10) == "forget 1, ask 1" && lacking(c) == 0
+        finish(mut c, other)
+        let next = give(mut c, receipts_order())
+        assert turn(mut c, 20) == "forget 1, ask 1" && lacking(c) == index
+        answer_well(mut c, next, 1)
+        assert lacking(c) == 0
+        // It has done all that this errand needs, so it doesn't matter what comes of others.
+        c.peers[0].lanes = [Lane { is_failing: true, ..lane } for lane in c.peers[0].lanes]
+        assert lacking(c) == 0
+    }
+    // It has three seconds to answer.
+    let c = courier_with(1)
+    let errand = give(mut c, receipts_order())
+    assert turn(mut c, 0) == "ask 1" && turn(mut c, 2) == "" && lacking(c) == 0
+    assert turn(mut c, 3) == "" && lacking(c) == index
+    answer_well(mut c, errand, 1)
+    assert lacking(c) == 0
+    // If a certain peer is meant, others are of no use.
+    let _ = give(mut c, Order { only: [9], ..receipts_order() })
+    assert lacking(c) == 0
+}
+
+test "if only certain peers are meant, nobody else is asked" {
+    let c = courier_with(4)
+    let errand = give(mut c, Order { only: [2, 3], ..receipts_order() })
+    assert turn(mut c, 0) == "ask 2"
+    answer_badly(mut c, errand, 2)
+    assert turn(mut c, 0) == "ask 3" && turn(mut c, 0) == ""
+    answer_badly(mut c, errand, 3)
+    assert turn(mut c, 1) == "" && is_exhausted(c, errand) && tried_for(c, errand) == [2, 3]
+    // Another one that comes isn't meant either.
+    leave(mut c, 2)
+    enter(mut c, 5, std.u32.MAX)
+    assert turn(mut c, 1) == "" && !is_orphaned(c, errand)
+    leave(mut c, 3)
+    assert turn(mut c, 1) == "" && is_orphaned(c, errand)
+}
+
+test "if several answers are wanted, so many peers are asked at once" {
+    let c = courier_with(5)
+    let errand = give(mut c, Order { wanted: 3, ..receipts_order() })
+    assert turn(mut c, 0) == "ask 1, ask 2, ask 3"
+    answer_well(mut c, errand, 1)
+    assert turn(mut c, 1) == ""
+    answer_badly(mut c, errand, 2)
+    assert turn(mut c, 1) == "ask 4"
+    // Two of them are silent. One of the five is left.
+    assert turn(mut c, 3) == "ask 5" && turn(mut c, 4) == "" && !is_exhausted(c, errand)
+    answer_well(mut c, errand, 4)
+    answer_well(mut c, errand, 5)
+    // Enough, but the errand goes on until the question ends it. Nobody is asked twice.
+    assert turn(mut c, 10) == "forget 3" && turn(mut c, 100) == ""
+    assert silence_of(c, errand) is .None
+}
+
+test "if there are fewer peers than answers wanted, the question can tell when all have answered" {
+    let c = courier_with(2)
+    let errand = give(mut c, Order { wanted: 3, ..receipts_order() })
+    assert turn(mut c, 0) == "ask 1, ask 2"
+    answer_well(mut c, errand, 1)
+    assert !is_exhausted(c, errand)
+    answer_well(mut c, errand, 2)
+    assert is_exhausted(c, errand) && turn(mut c, 50) == "" && c.alarm is .None
+    // A good answer still counts when the peer is gone.
+    leave(mut c, 1)
+    assert c.errands[0].good == [2] && c.errands[0].served == 2
+    enter(mut c, 3, std.u32.MAX)
+    enter(mut c, 4, std.u32.MAX)
+    assert turn(mut c, 50) == "ask 3, ask 4"
+    // The third one is enough. The other one can still answer.
+    answer_well(mut c, errand, 3)
+    enter(mut c, 5, std.u32.MAX)
+    assert turn(mut c, 55) == ""
+}
+
+test "an errand has 30 seconds, as long as a peer is connected" {
+    let c = courier_with(0)
+    let errand = give(mut c, receipts_order())
+    assert turn(mut c, 0) == "" && c.alarm is .None && turn(mut c, 1000) == ""
+    enter(mut c, 1, 0)
+    assert turn(mut c, 2000) == "" && rest_of(c) == 30 && silence_of(c, errand) is .None
+    leave(mut c, 1)
+    assert turn(mut c, 2020) == "" && c.alarm is .None && turn(mut c, 3000) == ""
+    enter(mut c, 2, 0)
+    assert turn(mut c, 4000) == "" && rest_of(c) == 10
+    assert turn_at(mut c, c.now + 10 * SECOND - 1) == "" && silence_of(c, errand) is .None
+    assert turn(mut c, 4010) == "" && silence_of(c, errand) == .Some(.NoFitNode)
+    // If there is one that could have done it, it has failed.
+    enter(mut c, 3, std.u32.MAX)
+    assert silence_of(c, errand) == .Some(.NoGoodAnswer)
+    let other = give(mut c, receipts_order())
+    assert silence_of(c, other) is .None && silence_of(c, 99) is .None
+    praise(mut c, errand, 3)
+    assert silence_of(c, errand) is .None
+}
+
+test "the time in which this computer slept doesn't count" {
+    let c = courier_with(1)
+    let errand = give(mut c, receipts_order())
+    assert turn(mut c, 0) == "ask 1" && rest_of(c) == 3
+    // It wanted to be called after 3 seconds.
+    assert turn(mut c, 5000) == "forget 1" && silence_of(c, errand) is .None && rest_of(c) == 2
+    assert turn(mut c, 5002) == "ask 1" && c.errands[0].waited == 5 * SECOND
+}
+
+test "an answer that can't be judged yet doesn't keep others from being asked" {
+    let c = courier_with(3)
+    let errand = give(mut c, receipts_order())
+    let _ = turn(mut c, 0)
+    advance(mut c, c.now + 2 * SECOND)
+    answer_to(mut c, 1)
+    assert take_answers(mut c, errand).len() == 1 && turn(mut c, 2) == ""
+    // The three seconds count from when it was asked.
+    assert rest_of(c) == 1 && turn_at(mut c, c.now + SECOND - 1) == "" && turn(mut c, 3) == "ask 2, ask 3"
+    answer_to(mut c, 2)
+    // The ten seconds count from when the answer came. Then it is bad. There is nothing to forget.
+    assert turn_at(mut c, c.now + 9 * SECOND - 1) == "" && is_undecided(c, errand, 1)
+    assert turn(mut c, 12) == "" && !is_undecided(c, errand, 1) && is_undecided(c, errand, 2)
+    assert c.errands[0].failed == [1]
+    assert take_answers(mut c, errand).len() == 1
+}
+
+test "of an errand's answers, one of each of ten peers can wait to be judged" {
+    let c = courier_with(12)
+    let errand = give(mut c, Order { wanted: 12, ..receipts_order() })
+    let _ = turn(mut c, 0)
+    for peer in [3u64, 1, 4, 2, 5, 6, 7, 8, 9, 10] {
+        advance(mut c, c.now + 1)
+        answer_to(mut c, peer)
+    }
+    assert is_undecided(c, errand, 3)
+    answer_to(mut c, 11)
+    // The one that came first makes room, also if the question hasn't seen it yet.
+    assert !is_undecided(c, errand, 3) && c.errands[0].failed == [3]
+    assert [a.peer for a in take_answers(mut c, errand)] == [1, 4, 2, 5, 6, 7, 8, 9, 10, 11]
+    answer_to(mut c, 12)
+    assert !is_undecided(c, errand, 1) && is_undecided(c, errand, 4)
+}
+
+test "a peer that leaves takes its open requests along, but not its answers" {
+    let c = courier_with(3)
+    let errand = give(mut c, receipts_order())
+    let _ = turn(mut c, 0)
+    let request = request_to(c, 1)
+    leave(mut c, 1)
+    deliver(mut c, 1, request, .Unknown)
+    assert take_answers(mut c, errand).is_empty() && turn(mut c, 1) == "ask 2"
+    answer_to(mut c, 2)
+    leave(mut c, 2)
+    assert take_answers(mut c, errand).len() == 1 && is_undecided(c, errand, 2)
+    assert turn(mut c, 1) == "" && turn(mut c, 4) == "ask 3"
+    praise(mut c, errand, 2)
+    assert !is_undecided(c, errand, 2) && c.errands[0].served == 1 && c.errands[0].good.is_empty()
+    // A bad answer of a peer that is gone is nobody's fault any more, whenever it leaves.
+    leave(mut c, 3)
+    blame(mut c, errand, 3)
+    assert c.errands[0].failed.is_empty()
+    enter(mut c, 4, std.u32.MAX)
+    let other = give(mut c, receipts_order())
+    assert turn(mut c, 4) == "ask 4"
+    answer_badly(mut c, other, 4)
+    assert c.errands[1].failed == [4]
+    leave(mut c, 4)
+    assert c.errands[1].failed.is_empty() && !is_exhausted(c, 99) && is_exhausted(c, other)
+}
+
+test "the end of an errand or of a question ends the requests that belong to it" {
+    let c = courier_with(4)
+    c.question = 1
+    let first = give(mut c, receipts_order())
+    let _ = give(mut c, receipts_order())
+    c.question = 2
+    let _ = give(mut c, Order { wanted: 2, ..receipts_order() })
+    assert turn(mut c, 0) == "ask 1, ask 2, ask 3, ask 4"
+    answer_to(mut c, 3)
+    finish(mut c, first)
+    finish(mut c, first)
+    assert turn(mut c, 0) == "forget 1"
+    end_question(mut c, 1)
+    assert turn(mut c, 0) == "forget 2" && c.errands.len() == 1
+    end_question(mut c, 2)
+    // Peer 3 has answered already.
+    assert turn(mut c, 0) == "forget 4" && c.errands.is_empty() && c.alarm is .None
+    // Nothing of this is known any more.
+    praise(mut c, first, 1)
+    blame(mut c, first, 1)
+    assert !is_exhausted(c, first) && take_answers(mut c, first).is_empty()
+}
+
+test "a peer that is announced twice counts once" {
+    let c = courier_with(1)
+    enter(mut c, 1, 0)
+    assert c.peers.len() == 1 && c.peers[0].services == std.u32.MAX
+}

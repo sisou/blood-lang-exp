@@ -79,3 +79,11 @@ priv fn doubt_text(doubt: albatross_light.sync.Doubt) -> str {
         .Start => "the nodes don't have the block that this client starts from: is this the right network?",
     }
 }
+
+/// Why nodes couldn't help with a question.
+priv fn silence_text(why: albatross_light.lookup.Silence) -> str {
+    match why {
+        .NoFitNode => "no answer: none of the connected nodes can prove this",
+        .NoGoodAnswer => "no answer: the nodes didn't answer, or didn't prove what they said",
+    }
+}

@@ -99,6 +99,7 @@ pub fn load_history_replies() -> Vec<Reply>
     replies
 }
 
+/// An answer in hex, and the request that it belongs to.
 priv fn reply_to(request: std.json.Cursor, answer: std.json.Cursor) -> Reply fails { std.json.Bad, std.Malformed } {
     Reply { request: std.enc.hex_decode_vec(request.as_str()?)?, answer: std.enc.hex_decode_vec(answer.as_str()?)? }
 }

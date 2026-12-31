@@ -1,4 +1,5 @@
-/// The command line program: a network that is followed live, genesis blocks, encoded blocks and recorded chains.
+/// The command line program: a network that is followed live, accounts and what has happened to them, payments, keys,
+/// genesis blocks, encoded blocks and recorded chains.
 namespace albatross_light.cli
 
 /// Follow the chain of Nimiq's Albatross protocol the way a light client does.
@@ -7,17 +8,59 @@ namespace albatross_light.cli
 In the output of replay, a macro step jumps ahead to a macro block and a pico step to a trusted
 election block. A step is the same as upstream if the result, the events and the heads are.
 
-sync runs until it is ended with Ctrl-C. Its times are in UTC. Blocks up to the last final one can't be
-replaced any more, later ones can. The last election block that it gets to is written to a file in
-~/.local/state/albatross-light, or $$XDG_STATE_HOME/albatross-light if that is set. The next run trusts this
-block and goes on from there, unless the nodes don't have it.
+sync runs until it is ended with Ctrl-C. All times are in UTC. Blocks up to the last final one can't be
+replaced any more, later ones can.
 
-Exit status: 0 if all went well, 1 if a file is no good, a replay differs, a chain can't be followed or
-sync --once is ended too early, 2 for wrong arguments.
+account, history and transaction show what nodes can prove. The first answer can depend on the latest
+blocks, which can still be replaced, so these commands wait until that is ruled out, or until Ctrl-C.
+On main and test, every 60th block makes itself and all blocks before it final. Blocks that have come by
+then can have changed something again. Nobody can prove that history has found everything.
+
+These commands and send need nodes, and wait for them until Ctrl-C if they can't reach any or if too few
+agree with each other. The nodes see the internet address of your computer.
+
+The last election block that a command gets to is written to a file in ~/.local/state/albatross-light,
+or $$XDG_STATE_HOME/albatross-light if that is set. The next run trusts this block and goes on from there,
+unless the nodes don't have it.
+
+Exit status: 0 if all went well, 1 if a file, an address, a hash or a number is no good, a replay differs,
+a chain can't be followed, no node can prove an answer, or not any more, a payment wasn't sent, has failed
+or never will arrive, or a command is ended too early, 2 if the command line can't be understood, 3 if a
+payment was sent and it isn't certain yet what becomes of it.
 """)
 priv enum Args {
     /// Connect to a network and follow its chain
     Sync(Follow)
+    /// Show what addresses own, with a proof for everything
+    Account(Owned)
+    /// Show what has happened to an address, with a proof for everything
+    History(Story)
+    /// Show the transaction with a certain hash, with a proof
+    Transaction(Search)
+    @cli.Command(help: """
+        Pay somebody, and wait until the payment has arrived or never will
+
+        It checks what it can, shows the payment and asks before it signs it. Then it hands
+        it to nodes until it's in a final block, or can't get into the chain any more.
+
+        If you end send before that, the payment can still arrive. Then the exit status is
+        3, and send tells you the last block that can have the payment, and how to look it
+        up. Don't send it again before that block is final, or both can be paid.
+
+        Everybody can see a payment and its message for ever. The nodes that get it first
+        also see the internet address of your computer.
+        """)
+    Send(Payout)
+    /// Make a new key in a new file, and show its address
+    Keygen {
+        @cli.Command(positional: true, help: "The file, which must not exist yet")
+        file: cli.RawOperand
+    }
+    /// Show the address of the key in a file
+    Address {
+        @cli.Command(positional: true, help: "A file that keygen made")
+        file: cli.RawOperand
+    }
     /// Show the genesis block that a client of a network starts from
     Genesis {
         @cli.Command(positional: true, default: "main", help: "The network")
@@ -38,7 +81,7 @@ priv enum Args {
 }
 
 /// The networks whose genesis block is built in.
-@derive(Copy, cli.Value)
+@derive(Copy, Eq, cli.Value)
 priv enum Network { Main, Test, Unit }
 
 priv fn network_id(network: Network) -> albatross_light.block.NetworkId {
@@ -47,14 +90,28 @@ priv fn network_id(network: Network) -> albatross_light.block.NetworkId {
 
 /// The program.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live, albatross_light.transport.Names.Threaded } {
-        cli.run_as<Args>("", "") { args => perform(args) }
+    provide { std.sys.Host, std.sys.Threads.Live, albatross_light.transport.Names.Threaded } { start() }
+}
+
+/// Reads the arguments and does what they say. Returns the exit status.
+priv fn start() -> u8 needs { System } {
+    let args = cli.try_parse_env_as<Args>("", "") catch {
+        usage => {
+            // The list of all commands has one line for each of them. The rest is in the help of the command.
+            let all = cli.describe<Args>("")
+            if usage.message == cli.help(all, cli.ROOT_CMD, .Long) {
+                usage.message = cli.help(all, cli.ROOT_CMD, .Short)
+            }
+            return cli.report(usage)
+        }
     }
+    perform(args)
 }
 
 /// What the commands need from the system.
 priv bundle System = {
-    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.TlsRoots, std.sys.Process, albatross_light.transport.Services
+    std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.TlsRoots, std.sys.Process
+    albatross_light.transport.Services
 }
 
 /// Does what the arguments say. Returns the exit status.
@@ -62,6 +119,12 @@ priv fn perform(args: Args) -> u8 needs { System } {
     try {
         match args {
             .Sync(plan) => follow(plan)?,
+            .Account(plan) => show_accounts(plan)?,
+            .History(plan) => show_history(plan)?,
+            .Transaction(plan) => show_transaction(plan)?,
+            .Send(plan) => send(plan)?,
+            .Keygen(file) => make_key(file)?,
+            .Address(file) => show_address(file)?,
             .Genesis(network) => show_genesis(network)?,
             .Block(file) => show_block(file)?,
             .Replay { first, more } => {
@@ -79,9 +142,17 @@ priv fn perform(args: Args) -> u8 needs { System } {
 }
 
 /// Says on standard error what went wrong.
-priv fn complain(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("albatross-light: $what") }
+priv fn complain(what: str) needs { std.sys.Stdio } { insist("albatross-light: $what\n") }
 
-/// Why a file is no good.
+/// Writes something to standard error that the user has to know. If that fails, for example because nobody reads it any
+/// more, it goes to standard output. If that fails as well, the exit status has to do.
+priv fn insist(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? ()
+    }
+}
+
+/// Why the program can't do what it was told, as text for the user.
 priv struct Unusable { reason: str }
 
 /// The bytes of a file or, for `-`, of standard input.

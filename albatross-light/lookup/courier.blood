@@ -1,0 +1,244 @@
+/// Errands: requests that a question wants to have answered, by whichever node. The question says which answers are
+/// good. Which node to ask, how often, how long to wait and when to try another one is decided here and in
+/// `delivery.blood`.
+namespace albatross_light.lookup
+
+/// A second in the unit of all times here.
+priv const SECOND: u64 = 1_000_000_000
+
+/// An errand that brings nothing good for so long has failed.
+priv const PATIENCE: u64 = 30 * SECOND
+
+/// The first number for requests of questions. Those of `Sync` count from 1.
+priv const FIRST_REQUEST: u64 = 1 << 63
+
+/// What a question wants to be done.
+priv struct Order {
+    what: albatross_light.messages.Request
+    /// The service bits that a peer needs for it, see `albatross_light.messages.ACCOUNTS_PROOF` and the others.
+    services: u32
+    /// How many good answers are wanted, each from another peer. So many are asked at the same time.
+    wanted: u64 = 1
+    /// Peers to ask before all others.
+    prefer: Vec<u64> = []
+    /// If there are any, nobody else is asked, whoever comes.
+    only: Vec<u64> = []
+    /// Peers not to ask at all.
+    avoid: Vec<u64> = []
+}
+
+/// A peer that was asked, until it has failed or its answer was judged.
+@derive(Copy)
+priv struct Attempt {
+    peer: u64
+    request: u64
+    asked_at: u64
+    /// When the answer came, which the question can't judge yet.
+    answered_at: Option<u64>
+}
+
+/// An answer that the question hasn't looked at. The peer can be gone.
+priv struct Answer { peer: u64, response: albatross_light.messages.Response }
+
+priv struct Errand {
+    number: u64
+    question: u64
+    order: Order
+    given_at: u64
+    attempts: Vec<Attempt>
+    answers: Vec<Answer>
+    /// Whether anybody was asked.
+    was_sent: bool
+    /// How many good answers there were.
+    served: u64
+    /// The connected peers that aren't asked again: those whose answer was good, and those that failed.
+    good: Vec<u64>
+    failed: Vec<u64>
+    /// The connected peers that have had their turn without a good answer, also if they can be asked again.
+    tried: Vec<u64>
+    /// When those that failed can be asked again, once nobody else could be asked.
+    again_at: Option<u64>
+    /// How long that will take the next time.
+    pause: u64
+    /// How long the errand has been open while there was a peer.
+    waited: u64
+}
+
+/// All errands of all questions, and the peers that can do them.
+priv struct Courier {
+    peers: Vec<Peer>
+    errands: Vec<Errand>
+    publications: Vec<Publication>
+    /// The question that is being looked at. New errands and publications belong to it.
+    question: u64
+    now: u64
+    /// Whether there was a peer at that time.
+    had_peers: bool
+    /// For how long there was a peer, all in all. Time in which this computer slept doesn't count.
+    awake: u64
+    /// The head of our chain and the number of its last macro block at the last look. `None` before the first one.
+    head: Option<albatross_light.block.BlockHash>
+    macro_number: u32
+    /// When the last macro block came or the last blocks were replaced.
+    turned_at: Option<u64>
+    /// When to look at all questions again if nothing happens. Each look finds that out anew.
+    alarm: Option<u64>
+    last_errand: u64
+    last_request: u64
+    /// Counts requests, to tell which peer had the longest rest.
+    uses: u64
+    /// What the caller of the desk has to do.
+    actions: Vec<Action>
+}
+
+priv fn new_courier() -> Courier {
+    Courier {
+        peers: [], errands: [], publications: [], question: 0, now: 0, had_peers: false, awake: 0, head: .None
+        macro_number: 0, turned_at: .None, alarm: .None, last_errand: 0, last_request: FIRST_REQUEST, uses: 0
+        actions: []
+    }
+}
+
+/// The place of an errand. `None` if it was finished.
+priv fn errand_at(c: Courier, number: u64) -> Option<u64> { c.errands.find_index { e => e.number == number } }
+
+/// Starts an errand and returns its number. It stays open until `finish` or the end of the question, even if there were
+/// enough good answers.
+priv fn give(mut c: Courier, move order: Order) -> u64 {
+    c.last_errand += 1
+    c.errands.push(Errand {
+        number: c.last_errand, question: c.question, order, given_at: c.now, attempts: [], answers: []
+        was_sent: false, served: 0, good: [], failed: [], tried: [], again_at: .None, pause: PAUSE, waited: 0
+    })
+    c.last_errand
+}
+
+/// Whether anybody was asked to do an errand.
+priv fn was_sent(c: Courier, errand: u64) -> bool { errand_at(c, errand) is .Some(i) && c.errands[i].was_sent }
+
+/// The answers that have come since the last call. Each of them has to be judged with `praise` or `blame`. As long as
+/// that isn't possible, the question can keep it until `is_undecided` says no.
+priv fn take_answers(mut c: Courier, errand: u64) -> Vec<Answer> {
+    let .Some(i) = errand_at(c, errand) else { return [] }
+    std.mem.take(mut c.errands[i].answers)
+}
+
+/// The answer of this peer was good.
+priv fn praise(mut c: Courier, errand: u64, peer: u64) {
+    let .Some(i) = errand_at(c, errand) else { return }
+    c.errands[i].attempts.retain { a => a.peer != peer }
+    c.errands[i].served += 1
+    if peer_at(c, peer) is .Some(p) {
+        c.errands[i].good.push(peer)
+        c.peers[p].is_proven = true
+        set_failing(mut c, peer, kind_of(c.errands[i].order.what), false)
+    }
+}
+
+/// The answer of this peer was wrong or of no use, so others have to be asked.
+priv fn blame(mut c: Courier, errand: u64, peer: u64) {
+    if errand_at(c, errand) is .Some(i) { fail_attempt(mut c, i, peer) }
+}
+
+/// Whether an answer of this peer still waits to be judged. After `GIVE_UP`, it counts as bad.
+priv fn is_undecided(c: Courier, errand: u64, peer: u64) -> bool {
+    errand_at(c, errand) is .Some(i) && c.errands[i].attempts.any({ a => a.peer == peer && a.answered_at is .Some(_) })
+}
+
+/// Whether every peer that is fit for this errand has had its turn. A question can make do with what it has then.
+/// Otherwise those that failed are asked again and again, with pauses.
+priv fn is_exhausted(c: Courier, errand: u64) -> bool {
+    let .Some(i) = errand_at(c, errand) else { return false }
+    let e = c.errands[i]
+    c.peers.all { p => !is_fit(p, e.order) || e.good.contains(p.id) || e.tried.contains(p.id) }
+}
+
+/// Whether this peer has had its turn. If others wait for another turn, which is so if somebody has had its turn
+/// already or if `has_others`, it has no more than `time` for a good answer, and nobody waits until it can be asked
+/// again.
+priv fn is_done(mut c: Courier, errand: u64, peer: u64, time: u64, has_others: bool) -> bool {
+    let .Some(i) = errand_at(c, errand) else { return true }
+    let e = c.errands[i]
+    if e.good.contains(peer) || e.tried.contains(peer) { return true }
+    if e.tried.is_empty() && !has_others { return false }
+    if e.attempts.find_index({ a => a.peer == peer }) is .Some(k) {
+        let until = e.attempts[k].asked_at.saturating_add(time)
+        wake_at(mut c, until)
+        return until <= c.now
+    }
+    !e.tried.is_empty() && is_resting(c, peer, kind_of(e.order.what))
+}
+
+/// Whether this peer has said that it was asked too often for such things.
+priv fn is_resting(c: Courier, peer: u64, kind: Kind) -> bool {
+    peer_at(c, peer) is .Some(i) && lane_of(c.peers[i], kind).rest_until > c.now
+}
+
+/// Has all questions looked at again when a peer can be asked again that is resting now.
+priv fn wake_after_rest(mut c: Courier, kind: Kind) {
+    for at in [lane_of(p, kind).rest_until for p in c.peers] { wake_at(mut c, at) }
+}
+
+/// The peers that have had their turn without a good answer.
+priv fn tried_for(c: Courier, errand: u64) -> Vec<u64> {
+    if errand_at(c, errand) is .Some(i) { c.errands[i].tried.clone() } else { [] }
+}
+
+/// Whether those who were to be asked are gone or don't do such errands.
+priv fn is_orphaned(c: Courier, errand: u64) -> bool {
+    let .Some(i) = errand_at(c, errand) else { return false }
+    let order = c.errands[i].order
+    !order.only.is_empty() && !c.peers.any({ p => is_fit(p, order) })
+}
+
+/// Why there was no good answer, once it's time to give up: after `PATIENCE`, in which at least one peer was connected.
+priv fn silence_of(c: Courier, errand: u64) -> Option<Silence> {
+    let .Some(i) = errand_at(c, errand) else { return .None }
+    let e = c.errands[i]
+    if e.served > 0 || e.waited < PATIENCE { return .None }
+    .Some(if c.peers.any({ p => is_fit(p, e.order) }) { .NoGoodAnswer } else { .NoFitNode })
+}
+
+/// Ends an errand. If an answer is still to come, nobody waits for it any more.
+priv fn finish(mut c: Courier, errand: u64) {
+    if errand_at(c, errand) is .Some(i) && c.errands.try_remove(i) is .Some(e) {
+        for a in e.attempts {
+            if a.answered_at is .Some(_) { continue }
+            c.actions.push(.Forget { peer: a.peer, request: a.request })
+            // It had time enough.
+            if is_late(c, a) { disprove(mut c, a.peer, kind_of(e.order.what)) }
+        }
+    }
+}
+
+/// Ends everything that belongs to a question.
+priv fn end_question(mut c: Courier, question: u64) {
+    for errand in [e.number for e in c.errands if e.question == question] { finish(mut c, errand) }
+    c.publications.retain { p => p.question != question }
+}
+
+/// Takes note of a new macro block, and of blocks that were replaced.
+priv fn note_chain(mut c: Courier, chain: albatross_light.chain.Blockchain) {
+    let (head, number) = (chain.head().hash(), macro_number(chain))
+    if c.head is .Some(last) {
+        let is_there = chain.info(last) is .Some(info) && info.on_main_chain
+        if !is_there || number != c.macro_number { c.turned_at = .Some(c.now) }
+    }
+    c.head = .Some(head)
+    c.macro_number = number
+}
+
+/// Whether so much time has passed since `awake` was `start`, without the time in which there was no peer to ask. If
+/// not, all questions are looked at again when it has.
+priv fn has_waited(mut c: Courier, start: u64, time: u64) -> bool {
+    let waited = c.awake.saturating_sub(start)
+    if waited >= time { return true }
+    if !c.peers.is_empty() { wake_at(mut c, c.now.saturating_add(time - waited)) }
+    false
+}
+
+/// Has all questions looked at again at this time, if nothing happens before. A time that has passed doesn't count.
+/// This holds until the next look, so it has to be said each time.
+priv fn wake_at(mut c: Courier, at: u64) {
+    if at > c.now { c.alarm = .Some(std.num.min(at, c.alarm ?? at)) }
+}

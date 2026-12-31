@@ -247,10 +247,10 @@ priv fn is_open(s: Sync, job: Job) -> bool {
 priv fn ask(mut s: Sync, i: u64, job: Job, mut actions: Vec<Action>) -> bool {
     let now = s.now
     let allowed = match job {
-        .Head => spend(mut s.peers[i].heads, now),
-        .Epochs { .. } => spend(mut s.peers[i].epoch_lists, now),
-        .Start(_) | .Election { .. } => spend(mut s.peers[i].elections, now),
-        .Fill(_) => spend(mut s.peers[i].fills, now),
+        .Head => s.peers[i].heads.spend(now),
+        .Epochs { .. } => s.peers[i].epoch_lists.spend(now),
+        .Start(_) | .Election { .. } => s.peers[i].elections.spend(now),
+        .Fill(_) => s.peers[i].fills.spend(now),
     }
     if !allowed { return false }
     if job == .Head {

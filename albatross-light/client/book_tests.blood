@@ -9,10 +9,13 @@ priv fn learned(number: u64) -> albatross_light.transport.Address {
     albatross_light.transport.Address { host: "node$number.example", port: 443, secure: true }
 }
 
+priv const ACCOUNTS: u32 = albatross_light.messages.ACCOUNTS_PROOF
+priv const INDEX: u32 = albatross_light.messages.TRANSACTION_INDEX
+
 /// A book with so many addresses of each kind. No node has told more of them than its share.
 priv fn book_of(seeds: u64, others: u64) -> Book {
     let book = Book.new([seed(n) for n in 0..seeds], 7)
-    for n in 0..others { book.learn(learned(n), n / SHARE, 0) }
+    for n in 0..others { book.learn(learned(n), ACCOUNTS, n / SHARE, 0) }
     book
 }
 
@@ -200,12 +203,12 @@ test "offline, addresses that were good are tried more often than the others" {
 
 test "only secure addresses are learned, and each only once" {
     let book = book_of(1, 0)
-    book.learn(albatross_light.transport.Address { host: "192.168.0.1", port: 80, secure: false }, 0, 0)
+    book.learn(albatross_light.transport.Address { host: "192.168.0.1", port: 80, secure: false }, ACCOUNTS, 0, 0)
     assert book.entries.len() == 1
-    for _ in 0..2 { book.learn(learned(1), 0, 0) }
+    for _ in 0..2 { book.learn(learned(1), ACCOUNTS, 0, 0) }
     assert book.entries.len() == 2
     // A node can't make one of ours into one that can be forgotten.
-    book.learn(seed(0), 0, 0)
+    book.learn(seed(0), ACCOUNTS, 0, 0)
     assert book.entries.len() == 2 && book.entries.count({ entry => entry.seed }) == 1
 }
 
@@ -217,8 +220,8 @@ test "a hundred learned addresses are enough" {
     for _ in 0..3 { book.ended(place, .Unreached, 0) }
     // It stays until there is something better.
     assert book.entries.len() == 103
-    book.learn(learned(500), 20, 0)
-    book.learn(learned(501), 20, 0)
+    book.learn(learned(500), ACCOUNTS, 20, 0)
+    book.learn(learned(501), ACCOUNTS, 20, 0)
     assert book.entries.len() == 103 && has(book, 500) && !has(book, 501)
 }
 
@@ -227,14 +230,14 @@ priv fn known(book: Book, end: u64) -> Vec<u64> { [n for n in 0..end if has(book
 
 test "a node can fill the book, but others get their share from it" {
     let book = book_of(1, 0)
-    for n in 0u64..150 { book.learn(learned(n), 1, 0) }
+    for n in 0u64..150 { book.learn(learned(n), ACCOUNTS, 1, 0) }
     assert known(book, 150) == [n for n in 0u64..100]
     for teller in 2u64..=8 {
-        for n in 0u64..50 { book.learn(learned(teller * 1000 + n), teller, 0) }
+        for n in 0u64..50 { book.learn(learned(teller * 1000 + n), ACCOUNTS, teller, 0) }
         assert count_told(book, teller) == SHARE && count_told(book, 1) == 100 - (teller - 1) * SHARE
     }
     // When everybody has the same, nobody gives anything any more.
-    for n in 0u64..50 { book.learn(learned(9000 + n), 9, 0) }
+    for n in 0u64..50 { book.learn(learned(9000 + n), ACCOUNTS, 9, 0) }
     assert count_told(book, 9) == 100 - 8 * SHARE && count_told(book, 1) == SHARE
     assert book.entries.len() == 101
 }
@@ -245,7 +248,7 @@ test "a node that has its share only replaces what it told itself" {
     for entry in book.entries[1..15].to_vec() {
         for _ in 0..3 { book.ended(entry.place, .Unreached, 0) }
     }
-    for n in 100u64..105 { book.learn(learned(n), 1, 0) }
+    for n in 100u64..105 { book.learn(learned(n), ACCOUNTS, 1, 0) }
     assert known(book, 105) == [n for n in 0u64..102 if n != 12 && n != 13]
 }
 
@@ -261,7 +264,7 @@ test "what is given up first" {
     let gone: Vec<u64> = []
     for n in 100u64..106 {
         let before = known(book, 106)
-        book.learn(learned(n), 20, 0)
+        book.learn(learned(n), ACCOUNTS, 20, 0)
         let after = known(book, 106)
         for m in before { if !after.contains(m) { gone.push(m) } }
     }
@@ -272,13 +275,13 @@ test "what is given up first" {
 test "a client is never stuck with addresses that were good once" {
     for is_short in [false, true] {
         let book = book_of(1, 0)
-        for n in 0u64..100 { book.learn(learned(n), 1, 0) }
+        for n in 0u64..100 { book.learn(learned(n), ACCOUNTS, 1, 0) }
         for entry in book.entries[1..].to_vec() {
             book.ended(entry.place, .Useful, 0)
             for _ in 0..3 { book.ended(entry.place, .Unreached, 0) }
         }
         book.is_short = is_short
-        for n in 100u64..130 { book.learn(learned(n), 1, 0) }
+        for n in 100u64..130 { book.learn(learned(n), ACCOUNTS, 1, 0) }
         assert known(book, 130).len() == 100 && [n for n in 100u64..130 if !has(book, n)].is_empty()
     }
 }
@@ -307,7 +310,7 @@ test "addresses of no use make room for others" {
         for place in [entry.place for entry in book.entries if !entry.seed][..3] {
             for _ in 0..times { book.ended(place, how, 0) }
         }
-        for n in 100u64..105 { book.learn(learned(n), 20, 0) }
+        for n in 100u64..105 { book.learn(learned(n), ACCOUNTS, 20, 0) }
         assert book.entries.len() == 101
         assert [n for n in 100u64..105 if has(book, n)] == [100, 101, 102]
     }
@@ -319,10 +322,10 @@ test "an address that nobody tells any more makes room for others" {
     // One is in use, one was of use before, and one was told again, by whomever.
     book.entries[1].busy = true
     book.ended(places[1], .Useful, 0)
-    book.learn(learned(2), 30, 1800 * SECOND)
-    book.learn(learned(100), 20, 3600 * SECOND - 1)
+    book.learn(learned(2), ACCOUNTS, 30, 1800 * SECOND)
+    book.learn(learned(100), ACCOUNTS, 20, 3600 * SECOND - 1)
     assert !has(book, 100)
-    for n in 100u64..250 { book.learn(learned(n), n / 10, 3600 * SECOND) }
+    for n in 100u64..250 { book.learn(learned(n), ACCOUNTS, n / 10, 3600 * SECOND) }
     assert book.entries.len() == 101
     assert [n for n in 0u64..250 if has(book, n)] == [n for n in 0u64..197 if n < 3 || n >= 100]
 }
@@ -336,19 +339,19 @@ test "the client expects to be connected to as many nodes as it knows to exist" 
     book.ended(places[2], .Unreached, 0)
     assert book.len() == 2
     // It counts as soon as it is connected, whatever was before.
-    book.joined(places[2])
+    book.joined(places[2], ACCOUNTS)
     assert book.len() == 3
     book.ended(places[2], .Failed, 0)
     assert book.len() == 3
     // It doesn't any more when it has failed too often, until it's back.
     book.ended(places[2], .Unreached, 0)
     assert book.len() == 2
-    book.joined(places[2])
+    book.joined(places[2], ACCOUNTS)
     assert book.len() == 3
     // Two addresses of the same node are one.
     book.ended(places[1], .Duplicate, 0)
     assert book.len() == 2
-    book.joined(places[1])
+    book.joined(places[1], ACCOUNTS)
     assert book.len() == 3
 }
 
@@ -408,13 +411,16 @@ test "once nothing can be picked, the time of the next attempt is right" (seed: 
     let book = book_of(rng.below(10), rng.below(10))
     let now: u64 = 0
     let used: Vec<u64> = []
+    let lacked = false
     for _ in 0..200 {
         while book.pick(now, WANTED) is .Some((place, _)) { used.push(place) }
-        assert used.len() <= WANTED
-        if used.len() < WANTED && book.next() is .Some(at) {
+        assert used.len() <= WANTED + if lacked { EXTRA } else { 0 }
+        if book.next() is .Some(at) {
             assert at > now
             let later = book.clone()
             assert later.pick(at - 1, WANTED) is .None && later.pick(at, WANTED) is .Some(_)
+        } else {
+            assert book.pick(now + 1_000_000 * SECOND, WANTED) is .None
         }
         // Something ends, or time passes, or nodes are found or lost.
         now += rng.below(20 * SECOND)
@@ -424,6 +430,99 @@ test "once nothing can be picked, the time of the next attempt is right" (seed: 
             let how = [Ending.Useful, .Failed, .Unreached, .Offline, .Duplicate, .Banned][rng.below(6)]
             book.ended(place, how, now)
         }
-        if rng.below(4) == 0 { book.learn(learned(rng.below(50)), rng.below(4), now) }
+        let services = [ACCOUNTS, INDEX, ACCOUNTS | INDEX][rng.below(3)]
+        if rng.below(4) == 0 { book.learn(learned(rng.below(50)), services, rng.below(4), now) }
+        if !used.is_empty() && rng.below(4) == 0 { book.joined(used[rng.below(used.len())], services) }
+        book.lacks = [0u32, 0, INDEX, ACCOUNTS | INDEX][rng.below(4)]
+        lacked = lacked || book.lacks != 0
     }
+}
+
+/// A book with ten seeds of which nobody knows what they offer, ten learned nodes from 0 on that only have accounts,
+/// and so many from 100 on that have an index as well.
+priv fn book_with_index(count: u64) -> Book {
+    let book = book_of(10, 10)
+    for n in 0..count { book.learn(learned(100 + n), ACCOUNTS | INDEX, 50 + n, 0) }
+    book
+}
+
+/// How many of these hosts are seeds, learned ones without an index, and learned ones with one.
+priv fn kinds_of(hosts: Vec<str>) -> (u64, u64, u64) {
+    let seeds = hosts.count { host => host.starts_with("seed") }
+    let fit = hosts.count { host => host.starts_with("node10") && host.len() == "node100.example".len() }
+    (seeds, hosts.len() - seeds - fit, fit)
+}
+
+test "if something lacks, the nodes that offer it are called first" {
+    for (count, first) in [(1u64, 1u64), (3, 3), (6, 6), (9, 6)] {
+        let book = book_with_index(count)
+        book.lacks = INDEX
+        let hosts = picked(mut book, 0, WANTED)
+        // The others get no more than half of the usual places, so there are always as many seeds as usual.
+        assert kinds_of(hosts[..first].to_vec()) == (0, 0, first)
+        let (seeds, others, fit) = kinds_of(hosts)
+        assert hosts.len() == WANTED + EXTRA && seeds >= 4 && fit == first && others == 4u64.saturating_sub(first)
+    }
+}
+
+test "a client with all its connections makes two more while something lacks" {
+    let book = book_with_index(6)
+    for i in 0..book.entries.len() {
+        if book.entries[i].seed { book.entries[i].services = .Some(ACCOUNTS) }
+        // Those with an index come later than the usual connections are made.
+        if book.entries[i].services == .Some(ACCOUNTS | INDEX) { book.entries[i].ended_at = 100 * SECOND }
+    }
+    assert kinds_of(picked(mut book, 0, WANTED)) == (4, 4, 0)
+    assert picked(mut book, 100 * SECOND, WANTED).is_empty() && book.next() is .None
+    for (lacks, count) in [
+        (INDEX, 2u64), (INDEX | ACCOUNTS, 2)
+        // All of it has to be offered by the same node.
+        (INDEX | albatross_light.messages.FULL_BLOCKS, 0)
+    ] {
+        let later = book.clone()
+        later.lacks = lacks
+        assert later.next() == if count > 0 { .Some(100 * SECOND) } else { .None }
+        assert kinds_of(picked(mut later, 100 * SECOND, WANTED)) == (0, 0, count) && later.next() is .None
+    }
+}
+
+test "a seed is asked for what lacks unless it has said that it doesn't offer it" {
+    for (services, count) in [(Option<u32>.None, 2u64), (.Some(ACCOUNTS), 0), (.Some(ACCOUNTS | INDEX), 2)] {
+        let book = book_of(10, 0)
+        assert picked(mut book, 0, WANTED).len() == WANTED
+        for entry in book.entries.clone() {
+            if entry.busy { continue }
+            if services is .Some(known) {
+                book.joined(entry.place, known)
+                book.ended(entry.place, .Useful, 0)
+            }
+            // Anybody can say this, so it doesn't matter.
+            book.learn(entry.address, ACCOUNTS, 77, 0)
+        }
+        book.lacks = INDEX
+        assert picked(mut book, 100 * SECOND, WANTED).len() == count
+    }
+}
+
+/// What the first entry's node is said to offer.
+priv fn offered(book: Book) -> Option<u32> { book.entries[0].services }
+
+test "what a node says of itself counts more than what others say" {
+    let book = book_of(0, 1)
+    let place = book.entries[0].place
+    assert offered(book) == .Some(ACCOUNTS)
+    // The latest news are the best as long as there was no connection.
+    book.learn(learned(0), INDEX, 5, 0)
+    book.ended(place, .Unreached, 0)
+    assert offered(book) == .Some(INDEX)
+    book.learn(learned(0), ACCOUNTS, 5, 0)
+    assert offered(book) == .Some(ACCOUNTS)
+    book.joined(place, INDEX)
+    book.learn(learned(0), ACCOUNTS, 5, 0)
+    assert offered(book) == .Some(INDEX)
+    book.ended(place, .Failed, 0)
+    book.learn(learned(0), ACCOUNTS, 5, 0)
+    assert offered(book) == .Some(INDEX)
+    book.joined(place, ACCOUNTS)
+    assert offered(book) == .Some(ACCOUNTS)
 }

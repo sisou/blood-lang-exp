@@ -1,0 +1,1038 @@
+namespace albatross_light.lookup
+
+/// Asks for something with this hash and lets the desk look at it.
+priv fn ask_for(mut s: Scene, hash: albatross_light.transaction.TransactionHash) -> u64 {
+    let question = s.desk.ask_transaction(hash)
+    look(mut s)
+    question
+}
+
+/// The transaction in the only finding since the last call.
+priv fn told_transaction(mut s: Scene) -> Shown fails { std.NotFound } {
+    let findings = take_findings(mut s)
+    if findings.len() != 1 { fail std.NotFound {} }
+    let .Transaction(shown) = findings[0] else { fail std.NotFound {} }
+    shown.clone()
+}
+
+/// A request for one proof.
+priv fn proof_request(hash: albatross_light.transaction.TransactionHash, block_number: Option<u32>)
+    -> albatross_light.messages.Request
+{
+    .Transactions { hashes: [hash], block_number }
+}
+
+test "a transaction is told once it is proven, and again when it is final" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 204)?
+        let past = past_of(s, "accounts")?
+        let _ = join(mut s, INDEX)
+        let entry = entries_of(past, hash_at(s, 203)?)[0].clone()
+        let question = ask_for(mut s, entry.hash())
+        assert asked_of(s, 1)?.what == proof_request(entry.hash(), .None)
+        answer_truly(mut s, past, 1)?
+        assert told_transaction(mut s)? == shown(entry, false)
+        while s.chain.head().block_number() < 231 { play(mut s)? }
+        assert take_findings(mut s).is_empty()
+        play(mut s)?
+        assert told_transaction(mut s)? == shown(entry, true) && s.ended == [question]
+        expect_log(mut s, [
+            "ask 1: 1 proofs", "tell $question: transaction in 203", "tell $question: transaction in 203, final"
+        ])
+        assert s.desk.next() is .None
+    }
+}
+
+test "what a macro block proves is final at once" {
+    provide { std.sys.SystemFs } {
+        // Before genesis, in the epochs that the election head names, in the last one, and before the last checkpoint.
+        for number in [100u32, 590, 850, 1000, 1101, 1133] {
+            let (s, past) = old_scene(1167)?
+            let _ = join(mut s, OLD_INDEX)
+            let entry = old_entry(past, number)?
+            let question = ask_for(mut s, entry.hash())
+            answer_truly(mut s, past, 1)?
+            assert told_transaction(mut s)? == shown(entry, true) && s.ended == [question]
+            expect_log(mut s, ["ask 1: 1 proofs", "tell $question: transaction in $number, final"])
+        }
+    }
+}
+
+test "an older election block counts once there are links to it" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        let _ = join(mut s, albatross_light.messages.TRANSACTION_INDEX)
+        let _ = join(mut s, albatross_light.messages.FULL_BLOCKS)
+        let entry = old_entry(past, 269)?
+        let question = ask_for(mut s, entry.hash())
+        answer_truly(mut s, past, 1)?
+        assert take_findings(mut s).is_empty()
+        assert asked_of(s, 2)?.what == .Elections { head: 1096, blocks: [328] }
+        answer_truly(mut s, past, 2)?
+        assert told_transaction(mut s)? == shown(entry, true) && s.ended == [question]
+        expect_log(mut s, [
+            "ask 1: 1 proofs", "ask 2: links to 1 blocks", "tell $question: transaction in 269, final"
+        ])
+    }
+}
+
+test "if a node knows no way to the block of its own proof, the proof doesn't count, and another node is asked" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        let entry = old_entry(past, 269)?
+        for bad in 0u64..3 {
+            let s = s.clone()
+            for _ in 0..2 { let _ = join(mut s, INDEX) }
+            // Both have done something good before.
+            for p in mut s.desk.courier.peers { p.is_proven = true }
+            let question = ask_for(mut s, entry.hash())
+            answer_truly(mut s, past, 1)?
+            // One that names the right block, but that nobody names.
+            let .Some(real) = macro_at(past, 456)?.as_macro() else { fail std.NotFound {} }
+            let header = real.header().to_owned()
+            header.timestamp += 1
+            let odd = albatross_light.block.MacroBlock.new(header, .None, .None)
+            assert odd.header().parent_election_hash == macro_at(past, 328)?.hash()
+            // In the last one, a block is missing on the way.
+            let answers: Vec<albatross_light.messages.Response> = [
+                .Elections([]), .Elections([odd]), .Elections([real.to_owned()])
+            ]
+            assert asked_of(s, 1)?.what == .Elections { head: 1096, blocks: [328] } && s.asked.len() == 1
+            reply(mut s, 1, answers[bad].clone())?
+            assert take_findings(mut s).is_empty() && !s.desk.courier.peers[0].is_proven
+            // The other one has to prove it with links of its own.
+            assert asked_of(s, 2)?.what == proof_request(entry.hash(), .None) && s.asked.len() == 1
+            answer_all(mut s, past, 2)?
+            assert told_transaction(mut s)? == shown(entry, true) && s.ended == [question]
+        }
+    }
+}
+
+test "just after the end of an epoch, nodes that don't have its last block yet prove older things a little later" {
+    provide { std.sys.SystemFs } {
+        for (nodes, late) in [(1u64, SECOND), (3, SECOND), (5, 2 * SECOND), (10, 4 * SECOND)] {
+            let (s, past) = quiet_scene(1096)?
+            let entry = old_entry(past, 330)?
+            for _ in 0..nodes { let _ = join(mut s, OLD_INDEX) }
+            let _ = ask_for(mut s, entry.hash())
+            let start = s.now
+            pass_with(mut s, 9 * SECOND) { mut s, asked =>
+                let response = answer_at(past, s.chain.head().hash(), asked.what)
+                if asked.what is .Elections { .. } && s.now < start + late { response = .Unknown }
+                send_later(mut s, 100 * MS, .Answer { peer: asked.peer, request: asked.request, response })
+            }
+            assert told_transaction(mut s)? == shown(entry, true)
+        }
+    }
+}
+
+test "just after the end of an epoch, a proof with a block before its last one says that the node is behind" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = quiet_scene(1096)?
+        let _ = join(mut s, OLD_INDEX)
+        let entry = old_entry(past, 1000)?
+        let _ = ask_for(mut s, entry.hash())
+        // Our chain has jumped over that block.
+        reply(mut s, 1, proof_with(.Macro(fake_macro(macro_at(past, 1096)?, 1064)?), [entry.clone()]))?
+        assert take_findings(mut s).is_empty()
+        pass(mut s, 2 * SECOND)
+        answer_truly(mut s, past, 1)?
+        assert told_transaction(mut s)? == shown(entry, true)
+    }
+}
+
+test "nodes that have no links to offer don't make the proof of another one worthless" {
+    provide { std.sys.SystemFs } {
+        let answers: [albatross_light.messages.Response; 2] = [.Unknown, .Elections([])]
+        for number in [273u32, 330, 460, 720] {
+            for answer in answers {
+                let (s, past) = quiet_scene(1167)?
+                let entry = old_entry(past, number)?
+                for _ in 0..9 { let _ = join(mut s, albatross_light.messages.FULL_BLOCKS) }
+                let good = join(mut s, OLD_INDEX)
+                let _ = ask_for(mut s, entry.hash())
+                pass_with(mut s, 3 * SECOND) { mut s, asked =>
+                    let (peer, request) = (asked.peer, asked.request)
+                    let truth = answer_at(past, s.chain.head().hash(), asked.what)
+                    let response = if peer == good { truth } else { answer.clone() }
+                    send_later(mut s, 100 * MS, .Answer { peer, request, response })
+                }
+                assert told_transaction(mut s)? == shown(entry, true)
+            }
+        }
+    }
+}
+
+test "if a node can't tell the links, another one is asked, and in the end nobody has given a good answer" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        let _ = join(mut s, albatross_light.messages.TRANSACTION_INDEX)
+        for _ in 0..2 { let _ = join(mut s, albatross_light.messages.FULL_BLOCKS) }
+        let entry = old_entry(past, 269)?
+        let question = ask_for(mut s, entry.hash())
+        answer_truly(mut s, past, 1)?
+        refuse(mut s, 2, .Ended)?
+        refuse(mut s, 3, .Garbled)?
+        expect_log(mut s, ["ask 1: 1 proofs", "ask 2: links to 1 blocks", "ask 3: links to 1 blocks"])
+        // They are asked again and again.
+        pass(mut s, 2 * SECOND)
+        expect_log(mut s, ["ask 2: links to 1 blocks"])
+        pass_with(mut s, 28 * SECOND - 1) { mut s, asked =>
+            let truth = answer_at(past, s.chain.head().hash(), asked.what)
+            let response = if asked.peer > 1 { albatross_light.messages.Response.Unknown } else { truth }
+            send_later(mut s, 0, .Answer { peer: asked.peer, request: asked.request, response })
+        }
+        assert take_findings(mut s).is_empty()
+        pass(mut s, 1)
+        // That it doesn't know it would be wrong.
+        assert take_findings(mut s) == [Finding.Unanswered(.NoGoodAnswer)] && s.ended == [question]
+    }
+}
+
+test "an election block that nobody can link proves nothing" {
+    provide { std.sys.SystemFs } {
+        for full_nodes in 1u64..=5 {
+            let (s, past) = old_scene(1167)?
+            let _ = join(mut s, albatross_light.messages.TRANSACTION_INDEX)
+            for _ in 0..full_nodes { let _ = join(mut s, albatross_light.messages.FULL_BLOCKS) }
+            let entry = old_entry(past, 269)?
+            let _ = ask_for(mut s, entry.hash())
+            let block = fake_macro(macro_at(past, 328)?, 328)?
+            reply(mut s, 1, proof_with(.Macro(block), [entry.clone()]))?
+            let wanted: Vec<str> = ["ask 1: 1 proofs"]
+            // Each of them could know something that the others don't.
+            for i in 0..full_nodes {
+                assert s.desk.lacks() == 0
+                wanted.push("ask ${i + 2}: links to 1 blocks")
+                answer_truly(mut s, past, i + 2)?
+            }
+            expect_log(mut s, wanted)
+            assert s.asked.is_empty() && s.desk.lacks() == albatross_light.messages.FULL_BLOCKS
+            pass(mut s, 30 * SECOND)
+            assert take_findings(mut s) == [Finding.Unanswered(.NoGoodAnswer)]
+        }
+    }
+}
+
+test "a node that has failed is relied on again after a good answer" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        let _ = join(mut s, INDEX)
+        let _ = ask_for(mut s, old_entry(past, 1133)?.hash())
+        refuse(mut s, 1, .Garbled)?
+        pass(mut s, 2 * SECOND)
+        assert s.desk.lacks() == albatross_light.messages.TRANSACTION_INDEX
+        answer_truly(mut s, past, 1)?
+        assert told_transaction(mut s)?.is_final
+        let _ = ask_for(mut s, old_entry(past, 1101)?.hash())
+        assert s.desk.lacks() == 0
+    }
+}
+
+test "if nobody offers links, the desk tells what it lacks" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        let _ = join(mut s, albatross_light.messages.TRANSACTION_INDEX)
+        let entry = old_entry(past, 269)?
+        let _ = ask_for(mut s, entry.hash())
+        assert s.desk.lacks() == 0
+        answer_truly(mut s, past, 1)?
+        assert s.desk.lacks() == albatross_light.messages.FULL_BLOCKS
+        pass(mut s, 9 * SECOND)
+        let _ = join(mut s, albatross_light.messages.FULL_BLOCKS)
+        answer_truly(mut s, past, 2)?
+        assert told_transaction(mut s)?.is_final
+    }
+}
+
+test "an answer without a proof of what was asked for doesn't count, and another node is asked at once" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        let entry = old_entry(past, 1133)?
+        let other = old_entry(past, 1101)?
+        let checkpoint = macro_at(past, 1160)?
+        let last = s.chain.head().to_owned()
+        let real_genesis = albatross_light.block.Block.Macro(s.chain.genesis().to_owned())
+        let (later, elsewhere, foreign) = (entry.clone(), entry.clone(), entry.clone())
+        later.block_number = 1161
+        elsewhere.block_number = 1096
+        foreign.network = .Test
+        let real_old = macro_at(past, 328)?
+        let cases: Vec<(albatross_light.block.Block, Vec<albatross_light.history.Entry>)> = [
+            (checkpoint.clone(), []), (checkpoint.clone(), [other.clone()])
+            // This block could still come, but it wouldn't help.
+            (.Macro(fake_macro(checkpoint, 1192)?), [other])
+            // After the block, in another epoch, and of another network.
+            (checkpoint.clone(), [later]), (checkpoint.clone(), [elsewhere]), (last, [foreign])
+            (real_genesis, [entry.clone()])
+            // Blocks that nothing can bring into the chain: a checkpoint that isn't ours, and one of an old epoch.
+            (.Macro(fake_macro(checkpoint, 1160)?), [entry.clone()])
+            (.Macro(fake_macro(checkpoint, 1128)?), [entry.clone()])
+            (.Macro(fake_macro(real_old, 200)?), [entry.clone()])
+            (.Macro(fake_macro(real_old, 360)?), [entry.clone()])
+            // Another one in place of the election head, and a micro block in place of an older one.
+            (.Macro(fake_macro(real_old, 1096)?), [entry.clone()])
+            (fake_micro(s.chain.head(), 328)?, [entry.clone()])
+        ]
+        for (block, entries) in cases {
+            let s = s.clone()
+            for _ in 0..2 { let _ = join(mut s, INDEX) }
+            let _ = ask_for(mut s, entry.hash())
+            reply(mut s, 1, proof_with(block.clone(), entries))?
+            assert take_findings(mut s).is_empty() && !s.desk.courier.peers[0].is_proven
+            expect_log(mut s, ["ask 1: 1 proofs", "ask 2: 1 proofs"])
+            answer_truly(mut s, past, 2)?
+            assert told_transaction(mut s)? == shown(entry, true)
+        }
+    }
+}
+
+test "among several entries, the one that was asked for counts" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        let _ = join(mut s, INDEX)
+        let entry = old_entry(past, 1133)?
+        let _ = ask_for(mut s, entry.hash())
+        let other = old_entry(past, 1101)?
+        let answer = proof_with(macro_at(past, 1160)?, [other.clone(), entry.clone(), entry.clone(), other])
+        reply(mut s, 1, answer)?
+        assert told_transaction(mut s)? == shown(entry, true)
+    }
+}
+
+test "it counts as not found once all nodes have said that they don't know it" {
+    provide { std.sys.SystemFs } {
+        for nodes in 1u64..=5 {
+            let (s, _) = old_scene(1167)?
+            for _ in 0..nodes { let _ = join(mut s, INDEX) }
+            let question = ask_for(mut s, transfer(1, 1, 1).hash())
+            for i in 1..=nodes {
+                assert take_findings(mut s).is_empty()
+                reply(mut s, i, .Unknown)?
+            }
+            assert take_findings(mut s) == [Finding.NotFound { nodes }] && s.ended == [question]
+            // Each was asked once.
+            assert s.log.len() == nodes + 1 && s.desk.courier.errands.is_empty()
+        }
+    }
+}
+
+test "however many nodes say that they don't know it, the one that does is asked" {
+    provide { std.sys.SystemFs } {
+        // The last one of them has its turn after nine seconds, and an answer after twelve.
+        for (unknowing, silent) in [(9u64, 0u64), (5, 4), (0, 9), (1, 8)] {
+            let (s, past) = old_scene(1167)?
+            let entry = old_entry(past, 1133)?
+            for _ in 0..unknowing + silent { let _ = join(mut s, INDEX) }
+            let good = join(mut s, INDEX)
+            let _ = ask_for(mut s, entry.hash())
+            pass_with(mut s, 13 * SECOND) { mut s, asked =>
+                let (peer, request) = (asked.peer, asked.request)
+                if peer > unknowing && peer != good { return }
+                let truth = answer_at(past, s.chain.head().hash(), asked.what)
+                let response = if peer == good { truth } else { albatross_light.messages.Response.Unknown }
+                send_later(mut s, if peer == good { 3 * SECOND } else { 0 }, .Answer { peer, request, response })
+            }
+            assert told_transaction(mut s)? == shown(entry, true)
+        }
+    }
+}
+
+test "if a node leaves that hasn't said whether it knows it, it has time to come back" {
+    provide { std.sys.SystemFs } {
+        for comes in [true, false] {
+            let (s, past) = old_scene(1167)?
+            let entry = old_entry(past, 1133)?
+            for _ in 0..4 { let _ = join(mut s, INDEX) }
+            let _ = ask_for(mut s, entry.hash())
+            leave_scene(mut s, 1)
+            for peer in 2u64..=4 { reply(mut s, peer, .Unknown)? }
+            pass_with(mut s, 25 * SECOND) { mut s, asked =>
+                send_later(mut s, 0, .Answer { peer: asked.peer, request: asked.request, response: .Unknown })
+            }
+            assert take_findings(mut s).is_empty()
+            if comes {
+                let _ = join(mut s, INDEX)
+                answer_truly(mut s, past, 5)?
+                assert told_transaction(mut s)? == shown(entry, true)
+            } else {
+                pass(mut s, 5 * SECOND)
+                assert take_findings(mut s) == [Finding.NotFound { nodes: 3 }]
+            }
+        }
+    }
+}
+
+test "however many nodes come later, those that were here before have another turn when it's due" {
+    provide { std.sys.SystemFs } {
+        for (nodes, is_cut, pause) in [
+            (1u64, false, SECOND), (4, false, SECOND), (1, true, 300 * MS), (4, true, 300 * MS)
+        ] {
+            let (s, past) = old_scene(1167)?
+            let entry = old_entry(past, 1133)?
+            for _ in 0..nodes { let _ = join(mut s, INDEX) }
+            // Somebody has left, so nobody says that there is none before it had time to come back.
+            let _ = join(mut s, INDEX)
+            let _ = ask_for(mut s, entry.hash())
+            leave_scene(mut s, nodes + 1)
+            if is_cut {
+                // The others lose their connections, too, and come back.
+                for peer in 1..=nodes { leave_scene(mut s, peer) }
+                pass(mut s, SECOND)
+                look(mut s)
+                for _ in 0..nodes { let _ = join(mut s, INDEX) }
+            }
+            pass_among_guests(mut s, past, 10 * SECOND, pause)
+            assert told_transaction(mut s)? == shown(entry, true)
+        }
+    }
+}
+
+test "a node that fails hasn't said that it doesn't know it" {
+    provide { std.sys.SystemFs } {
+        let failures: [albatross_light.messages.Failure; 4] = [.Ended, .Garbled, .NoProtocol, .Refused]
+        for failure in failures {
+            let (s, past) = old_scene(1167)?
+            for _ in 0..2 { let _ = join(mut s, INDEX) }
+            let entry = old_entry(past, 1133)?
+            let _ = ask_for(mut s, entry.hash())
+            refuse(mut s, 1, failure)?
+            // The other one doesn't know it, but the first one may.
+            reply(mut s, 2, .Unknown)?
+            let is_closed = failure == .Refused
+            assert take_findings(mut s) == (if is_closed { [Finding.NotFound { nodes: 1 }] } else { [] })
+            if is_closed { continue }
+            pass_with(mut s, 10 * SECOND) { mut s, asked =>
+                let answer: albatross_light.messages.Response =
+                    if asked.peer == 1 { answer_at(past, s.chain.head().hash(), asked.what) } else { .Unknown }
+                send_later(mut s, 100 * MS, .Answer { peer: asked.peer, request: asked.request, response: answer })
+            }
+            assert told_transaction(mut s)? == shown(entry, true)
+        }
+    }
+}
+
+test "ten seconds after the first node didn't know it, nobody waits for those any more that say nothing" {
+    provide { std.sys.SystemFs } {
+        let (s, _) = old_scene(1167)?
+        for _ in 0..3 { let _ = join(mut s, INDEX) }
+        let _ = ask_for(mut s, transfer(1, 1, 1).hash())
+        pass(mut s, 2 * SECOND)
+        reply(mut s, 1, .Unknown)?
+        pass(mut s, 10 * SECOND - 1)
+        assert take_findings(mut s).is_empty()
+        pass(mut s, 1)
+        assert take_findings(mut s) == [Finding.NotFound { nodes: 1 }]
+        // While there is nobody to ask, no time passes.
+        let _ = ask_for(mut s, transfer(1, 1, 1).hash())
+        let peer = s.asked[0].peer
+        reply(mut s, peer, .Unknown)?
+        for peer in 1u64..=3 { leave_scene(mut s, peer) }
+        pass(mut s, 1000 * SECOND)
+        assert take_findings(mut s).is_empty()
+        // Those that haven't said anything could be back at any time.
+        let _ = join(mut s, INDEX)
+        pass(mut s, 30 * SECOND - 1)
+        assert take_findings(mut s).is_empty()
+        pass(mut s, 1)
+        assert take_findings(mut s) == [Finding.NotFound { nodes: 1 }]
+    }
+}
+
+test "without any answer, the question ends after 30 seconds" {
+    provide { std.sys.SystemFs } {
+        for (services, why) in [(1u32, Silence.NoFitNode), (INDEX, .NoGoodAnswer)] {
+            let (s, _) = old_scene(1167)?
+            let question = ask_for(mut s, transfer(1, 1, 1).hash())
+            assert s.desk.lacks() == albatross_light.messages.TRANSACTION_INDEX && s.desk.next() is .None
+            pass(mut s, 1000 * SECOND)
+            for _ in 0..2 { let _ = join(mut s, services) }
+            assert (s.desk.lacks() == 0) == (services == INDEX)
+            pass(mut s, 30 * SECOND - 1)
+            assert take_findings(mut s).is_empty()
+            pass(mut s, 1)
+            assert take_findings(mut s) == [Finding.Unanswered(why)] && s.ended == [question]
+            assert s.asked.is_empty() && s.desk.next() is .None && s.desk.lacks() == 0
+        }
+    }
+}
+
+test "as long as a proof can still turn out to be true, nobody says that there is none" {
+    provide { std.sys.SystemFs } {
+        for comes in [true, false] {
+            let s = scene_at("accounts", 206)?
+            let past = past_of(s, "accounts")?
+            let ahead = hash_at(s, 206)?
+            let entry = entry_in(206, transfer(7, 1, 2))
+            fix(mut past, s, 206, entry)?
+            let s = scene_at("accounts", 204)?
+            for _ in 0..5 { let _ = join(mut s, INDEX) }
+            let _ = ask_for(mut s, entry.hash())
+            // One has two more blocks than we. Three others don't have them.
+            reply(mut s, 1, answer_at(past, ahead, asked_of(s, 1)?.what))?
+            pass(mut s, 3 * SECOND)
+            for peer in 2u64..=4 { reply(mut s, peer, .Unknown)? }
+            assert take_findings(mut s).is_empty()
+            if comes {
+                play_until(mut s, "205: a skip")?
+                assert take_findings(mut s).is_empty()
+                play(mut s)?
+                assert told_transaction(mut s)? == shown(entry, false)
+            } else {
+                pass(mut s, 27 * SECOND - 1)
+                assert take_findings(mut s).is_empty()
+                pass(mut s, 1)
+                assert take_findings(mut s) == [Finding.NotFound { nodes: 3 }]
+            }
+        }
+    }
+}
+
+test "nobody says that there is none while an answer waits for its block, however late it came" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 206)?
+        let past = past_of(s, "accounts")?
+        let ahead = hash_at(s, 206)?
+        let entry = entry_in(206, transfer(7, 1, 2))
+        fix(mut past, s, 206, entry)?
+        let s = scene_at("accounts", 204)?
+        for _ in 0..2 { let _ = join(mut s, INDEX) }
+        let _ = ask_for(mut s, entry.hash())
+        // One doesn't know it, and the other one only answers when it's asked for the second time, after nine seconds.
+        let start = s.now
+        s.last_seen = 0
+        pass_with(mut s, 10 * SECOND) { mut s, asked =>
+            let (peer, request) = (asked.peer, asked.request)
+            if peer == 1 { return send_later(mut s, 0, .Answer { peer, request, response: .Unknown }) }
+            if s.now == start { return }
+            let response = answer_at(past, ahead, asked.what)
+            send_later(mut s, start + 9 * SECOND - s.now, .Answer { peer, request, response })
+        }
+        assert take_findings(mut s).is_empty()
+        play_until(mut s, "205: a skip")?
+        play(mut s)?
+        assert told_transaction(mut s)? == shown(entry, false)
+    }
+}
+
+test "nobody can keep the question open for more than 30 seconds" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        for _ in 0..9 { let _ = join(mut s, INDEX) }
+        let entry = entry_in(1190, transfer(7, 1, 2))
+        let _ = ask_for(mut s, entry.hash())
+        // All but the first one claim that it's in a block that hasn't come yet.
+        pass_with(mut s, 30 * SECOND - 1) { mut s, asked =>
+            let block = fake_macro(macro_at(past, 1160) ?? s.chain.head().to_owned(), 1192) ?? return
+            let response: albatross_light.messages.Response =
+                if asked.peer == 1 { .Unknown } else { proof_with(.Macro(block), [entry.clone()]) }
+            send_later(mut s, 100 * MS, .Answer { peer: asked.peer, request: asked.request, response })
+        }
+        assert take_findings(mut s).is_empty()
+        pass(mut s, 1)
+        assert take_findings(mut s) == [Finding.NotFound { nodes: 1 }]
+    }
+}
+
+test "a node that is ahead tells where to look, and then proves it with one of our blocks" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        for _ in 0..3 { let _ = join(mut s, INDEX) }
+        let entry = entry_in(1165, transfer(7, 1, 2))
+        fix(mut past, s, 1165, entry)?
+        let (later, _) = old_scene(1195)?
+        let ahead = hash_at(later, 1195)?
+        let question = ask_for(mut s, entry.hash())
+        // It uses its last checkpoint, which our chain doesn't have yet.
+        reply(mut s, 1, answer_at(past, ahead, asked_of(s, 1)?.what))?
+        assert asked_of(s, 1)?.what == proof_request(entry.hash(), .Some(1165))
+        reply(mut s, 1, answer_at(past, ahead, asked_of(s, 1)?.what))?
+        assert told_transaction(mut s)? == shown(entry, false)
+        expect_log(mut s, ["ask 1: 1 proofs", "ask 1: 1 proofs", "tell $question: transaction in 1165"])
+    }
+}
+
+test "a node that is ahead by a block that has it doesn't tell where to look before that block comes" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1190)?
+        let _ = join(mut s, INDEX)
+        let (later, _) = old_scene(1193)?
+        let entry = entry_in(1191, transfer(7, 1, 2))
+        fix(mut past, later, 1191, entry)?
+        let question = ask_for(mut s, entry.hash())
+        reply(mut s, 1, answer_at(past, hash_at(later, 1193)?, asked_of(s, 1)?.what))?
+        expect_log(mut s, ["ask 1: 1 proofs"])
+        play(mut s)?
+        expect_log(mut s, ["ask 1: 1 proofs"])
+        assert asked_of(s, 1)?.what == proof_request(entry.hash(), .Some(1191))
+        answer_truly(mut s, past, 1)?
+        expect_log(mut s, ["tell $question: transaction in 1191"])
+    }
+}
+
+test "a false hint doesn't keep the truth from being found, and there is only one" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        for _ in 0..2 { let _ = join(mut s, INDEX) }
+        let entry = old_entry(past, 1133)?
+        let question = ask_for(mut s, entry.hash())
+        let false_entry = entry.clone()
+        false_entry.block_number = 1163
+        let response = proof_with(.Macro(fake_macro(macro_at(past, 1160)?, 1192)?), [false_entry])
+        reply(mut s, 1, response.clone())?
+        assert asked_of(s, 1)?.what == proof_request(entry.hash(), .Some(1163))
+        reply(mut s, 1, response)?
+        // The other one can choose a block again.
+        assert asked_of(s, 2)?.what == proof_request(entry.hash(), .None)
+        answer_truly(mut s, past, 2)?
+        assert told_transaction(mut s)? == shown(entry, true)
+        expect_log(mut s, [
+            "ask 1: 1 proofs", "ask 1: 1 proofs", "ask 2: 1 proofs", "tell $question: transaction in 1133, final"
+        ])
+    }
+}
+
+test "a node that doesn't prove its hint has three seconds, and no other hint counts" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        for _ in 0..3 { let _ = join(mut s, INDEX) }
+        let entry = old_entry(past, 1133)?
+        let _ = ask_for(mut s, entry.hash())
+        let false_entry = entry.clone()
+        false_entry.block_number = 1163
+        let response = proof_with(.Macro(fake_macro(macro_at(past, 1160)?, 1192)?), [false_entry])
+        reply(mut s, 1, response.clone())?
+        pass(mut s, 3 * SECOND)
+        assert asked_of(s, 2)?.what == proof_request(entry.hash(), .None)
+        // This one says the same. Now the answer is waited for, but the next one is asked in the meantime.
+        reply(mut s, 2, response)?
+        assert s.asked.is_empty()
+        pass(mut s, 3 * SECOND)
+        assert asked_of(s, 3)?.what == proof_request(entry.hash(), .None)
+        answer_truly(mut s, past, 3)?
+        assert told_transaction(mut s)? == shown(entry, true)
+    }
+}
+
+test "if a node leaves after a hint, the search goes on without it" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        for _ in 0..2 { let _ = join(mut s, INDEX) }
+        let entry = old_entry(past, 1133)?
+        let _ = ask_for(mut s, entry.hash())
+        reply(mut s, 1, proof_with(.Macro(fake_macro(macro_at(past, 1160)?, 1192)?), [entry.clone()]))?
+        assert asked_of(s, 1)?.what == proof_request(entry.hash(), .Some(1160))
+        leave_scene(mut s, 1)
+        assert asked_of(s, 2)?.what == proof_request(entry.hash(), .None)
+    }
+}
+
+test "if an answer leads to a hint when its node has left already, others are asked at once" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 208)?
+        let past = past_of(s, "accounts")?
+        let ahead = hash_at(s, 208)?
+        let entry = entry_in(206, transfer(7, 1, 2))
+        fix(mut past, s, 206, entry)?
+        let s = scene_at("accounts", 204)?
+        for _ in 0..2 { let _ = join(mut s, INDEX) }
+        let _ = ask_for(mut s, entry.hash())
+        reply(mut s, 1, proof_at(past, ahead, [entry.hash()], .Some(208)))?
+        leave_scene(mut s, 1)
+        // Now our chain has the block of the entry, but not the one of the proof.
+        while s.chain.head().block_number() < 206 {
+            assert s.asked.is_empty()
+            play(mut s)?
+        }
+        assert asked_of(s, 2)?.what == proof_request(entry.hash(), .None)
+    }
+}
+
+test "a node has to prove its hint with the block that it was asked for" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        for _ in 0..2 { let _ = join(mut s, INDEX) }
+        let entry = old_entry(past, 1133)?
+        let _ = ask_for(mut s, entry.hash())
+        let false_entry = entry.clone()
+        false_entry.block_number = 1163
+        reply(mut s, 1, proof_with(.Macro(fake_macro(macro_at(past, 1160)?, 1192)?), [false_entry.clone()]))?
+        assert asked_of(s, 1)?.what == proof_request(entry.hash(), .Some(1163))
+        // Blocks that could still come. One of them even has the right number.
+        let number = if past.blocks.get_view(hash_at(s, 1163)?) is .Some(b) && b.is_skip() { 1164u32 } else { 1163 }
+        reply(mut s, 1, proof_with(fake_micro(s.chain.head(), number)?, [false_entry]))?
+        assert asked_of(s, 2)?.what == proof_request(entry.hash(), .None)
+    }
+}
+
+test "an answer counts even if the node is gone when its block comes" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1190)?
+        for _ in 0..2 { let _ = join(mut s, INDEX) }
+        let (later, _) = old_scene(1192)?
+        let entry = entry_in(1190, transfer(7, 1, 2))
+        fix(mut past, s, 1190, entry)?
+        let _ = ask_for(mut s, entry.hash())
+        reply(mut s, 1, answer_at(past, hash_at(later, 1192)?, asked_of(s, 1)?.what))?
+        // As the node has shown a later block, it's asked for the one that we have.
+        leave_scene(mut s, 1)
+        reply(mut s, 2, answer_at(past, hash_at(later, 1192)?, asked_of(s, 2)?.what))?
+        leave_scene(mut s, 2)
+        for _ in 0..2 { let _ = join(mut s, INDEX) }
+        s.log = []
+        play(mut s)?
+        play(mut s)?
+        assert told_transaction(mut s)? == shown(entry, true)
+    }
+}
+
+test "if the block is replaced, the transaction is told again for its new block" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("forks", 203)?
+        let past = past_of(s, "forks")?
+        for _ in 0..2 { let _ = join(mut s, INDEX) }
+        let (before, after) = (entry_in(203, transfer(7, 1, 2)), entry_in(204, transfer(7, 1, 2)))
+        fix(mut past, s, 203, before)?
+        let question = ask_for(mut s, before.hash())
+        answer_truly(mut s, past, 1)?
+        assert told_transaction(mut s)? == shown(before, false)
+        play_until(mut s, "b1")?
+        play_until(mut s, "b2 makes")?
+        past.fixed.insert(hash_at(s, 203)?, [])
+        fix(mut past, s, 204, after)?
+        // It can be anywhere now.
+        assert told_after(mut s, 203, true)?.is_empty()
+        assert asked_of(s, 1)?.what == proof_request(after.hash(), .None)
+        answer_truly(mut s, past, 1)?
+        assert told_transaction(mut s)? == shown(after, false) && s.ended.is_empty()
+        play_until(mut s, "a4")?
+        reply(mut s, 1, .Unknown)?
+        reply(mut s, 2, .Unknown)?
+        // It was there, so it may well come back.
+        assert told_after(mut s, 204, true)?.is_empty()
+        pass_with(mut s, 30 * SECOND - 1) { mut s, asked =>
+            send_later(mut s, 0, .Answer { peer: asked.peer, request: asked.request, response: .Unknown })
+        }
+        assert take_findings(mut s).is_empty()
+        pass(mut s, 1)
+        assert take_findings(mut s) == [Finding.NotFound { nodes: 2 }] && s.ended == [question]
+    }
+}
+
+test "if the chain goes back to the block that was replaced, the transaction is told again, as it was" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("forks", 203)?
+        let past = past_of(s, "forks")?
+        for _ in 0..2 { let _ = join(mut s, INDEX) }
+        let entry = entry_in(203, transfer(7, 1, 2))
+        fix(mut past, s, 203, entry)?
+        let _ = ask_for(mut s, entry.hash())
+        answer_truly(mut s, past, 1)?
+        assert told_transaction(mut s)? == shown(entry, false)
+        play_until(mut s, "b2 makes")?
+        assert told_after(mut s, 203, true)?.is_empty()
+        play_until(mut s, "a4")?
+        answer_truly(mut s, past, 1)?
+        assert told_transaction(mut s)? == shown(entry, false)
+    }
+}
+
+test "if the chain jumps after the block was replaced, nobody claims to know that any more" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("forks", 203)?
+        let past = past_of(s, "forks")?
+        let _ = join(mut s, INDEX)
+        let entry = entry_in(203, transfer(7, 1, 2))
+        fix(mut past, s, 203, entry)?
+        let _ = ask_for(mut s, entry.hash())
+        answer_truly(mut s, past, 1)?
+        assert told_transaction(mut s)? == shown(entry, false)
+        play_until(mut s, "b2 makes")?
+        assert told_after(mut s, 203, true)?.is_empty()
+        // The first block 203 can be on the way to this one all the same.
+        jump(mut s, 232)?
+        assert told_after(mut s, 203, false)?.is_empty()
+    }
+}
+
+test "that a final block has replaced the one with the transaction is said once, however far the chain goes on" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("rebranch_to_macro", 205)?
+        let past = past_of(s, "rebranch_to_macro")?
+        let _ = join(mut s, INDEX)
+        let entry = entry_in(205, transfer(7, 1, 2))
+        fix(mut past, s, 205, entry)?
+        let _ = ask_for(mut s, entry.hash())
+        answer_truly(mut s, past, 1)?
+        assert told_transaction(mut s)? == shown(entry, false)
+        leave_scene(mut s, 1)
+        play_until(mut s, "macro block")?
+        assert told_after(mut s, 205, true)?.is_empty()
+        // By then the chain has forgotten the blocks around it.
+        while s.chain.head().block_number() < 290 { play(mut s)? }
+        assert final_at(s.chain, 205) is .None && take_findings(mut s).is_empty()
+    }
+}
+
+test "if only the block of the proof is replaced, there is nothing new to tell" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("forks", 207)?
+        let past = past_of(s, "forks")?
+        let _ = join(mut s, INDEX)
+        let entry = entry_in(206, transfer(7, 1, 2))
+        fix(mut past, s, 206, entry)?
+        play_until(mut s, "s2")?
+        let _ = ask_for(mut s, entry.hash())
+        reply(mut s, 1, proof_at(past, hash_at(s, 209)?, [entry.hash()], .Some(209)))?
+        assert told_transaction(mut s)? == shown(entry, false)
+        play_until(mut s, "s2b")?
+        answer_truly(mut s, past, 1)?
+        assert take_findings(mut s).is_empty() && s.asked.is_empty()
+        play_until(mut s, "checkpoint")?
+        assert told_transaction(mut s)? == shown(entry, true)
+    }
+}
+
+test "if the chain jumps over the block, the macro block has to prove it" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 206)?
+        let past = past_of(s, "accounts")?
+        let _ = join(mut s, INDEX)
+        let entry = entry_in(206, transfer(7, 1, 2))
+        fix(mut past, s, 206, entry)?
+        let _ = ask_for(mut s, entry.hash())
+        answer_truly(mut s, past, 1)?
+        assert !told_transaction(mut s)?.is_final
+        jump(mut s, 232)?
+        // Nobody knows yet whether the block belongs to the chain.
+        assert told_after(mut s, 206, false)?.is_empty()
+        assert asked_of(s, 1)?.what == proof_request(entry.hash(), .Some(232))
+        answer_truly(mut s, past, 1)?
+        assert told_transaction(mut s)? == shown(entry, true)
+    }
+}
+
+test "if the block was replaced where the chain has jumped, nobody claims to know that" {
+    provide { std.sys.SystemFs } {
+        // The transfer was in 203, and is in 204 of the branch that wins, or in none.
+        for comes_back in [true, false] {
+            let s = scene_at("forks", 203)?
+            let past = past_of(s, "forks")?
+            for block in past.blocks.values_view() { past.fixed.insert(block.hash(), []) }
+            let _ = join(mut s, INDEX)
+            let (before, after) = (entry_in(203, transfer(7, 1, 2)), entry_in(204, transfer(7, 1, 2)))
+            fix(mut past, s, 203, before)?
+            let question = ask_for(mut s, before.hash())
+            answer_truly(mut s, past, 1)?
+            assert told_transaction(mut s)? == shown(before, false)
+            if comes_back {
+                let later = scene_at("forks", 232)?
+                past.fixed.insert(hash_at(s, 203)?, [])
+                fix(mut past, later, 204, after)?
+            } else { past.fixed.insert(hash_at(s, 203)?, []) }
+            jump(mut s, 232)?
+            assert told_after(mut s, 203, false)?.is_empty()
+            if comes_back {
+                answer_truly(mut s, past, 1)?
+                assert told_transaction(mut s)? == shown(after, true)
+            } else {
+                pass_truly(mut s, past, 30 * SECOND)
+                assert take_findings(mut s) == [Finding.NotFound { nodes: 1 }]
+            }
+            assert s.ended == [question]
+        }
+    }
+}
+
+test "if the macro block after a jump follows another block than the one with the transaction, that was replaced" {
+    let signed = sign_until(240)?
+    let paying = Make.Paying(executed(signed, true)?)
+    let (w, s) = new_world(signed.hash)?
+    let start = blocks_after(mut w, head_of(s), 29)?
+    // It's in 231 of our branch, and in 230 of the other one, which has the macro block.
+    let ours = blocks_after(mut w, start, 1)?
+    ours = block_after(mut w, ours, paying)?
+    let theirs = block_after(mut w, start, paying)?
+    theirs = blocks_after(mut w, theirs, 2)?
+    arrive_all(w, mut s, ours)?
+    let _ = join(mut s, INDEX)
+    let _ = ask_for(mut s, signed.hash)
+    serve(w, mut s)?
+    let before = told_transaction(mut s)?
+    assert before.entry.block_number == 231 && !before.is_final
+    jump_to(w, mut s, theirs, 232)?
+    assert told_after(mut s, 231, true)?.is_empty()
+    assert asked_of(s, 1)?.what == proof_request(signed.hash, .Some(232))
+    let proof = proof_of(w, head_of(s))?
+    reply(mut s, 1, proof)?
+    let after = told_transaction(mut s)?
+    assert after.entry.block_number == 230 && after.is_final
+}
+
+test "after a jump, a transaction is told again, even if nothing else is new, and nothing more if nobody answers" {
+    provide { std.sys.SystemFs } {
+        for answers in [true, false] {
+            let s = scene_at("accounts", 206)?
+            let past = past_of(s, "accounts")?
+            let _ = join(mut s, INDEX)
+            let entry = entry_in(206, transfer(7, 1, 2))
+            fix(mut past, s, 206, entry)?
+            let question = ask_for(mut s, entry.hash())
+            answer_truly(mut s, past, 1)?
+            assert told_transaction(mut s)? == shown(entry, false)
+            jump(mut s, 232)?
+            if answers {
+                answer_truly(mut s, past, 1)?
+                assert told_after(mut s, 206, false)? == [Finding.Transaction(shown(entry, true))]
+            } else {
+                pass(mut s, 40 * SECOND)
+                assert told_after(mut s, 206, false)? == [Finding.Unanswered(.NoGoodAnswer)]
+            }
+            assert s.ended == [question]
+        }
+    }
+}
+
+test "what a skip block proves counts once the next block has come" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("forks", 207)?
+        let past = past_of(s, "forks")?
+        let _ = join(mut s, INDEX)
+        play_until(mut s, "s1")?
+        let penalty = albatross_light.history.Entry {
+            network: .UnitAlbatross, block_number: 208, block_time: 5
+            what: .Penalty { validator: person(1), slot: 1, offense_block: 208 }
+        }
+        fix(mut past, s, 208, penalty)?
+        let _ = ask_for(mut s, penalty.hash())
+        answer_truly(mut s, past, 1)?
+        assert take_findings(mut s).is_empty() && s.asked.is_empty()
+        play_until(mut s, "s2")?
+        assert told_transaction(mut s)? == shown(penalty, false)
+    }
+}
+
+test "nodes that know what was before genesis are asked first" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        let entry = old_entry(past, 100)?
+        assert entry.network == .Test
+        for services in [INDEX, INDEX, INDEX, OLD_INDEX, INDEX] { let _ = join(mut s, services) }
+        let _ = ask_for(mut s, entry.hash())
+        answer_truly(mut s, past, 4)?
+        assert told_transaction(mut s)? == shown(entry, true)
+    }
+}
+
+test "a question for a transaction leaves nothing behind when it ends" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        for i in 0u64..3 {
+            let c = new_courier()
+            for peer in 1u64..=3 { enter(mut c, peer, INDEX) }
+            let entry = old_entry(past, 269)?
+            let q = new_transaction_question(entry.hash())
+            let found: Vec<Finding> = []
+            for _ in 0..200 {
+                advance(mut c, c.now + SECOND / 5)
+                c.alarm = .None
+                give_up_late(mut c)
+                look_at_transaction(mut q, mut c, s.chain, mut found)
+                if found.len() > 0 { break }
+                dispatch(mut c)
+                for action in move std.mem.take(mut c.actions) {
+                    if action is .Ask { peer, request, what } && i < 2 {
+                        let answer: albatross_light.messages.Response =
+                            if i == 0 { answer_at(past, s.chain.head().hash(), what) } else { .Unknown }
+                        deliver(mut c, peer, request, answer)
+                    }
+                }
+            }
+            assert found.len() == 1 && found[0].is_last() && c.errands.is_empty()
+            assert found[0] is .Transaction(_) == (i == 0) && found[0] is .NotFound { nodes: 3 } == (i == 1)
+        }
+    }
+}
+
+test "if a node shows it with a block that isn't ours, nobody says for thirty seconds that there is none" {
+    provide { std.sys.SystemFs } {
+        for catches_up in [true, false] {
+            let (s, past) = quiet_scene(1160)?
+            let _ = join(mut s, INDEX)
+            let (behind, _) = quiet_scene(1190)?
+            let last = behind.chain.head().hash()
+            jump(mut s, 1192)?
+            let entry = entries_of(past, last)[0]
+            let question = ask_for(mut s, entry.hash())
+            let answer = answer_at(past, last, asked_of(s, 1)?.what)
+            assert answer is .Transactions { block, .. } && block.hash() == last
+            reply(mut s, 1, answer.clone())?
+            assert s.asked.is_empty() && take_findings(mut s).is_empty()
+            pass(mut s, 2 * SECOND)
+            if catches_up {
+                answer_truly(mut s, past, 1)?
+                assert told_transaction(mut s)? == shown(entry, true) && s.ended == [question]
+            } else {
+                pass_with(mut s, 28 * SECOND - 1) { mut s, asked =>
+                    send_later(mut s, 0, .Answer { peer: 1, request: asked.request, response: answer.clone() })
+                }
+                assert take_findings(mut s).is_empty()
+                pass(mut s, 1)
+                assert take_findings(mut s) == [Finding.NotFound { nodes: 1 }]
+            }
+        }
+    }
+}
+
+test "after a block was replaced, nodes start anew" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = forking_scene([1])?
+        for _ in 0..4 { let _ = join(mut s, INDEX) }
+        let _ = ask_for(mut s, transfer(1, 1, 2).hash())
+        for _ in 0..2 {
+            let peer = s.asked[0].peer
+            reply(mut s, peer, .Unknown)?
+        }
+        // The next one is ahead, and tells where to look.
+        let peer = s.asked[0].peer
+        let ahead = albatross_light.block.Block.Macro(fake_macro(.Macro(s.chain.macro_head().to_owned()), 232)?)
+        reply(mut s, peer, proof_with(ahead.clone(), [entry_in(203, transfer(1, 1, 2))]))?
+        answer_all(mut s, past, peer)?
+        assert !told_transaction(mut s)?.is_final
+        // How long it took and how long it's ago doesn't count.
+        pass(mut s, 40 * SECOND)
+        play_until(mut s, "b2 makes")?
+        assert told_after(mut s, 203, true)?.is_empty()
+        // Whoever didn't know it then may know it now, and hints count again.
+        let peer = s.asked[0].peer
+        assert asked_of(s, peer)?.what == proof_request(transfer(1, 1, 2).hash(), .None)
+        reply(mut s, peer, .Unknown)?
+        assert take_findings(mut s).is_empty() && s.asked.len() == 1 && s.asked[0].peer != peer
+        let peer = s.asked[0].peer
+        reply(mut s, peer, proof_with(ahead, [entry_in(204, transfer(1, 1, 2))]))?
+        assert asked_of(s, peer)?.what == proof_request(transfer(1, 1, 2).hash(), .Some(204))
+    }
+}
+
+test "links are followed to the end if the epoch ends in the meantime" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = quiet_scene(1197)?
+        let _ = join(mut s, albatross_light.messages.TRANSACTION_INDEX)
+        let _ = join(mut s, albatross_light.messages.FULL_BLOCKS)
+        let entry = old_entry(past, 269)?
+        let _ = ask_for(mut s, entry.hash())
+        answer_truly(mut s, past, 1)?
+        assert asked_of(s, 2)?.what == .Elections { head: 1096, blocks: [328] }
+        play(mut s)?
+        assert s.chain.election_head().header().block_number == 1224 && s.asked.len() == 1
+        answer_truly(mut s, past, 2)?
+        assert told_transaction(mut s)? == shown(entry, true)
+        // The next question begins with the new one.
+        let older = old_entry(past, 330)?
+        let _ = ask_for(mut s, older.hash())
+        answer_truly(mut s, past, 1)?
+        assert asked_of(s, 2)?.what == .Elections { head: 1224, blocks: [456] }
+        answer_truly(mut s, past, 2)?
+        assert told_transaction(mut s)? == shown(older, true)
+    }
+}
