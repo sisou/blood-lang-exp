@@ -60,11 +60,17 @@ priv fn show_history(plan: Story) -> u8 needs { System } fails { std.sys.IoError
 priv fn chosen_address(subject: Subject) -> albatross_light.account.Address fails { Unusable } {
     let operands: Vec<str> = [subject.first.clone()]
     operands.append_cloned(subject.more)
-    let addresses = read_addresses(operands)?
-    if addresses.is_empty() { fail Unusable { reason: "there is no address" } }
-    if addresses.len() > 1 { fail Unusable { reason: "only one address can be looked up at a time" } }
+    let address = address_of_subject(operands)?
     let most = albatross_light.lookup.MAX_ENTRIES
     if subject.count == 0 || subject.count > most { fail Unusable { reason: "--count has to be 1 to $most" } }
+    address
+}
+
+/// The address in these words, whose history can be looked up.
+pub fn address_of_subject(words: Vec<str>) -> albatross_light.account.Address fails { Unusable } {
+    let addresses = read_addresses(words)?
+    if addresses.is_empty() { fail Unusable { reason: "there is no address" } }
+    if addresses.len() > 1 { fail Unusable { reason: "only one address can be looked up at a time" } }
     addresses[0]
 }
 
@@ -80,14 +86,19 @@ priv fn show_transaction(plan: Search) -> u8 needs { System } fails { std.sys.Io
 }
 
 priv fn chosen_hash(sought: Sought) -> albatross_light.transaction.TransactionHash fails { Unusable } {
-    albatross_light.transaction.TransactionHash.parse(sought.hash) catch {
+    read_hash(sought.hash)?
+}
+
+/// Reads the hash of a transaction that the user gave.
+pub fn read_hash(text: str) -> albatross_light.transaction.TransactionHash fails { Unusable } {
+    albatross_light.transaction.TransactionHash.parse(text) catch {
         albatross_light.transaction.BadHash {} =>
-            fail Unusable { reason: "${quoted(sought.hash)} is not a hash: it has to have 64 hex digits" }
+            fail Unusable { reason: "${quoted(text)} is not a hash: it has to have 64 hex digits" }
     }
 }
 
 /// What was told about an address.
-priv struct Listed {
+pub struct Listed {
     entries: Vec<albatross_light.lookup.Shown>
     nodes: u64
     unproven: u64
@@ -151,19 +162,27 @@ priv fn tell_history(mut s: Session, address: albatross_light.account.Address, c
 /// that means. `gone` is what has become of a block since then, as in `tell_history`. `is_early` tells whether somebody
 /// wanted an end before that was clear.
 priv fn history_status(last: Listed, gone: Option<(u32, bool)>, is_early: bool) -> u8 needs { std.sys.Stdio } {
+    let lines = history_doubts(last, gone, is_early)
+    for line in lines { complain(line) }
+    if lines.is_empty() { 0 } else { 1 }
+}
+
+/// What to say in the end if something in a list isn't proven any more. Otherwise there is nothing.
+pub fn history_doubts(last: Listed, gone: Option<(u32, bool)>, is_early: bool) -> Vec<str> {
+    let lines: Vec<str> = []
     if gone is .Some((number, was_replaced)) {
         let fate = fate_text(number, was_replaced)
-        complain(if was_replaced { "$fate, so not all that was shown is proven any more" } else { fate })
+        lines.push(if was_replaced { "$fate, so not all that was shown is proven any more" } else { fate })
     } else if last.lost == 0 {
-        return 0
+        return lines
     }
-    if is_early { complain("stopped") }
-    complain("what isn't proven any more can be in the chain all the same: look it up again")
-    1
+    if is_early { lines.push("stopped") }
+    lines.push("what isn't proven any more can be in the chain all the same: look it up again")
+    lines
 }
 
 /// What there is to say about an address if this is known `now` and that was told `before`.
-priv fn history_text(address: albatross_light.account.Address, now: Listed, before: Option<Listed>, is_last: bool)
+pub fn history_text(address: albatross_light.account.Address, now: Listed, before: Option<Listed>, is_last: bool)
     -> str
 {
     let page = ""
@@ -259,13 +278,9 @@ priv fn tell_transaction(mut s: Session, hash: albatross_light.transaction.Trans
             }
             .Revoked { is_replaced, .. } => was_replaced = .Some(is_replaced)
             .NotFound(nodes) => {
-                let status = give_up(told, was_replaced, not_found_text(nodes))
-                if told is .None {
-                    complain(too_late_text(s.client.chain().macro_head().header().block_number))
-                    // Those are never shown.
-                    complain("rewards in the last block of an epoch can only be found with history")
-                }
-                return status
+                let final_head = s.client.chain().macro_head().header().block_number
+                for line in not_found_lines(nodes, told, was_replaced, final_head) { complain(line) }
+                return 1
             }
             .Unanswered(why) => return give_up(told, was_replaced, silence_text(why))
             _ => {}
@@ -277,24 +292,40 @@ priv fn tell_transaction(mut s: Session, hash: albatross_light.transaction.Trans
 priv fn give_up(told: Option<albatross_light.lookup.Shown>, was_replaced: Option<bool>, reason: str) -> u8
     needs { std.sys.Stdio }
 {
-    let .Some(before) = told else {
-        complain(reason)
-        return 1
-    }
+    for line in transaction_doubts(told, was_replaced, reason) { complain(line) }
+    1
+}
+
+/// Why a transaction can't be shown, or not any more.
+pub fn transaction_doubts(told: Option<albatross_light.lookup.Shown>, was_replaced: Option<bool>, reason: str)
+    -> Vec<str>
+{
+    let .Some(before) = told else { return [reason.clone()] }
     let number = before.entry.block_number
-    complain(match was_replaced {
+    let fate = match was_replaced {
         .Some(true) => "${fate_text(number, true)}, so what was shown isn't proven any more",
         .Some(false) => fate_text(number, false),
         .None => "what was shown for block $number isn't proven any more",
-    })
-    complain(reason)
-    complain("the transaction can be in the chain all the same: look it up again")
-    1
+    }
+    [fate, reason.clone(), "the transaction can be in the chain all the same: look it up again"]
+}
+
+/// What to say if so many nodes don't know a transaction. `final_head` is the number of our last final block.
+pub fn not_found_lines(
+    nodes: u64, told: Option<albatross_light.lookup.Shown>, was_replaced: Option<bool>, final_head: u32,
+) -> Vec<str> {
+    let lines = transaction_doubts(told, was_replaced, not_found_text(nodes))
+    if told is .None {
+        lines.push(too_late_text(final_head))
+        // Those are never shown.
+        lines.push("rewards in the last block of an epoch can only be found with history")
+    }
+    lines
 }
 
 /// What there is to say about a transaction if this is proven `now` and that was told `before`. `was_replaced` is what
 /// is known of the block of the latter.
-priv fn transaction_text(
+pub fn transaction_text(
     now: albatross_light.lookup.Shown, before: Option<albatross_light.lookup.Shown>, was_replaced: Option<bool>,
 ) -> str {
     let page = ""

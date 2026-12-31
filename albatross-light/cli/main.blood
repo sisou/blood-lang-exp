@@ -95,9 +95,9 @@ priv enum Args {
 
 /// The networks whose genesis block is built in.
 @derive(Copy, Eq, cli.Value)
-priv enum Network { Mainnet, Testnet, Unit }
+pub enum Network { Mainnet, Testnet, Unit }
 
-priv fn network_id(network: Network) -> albatross_light.block.NetworkId {
+pub fn network_id(network: Network) -> albatross_light.block.NetworkId {
     match network { .Mainnet => .MainAlbatross, .Testnet => .TestAlbatross, .Unit => .UnitAlbatross }
 }
 
@@ -167,7 +167,7 @@ priv fn insist(text: str) needs { std.sys.Stdio } {
 }
 
 /// Why the program can't do what it was told, as text for the user.
-priv struct Unusable { reason: str }
+pub struct Unusable { reason: str }
 
 /// The bytes of a file or, for `-`, of standard input.
 priv fn read_input(file: cli.RawOperand) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Unusable } {

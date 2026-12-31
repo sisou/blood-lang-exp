@@ -1,0 +1,284 @@
+/// A client in a web page. It does what `albatross_light.cli` does in its shell, but nothing here ever waits: the page
+/// says what has happened, calls `Session.step`, and does what comes out of it.
+namespace albatross_light.web
+
+pub struct Session {
+    priv network: albatross_light.cli.Network
+    priv engine: albatross_light.client.Engine
+    /// The block that the client starts from.
+    priv start: albatross_light.block.Checkpoint
+    /// The one to start from if the nodes don't have it.
+    priv trusted: albatross_light.block.Checkpoint
+    /// The number of the last election block that the page keeps for the next run, or a later one.
+    priv kept: u32
+    /// Whether the user wants no block that the page has kept so far. It is replaced once the client has caught up.
+    priv is_doubtful: bool
+    priv last_id: u64 = 0
+    priv news: Vec<albatross_light.client.News> = []
+    priv jobs: Vec<Job> = []
+    /// The secret of the key for payments: 32 bytes or none.
+    priv seed: Vec<u8> = []
+    priv wishes: Vec<Wish> = []
+    /// The last `State` that the page was told.
+    priv told: str = ""
+    /// Whether the client can't go on.
+    priv is_over: bool = false
+}
+
+/// What the user has chosen.
+pub struct Choice {
+    pub network: albatross_light.cli.Network
+    /// The first block of a network of one's own, or nothing.
+    pub genesis: Vec<u8> = []
+    /// The addresses of nodes to call instead of the known ones, with spaces or line breaks between them.
+    pub nodes: str = ""
+    /// What `Keep` has told in an earlier run, or nothing.
+    pub kept: str = ""
+    /// Whether to start from the first known block nevertheless.
+    pub is_fresh: bool = false
+}
+
+/// A client that isn't connected yet. `random` decides which nodes it calls first.
+pub fn Session.open(choice: Choice, random: u64) -> Session
+    needs { std.sys.Clock }
+    fails { albatross_light.cli.Unusable }
+{
+    let id = albatross_light.cli.network_id(choice.network)
+    let anchor = albatross_light.block.election_checkpoint(id)
+    let chain = if choice.genesis.is_empty() {
+        albatross_light.chain.Blockchain.new(id)
+    } else {
+        anchor = .None
+        let .Macro(genesis) = albatross_light.cli.read_block(choice.genesis)? else {
+            fail albatross_light.cli.Unusable { reason: "the first block has to be an election block" }
+        }
+        albatross_light.chain.Blockchain.with_genesis(id, albatross_light.block.Policy.for_network(id), genesis)
+    }
+    let .Some(chain) = move chain else {
+        fail albatross_light.cli.Unusable { reason: "no chain of ${id.name()} can start without its first block" }
+    }
+    let trusted = anchor ?? albatross_light.block.Checkpoint {
+        block_number: chain.head().block_number(), hash: chain.head().hash()
+    }
+    let nodes = [node_at(text)? for text in std.text.split_whitespace(choice.nodes)]
+    if nodes.is_empty() { nodes = albatross_light.client.seeds(id) }
+    if nodes.is_empty() {
+        fail albatross_light.cli.Unusable { reason: "no nodes of ${id.name()} are known: name some" }
+    }
+    let found = if choice.is_fresh {
+        Option<albatross_light.block.Checkpoint>.None
+    } else {
+        kept_block(choice.kept, trusted, chain.policy())
+    }
+    let start = found ?? trusted
+    Session {
+        network: choice.network, engine: albatross_light.client.Engine.new(chain, .Some(start), nodes, random)
+        start, trusted, kept: start.block_number, is_doubtful: choice.is_fresh
+    }
+}
+
+priv fn node_at(text: str) -> albatross_light.transport.Address fails { albatross_light.cli.Unusable } {
+    albatross_light.transport.Address.parse(text) catch {
+        _ => fail albatross_light.cli.Unusable {
+            reason: "$text: not an address like /dns4/seed.example.com/tcp/443/wss"
+        }
+    }
+}
+
+/// The text for the next run. It has the trusted block as well: with a new release that trusts another one, what the
+/// client found before doesn't count any more.
+priv fn text_to_keep(block: albatross_light.block.Checkpoint, trusted: albatross_light.block.Checkpoint) -> str {
+    "${trusted.hash.to_hex()} ${albatross_light.cli.text_of(block)}"
+}
+
+/// The block in such a text, if it is later than the trusted one.
+priv fn kept_block(
+    text: str, trusted: albatross_light.block.Checkpoint, policy: albatross_light.block.Policy,
+) -> Option<albatross_light.block.Checkpoint> {
+    let start = "${trusted.hash.to_hex()} "
+    if !text.starts_with(start) { return .None }
+    let block = albatross_light.cli.block_in(text[start.len()..], policy)?
+    if block.block_number > trusted.block_number { .Some(block) } else { .None }
+}
+
+/// Has to be told when a WebSocket is open. For `secrets`, see `albatross_light.client.Engine.opened`.
+pub fn Session.opened(mut s: Session, id: u64, secrets: [u8])
+    needs { std.sys.Clock }
+    requires secrets.len() == albatross_light.client.SECRETS
+{
+    s.engine.opened(id, secrets)
+}
+
+pub fn Session.received(mut s: Session, id: u64, bytes: [u8]) needs { std.sys.Clock } {
+    s.engine.received(id, bytes, mut s.news)
+}
+
+/// Has to be told when a WebSocket is closed, or if it never opened.
+pub fn Session.closed(mut s: Session, id: u64, move why: albatross_light.transport.Why) needs { std.sys.Clock } {
+    s.engine.closed(id, why, mut s.news)
+}
+
+/// Does what is due. After that, `take_wishes` returns what the page has to do.
+pub fn Session.step(mut s: Session) needs { std.sys.Clock } {
+    if s.is_over { return }
+    s.engine.finish(mut s.news)
+    s.hang_up()
+    take_news(mut s)
+    if s.is_over { return }
+    work(mut s)
+    keep(mut s)
+    s.engine.begin()
+    while s.engine.next_call() is .Some(call) {
+        s.last_id += 1
+        let scheme = if call.address.secure { "wss" } else { "ws" }
+        s.wishes.push(.Dial { id: s.last_id, url: "$scheme://${call.address.name()}/" })
+        s.engine.called(s.last_id, call)
+    }
+    s.hand_out()
+    tell_state(mut s)
+}
+
+/// When the next step is due, if nothing happens before.
+pub fn Session.wake_at(s: Session) -> u64 {
+    if s.is_over { return std.u64.MAX }
+    let at = s.engine.wake_at()
+    for job in s.jobs { at = std.num.min(at, due_at(job)) }
+    at
+}
+
+/// What the page has to do now, in this order.
+pub fn Session.take_wishes(mut s: Session) -> Vec<Wish> { std.mem.take(mut s.wishes) }
+
+/// Ends all commands. The page still has to do what `take_wishes` returns, and closes all WebSockets then.
+pub fn Session.stop_all(mut s: Session) needs { std.sys.Clock } {
+    for id in [job.id for job in s.jobs] { s.stop(id) }
+    s.hand_out()
+    s.forget_key()
+}
+
+priv fn Session.hang_up(mut s: Session) {
+    while s.engine.next_hangup() is .Some(id) { s.wishes.push(.HangUp { id }) }
+}
+
+priv fn Session.hand_out(mut s: Session) {
+    while s.engine.next_output() is .Some((id, bytes)) { s.wishes.push(.Send { id, bytes }) }
+}
+
+/// Uses this key for payments from now on.
+pub fn Session.set_key(mut s: Session, seed: std.crypto.Secret<[u8; 32]>) {
+    s.forget_key()
+    s.seed.push_bytes(seed.expose_bytes())
+}
+
+/// Uses the key in the bytes of a key file for payments, and tells its address or what is wrong with the file.
+pub fn Session.use_key(mut s: Session, file: [u8]) {
+    s.forget_key()
+    let seed = albatross_light.cli.key_in(file) catch {
+        albatross_light.cli.Unusable { reason } => {
+            tell(mut s, Holder { address: .None, problem: .Some(reason) })
+            return
+        }
+    }
+    s.set_key(seed)
+    let address = albatross_light.cli.address_of(seed).to_text()
+    seed.wipe()
+    tell(mut s, Holder { address: .Some(address) })
+}
+
+pub fn Session.forget_key(mut s: Session) {
+    std.mem.volatile_zero(mut s.seed)
+    s.seed.clear()
+}
+
+priv fn tell<T: std.Json>(mut s: Session, what: T) { s.wishes.push(.Tell(std.json.encode(what))) }
+
+priv fn note(mut s: Session, job: u32, move text: str) { tell(mut s, Remark { tell: "note", job, text }) }
+
+priv fn problem(mut s: Session, job: u32, move text: str) { tell(mut s, Remark { tell: "problem", job, text }) }
+
+priv fn show_page(mut s: Session, job: u32, page: str) {
+    if page != "" { tell(mut s, Page { job, lines: lines_of(page) }) }
+}
+
+/// Hands findings to the commands that wait for them, and deals with the other news.
+priv fn take_news(mut s: Session) needs { std.sys.Clock } {
+    let is_lost = false
+    let news = std.mem.take(mut s.news)
+    for item in move news {
+        match move item {
+            .Found { question, finding } => {
+                for job in mut s.jobs {
+                    if job.question == .Some(question) { job.found.push(finding.clone()) }
+                }
+            }
+            .Connected { address, nodes, .. } =>
+                tell(mut s, Entry { text: "connected to ${address.name()}, ${nodes_text(nodes)}" })
+            .Lost { address, why, nodes } =>
+                tell(mut s, Entry { text: "lost ${address.name()}, ${nodes_text(nodes)}: ${albatross_light.cli.end_text(why)}" })
+            .Unreachable { address, why } =>
+                tell(mut s, Entry { text: "no connection to ${address.name()}: ${reason_text(why)}" })
+            .Chain(.CheckpointMismatch(hash)) => {
+                let why = "the chain has an election block that isn't the one this program knows: ${hash.to_hex()}"
+                s.give_up(why)
+                return
+            }
+            .Doubt(.Start) if s.start != s.trusted => is_lost = true
+            .Doubt(doubt) => tell(mut s, Entry { text: "warning: ${albatross_light.cli.doubt_text(doubt)}" })
+            .Chain(_) | .Interrupted(_) => {}
+        }
+    }
+    if is_lost { start_again(mut s) }
+}
+
+priv fn nodes_text(nodes: u64) -> str { if nodes == 1 { "1 node" } else { "$nodes nodes" } }
+
+/// Browsers don't tell a page why a WebSocket didn't open.
+priv fn reason_text(why: albatross_light.client.End) -> str {
+    if why is .Broken(.Unreachable { .. }) { return "the browser can't tell why" }
+    albatross_light.cli.end_text(why)
+}
+
+priv fn Session.give_up(mut s: Session, why: str) needs { std.sys.Clock } {
+    s.stop_all()
+    s.is_over = true
+    tell(mut s, Over { text: why.clone() })
+}
+
+/// Lets the client start from the trusted block, because the nodes don't have the one that it has started from.
+priv fn start_again(mut s: Session) {
+    let numbers = "block ${s.start.block_number}, which the last run got to: starting again from ${s.trusted.block_number}"
+    tell(mut s, Entry { text: "the nodes don't have $numbers" })
+    s.start = s.trusted
+    s.kept = s.trusted.block_number
+    tell(mut s, Keep { network: albatross_light.cli.network_word(s.network), text: "" })
+    s.engine.restart(.Some(s.start))
+}
+
+/// Has the page keep the last election block for the next run if it is news.
+priv fn keep(mut s: Session) needs { std.sys.Clock } {
+    let has_caught_up = !(s.engine.status() is .Connecting | .Syncing)
+    let head: view albatross_light.block.MacroBlock = s.engine.chain().election_head()
+    let block = albatross_light.block.Checkpoint { block_number: head.header().block_number, hash: head.hash() }
+    if s.is_doubtful && !has_caught_up || !s.is_doubtful && block.block_number <= s.kept { return }
+    s.is_doubtful = false
+    s.kept = block.block_number
+    let text = text_to_keep(block, s.trusted)
+    tell(mut s, Keep { network: albatross_light.cli.network_word(s.network), text })
+}
+
+/// Tells how far the client is, if that has changed.
+priv fn tell_state(mut s: Session) needs { std.sys.Clock } {
+    let (status, chain) = (s.engine.status(), s.engine.chain())
+    let word = match status {
+        .Connecting => "connecting", .Syncing => "syncing", .Waiting => "waiting", .Stalled => "stalled", .Synced => "synced"
+    }
+    let number = chain.head().block_number()
+    let state = std.json.encode(State {
+        status: word, text: albatross_light.cli.progress_text(status, chain, s.start.block_number), head: number
+        time: chain.head().timestamp(), epoch: chain.policy().epoch_at(number)
+        final_head: chain.macro_head().header().block_number, nodes: s.engine.connected(), resumed: s.start != s.trusted
+    })
+    if state == s.told { return }
+    s.told = state.clone()
+    s.wishes.push(.Tell(state))
+}

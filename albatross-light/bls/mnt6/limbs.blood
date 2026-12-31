@@ -71,6 +71,7 @@ priv fn add_row(mut t: [u64; 24], at: u64, a: [u64; 12], k: u64) -> u64 {
 /// The product of two integers below 2^768.
 @inline(never)
 priv fn multiply(a: [u64; 12], b: [u64; 12]) -> [u64; 24] {
+    if std.os.target() == .Wasm { return multiply_narrow(a, b) }
     let t: [u64; 24] = [0; 24]
     t[12] = add_row(mut t, 0, a, b[0])
     t[13] = add_row(mut t, 1, a, b[1])
@@ -103,6 +104,7 @@ priv fn square_row(a: [u64; 12], i: u64) -> [u64; 12] {
 /// for the limbs that `square_row` leaves at zero.
 @inline(never)
 priv fn square(a: [u64; 12]) -> [u64; 24] {
+    if std.os.target() == .Wasm { return multiply_narrow(a, a) }
     let t: [u64; 24] = [0; 24]
     t[12] = add_row(mut t, 0, square_row(a, 0), a[0])
     t[13] = add_row(mut t, 1, square_row(a, 1), a[1])
@@ -124,6 +126,7 @@ priv fn square(a: [u64; 12]) -> [u64; 24] {
 /// This is Montgomery's reduction: adding a multiple of `MODULUS` clears one limb at a time.
 @inline(never)
 priv fn reduce(x: [u64; 24]) -> [u64; 12] {
+    if std.os.target() == .Wasm { return reduce_narrow(x) }
     let t: [u64; 24] = x
     let h0 = add_row(mut t, 0, MODULUS, t[0].wrapping_mul(REDUCER))
     let (s0, c0) = std.u64.carrying_add(t[12], h0, false)

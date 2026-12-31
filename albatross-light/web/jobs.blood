@@ -1,0 +1,337 @@
+/// What the user has asked for. Each command is a job that goes on until its answer is final, or until the user stops
+/// it, like the commands of `albatross_light.cli` do outside of the shell. Any number of them can be open at a time.
+namespace albatross_light.web
+
+priv struct Job {
+    /// The number that the page has given it.
+    id: u32
+    order: Order
+    /// The question that the client works on for it. There is none as long as the client isn't up to date.
+    question: Option<u64> = .None
+    /// Findings about this question that nobody has looked at yet.
+    found: Vec<albatross_light.lookup.Finding> = []
+    seen: Seen = .Nothing
+    /// The number of a block with something that was shown, and whether it was replaced, if it isn't sure any more that
+    /// the block is in the chain.
+    gone: Option<(u32, bool)> = .None
+    phase: Phase = .Look
+}
+
+priv enum Order {
+    Accounts(Vec<albatross_light.account.Address>)
+    History { address: albatross_light.account.Address, count: u64 }
+    Transaction(albatross_light.transaction.TransactionHash)
+    Payment(albatross_light.cli.Deal)
+}
+
+/// What the user was shown last.
+priv enum Seen {
+    Nothing
+    Accounts(albatross_light.cli.Told)
+    History(albatross_light.cli.Listed)
+    Transaction(albatross_light.lookup.Shown)
+}
+
+/// How far a payment has come.
+@derive(Copy)
+priv enum Phase {
+    /// The accounts of both sides are being looked up.
+    Look
+    /// The user was asked whether to send it.
+    Ask
+    /// The user has agreed, at this time and after this block. Before it's signed, the accounts are looked up again,
+    /// and `is_checked` says whether that is done.
+    Agreed { at: u64, head: u32, is_checked: bool }
+    Sent(Sent)
+}
+
+/// A payment that nodes may have.
+@derive(Copy)
+priv struct Sent {
+    /// The number of the last block that can have it.
+    last: u32
+    /// Whether a node may have got it.
+    is_out: bool = false
+    /// The number of the block that it is in, as far as that is known.
+    place: Option<u32> = .None
+    /// When to tell that it still isn't in the chain.
+    due: u64
+}
+
+/// The exit status if it isn't known what has become of a payment.
+priv const UNSURE: u8 = 3
+
+/// Shows what addresses own. `text` has them in any form. `job` is a new number for each command.
+pub fn Session.account(mut s: Session, job: u32, text: str) needs { std.sys.Clock } {
+    let addresses = albatross_light.cli.addresses_of_owners([text.clone()]) catch {
+        albatross_light.cli.Unusable { reason } => return refuse(mut s, job, reason)
+    }
+    begin(mut s, job, .Accounts(addresses))
+}
+
+/// Shows the last `count` things that have happened to an address.
+pub fn Session.history(mut s: Session, job: u32, text: str, count: u64) needs { std.sys.Clock } {
+    let address = albatross_light.cli.address_of_subject([text.clone()]) catch {
+        albatross_light.cli.Unusable { reason } => return refuse(mut s, job, reason)
+    }
+    let most = albatross_light.lookup.MAX_ENTRIES
+    if count == 0 || count > most { return refuse(mut s, job, "the number of entries has to be 1 to $most") }
+    begin(mut s, job, .History { address, count })
+}
+
+/// Shows the transaction with this hash.
+pub fn Session.transaction(mut s: Session, job: u32, text: str) needs { std.sys.Clock } {
+    let hash = albatross_light.cli.read_hash(std.text.trim(text)) catch {
+        albatross_light.cli.Unusable { reason } => return refuse(mut s, job, reason)
+    }
+    begin(mut s, job, .Transaction(hash))
+}
+
+/// Shows how far the client is.
+pub fn Session.status(mut s: Session, job: u32) needs { std.sys.Clock } {
+    let page = albatross_light.cli.client_text(
+        s.network, s.engine.status(), s.engine.chain(), s.start.block_number, s.engine.connected())
+    show_page(mut s, job, page)
+    tell(mut s, Done { job, status: 0 })
+}
+
+/// A payment as the user has typed it.
+pub struct Payout {
+    pub to: str
+    pub amount: str
+    /// Can be empty.
+    pub fee: str
+    pub message: str
+    /// Whether the user knows that coins of mainnet are real money.
+    pub is_real_money: bool
+}
+
+/// Pays somebody with the key that `set_key` was given. Before that, the page has to put a `question` to the user.
+pub fn Session.pay(mut s: Session, job: u32, payout: Payout) needs { std.sys.Clock } {
+    let deal = s.deal_for(payout) catch {
+        albatross_light.cli.Unusable { reason } => return refuse_payment(mut s, job, reason)
+    }
+    begin(mut s, job, .Payment(deal))
+}
+
+priv fn Session.deal_for(s: Session, payout: Payout) -> albatross_light.cli.Deal fails { albatross_light.cli.Unusable } {
+    if s.network == .Mainnet && !payout.is_real_money {
+        fail albatross_light.cli.Unusable {
+            reason: "coins of mainnet are real money, and nobody has audited this program: confirm that you know it"
+        }
+    }
+    let secret = key_of(s)?
+    let sender = albatross_light.cli.address_of(secret)
+    secret.wipe()
+    let fee = if std.text.trim(payout.fee) == "" { "0" } else { std.text.trim(payout.fee) }
+    albatross_light.cli.deal_of(s.network, sender, albatross_light.cli.Wanted {
+        to: std.text.trim(payout.to).clone(), amount: std.text.trim(payout.amount).clone(), fee: fee.clone()
+        message: payout.message.clone()
+    })?
+}
+
+/// The key for payments. It has to be wiped.
+priv fn key_of(s: Session) -> std.crypto.Secret<[u8; 32]> fails { albatross_light.cli.Unusable } {
+    if s.seed.is_empty() { fail albatross_light.cli.Unusable { reason: "there is no key to pay with: open its file" } }
+    let zeros: [u8; 32] = [0; 32]
+    std.crypto.Secret.init_with(zeros) { mut out => let _ = std.slice.copy_bytes(mut out, s.seed) }
+}
+
+/// The answer to the question whether to send a payment.
+pub fn Session.answer(mut s: Session, job: u32, is_yes: bool) needs { std.sys.Clock } {
+    let .Some(i) = s.jobs.find_index({ j => j.id == job }) else { return }
+    if !(s.jobs[i].phase is .Ask) { return }
+    if is_yes {
+        let head = s.engine.chain().head().block_number()
+        s.jobs[i].phase = .Agreed { at: std.sys.Clock.now(), head, is_checked: false }
+        return
+    }
+    let _ = s.jobs.remove(i) ?? return
+    refuse_payment(mut s, job, "the answer wasn't yes")
+}
+
+/// Ends a command early.
+pub fn Session.stop(mut s: Session, job: u32) needs { std.sys.Clock } {
+    let .Some(i) = s.jobs.find_index({ j => j.id == job }) else { return }
+    let ended = s.jobs.remove(i) ?? return
+    // A node gets what is on its way to it, also if that wasn't told yet.
+    let was_out = if ended.question is .Some(question) { s.engine.forget_question(question) } else { false }
+    if ended.order is .Payment(_) {
+        stop_payment(mut s, ended, was_out)
+        return
+    }
+    let lines: Vec<str> = match ended.seen {
+        .Nothing => ["stopped"],
+        .Accounts(told) => match albatross_light.cli.doubt_about(.Some(told.clone()), was_replaced(ended)) {
+            .Some(doubt) => [doubt, "stopped"],
+            .None => [],
+        },
+        .History(listed) => albatross_light.cli.history_doubts(listed, ended.gone, true),
+        .Transaction(_) if ended.gone is .None => [],
+        .Transaction(shown) =>
+            albatross_light.cli.transaction_doubts(.Some(shown.clone()), was_replaced(ended), "stopped"),
+    }
+    let status: u8 = if lines.is_empty() { 0 } else { 1 }
+    for line in move lines { problem(mut s, job, line) }
+    tell(mut s, Done { job, status })
+}
+
+/// Tells what the user has to know if nobody follows a payment any more.
+priv fn stop_payment(mut s: Session, ended: Job, was_out: bool) {
+    problem(mut s, ended.id, "stopped")
+    let .Sent(sent) = ended.phase else { return refuse_payment(mut s, ended.id, "nobody has got the payment") }
+    // Only this program has it, and forgets it now.
+    if !sent.is_out && !was_out && sent.place is .None {
+        return refuse_payment(mut s, ended.id, "no node has got the payment")
+    }
+    let final_head = s.engine.chain().macro_head().header().block_number
+    problem(mut s, ended.id, albatross_light.cli.open_text(sent.place, sent.last, final_head))
+    problem(mut s, ended.id, "don't send it again before block ${sent.last} is final, and only if its hash isn't found then")
+    tell(mut s, Done { job: ended.id, status: UNSURE })
+}
+
+priv fn was_replaced(job: Job) -> Option<bool> { if job.gone is .Some((_, yes)) { .Some(yes) } else { .None } }
+
+priv fn refuse(mut s: Session, job: u32, reason: str) {
+    problem(mut s, job, reason.clone())
+    tell(mut s, Done { job, status: 1 })
+}
+
+priv fn refuse_payment(mut s: Session, job: u32, reason: str) {
+    problem(mut s, job, reason.clone())
+    refuse(mut s, job, "nothing was sent")
+}
+
+priv fn begin(mut s: Session, id: u32, move order: Order) needs { std.sys.Clock } {
+    if s.is_over { return refuse(mut s, id, "the client has stopped") }
+    if s.engine.status() != .Synced { note(mut s, id, "waiting until the client is up to date ...") }
+    s.jobs.push(Job { id, order })
+}
+
+/// When a job has something to do, if nobody finds out anything before.
+priv fn due_at(job: Job) -> u64 {
+    match job.phase {
+        .Agreed { at, .. } => at.saturating_add(albatross_light.cli.PROMPT),
+        .Sent(sent) => sent.due,
+        .Look | .Ask => std.u64.MAX,
+    }
+}
+
+/// Goes on with all jobs.
+priv fn work(mut s: Session) needs { std.sys.Clock } {
+    let jobs = std.mem.take(mut s.jobs)
+    for job in move jobs {
+        let open = job
+        match go_on(mut s, mut open) {
+            .None => s.jobs.push(open)
+            .Some(status) => {
+                if open.question is .Some(question) { let _ = s.engine.forget_question(question) }
+                tell(mut s, Done { job: open.id, status })
+            }
+        }
+    }
+}
+
+/// Goes on with a job. Returns the exit status once it's done.
+priv fn go_on(mut s: Session, mut job: Job) -> Option<u8> needs { std.sys.Clock } {
+    if job.question is .None && s.engine.status() == .Synced { ask(mut s, mut job) }
+    let heard = std.mem.take(mut job.found)
+    for finding in move heard {
+        if hear(mut s, mut job, move finding) is .Some(status) { return .Some(status) }
+    }
+    if job.order is .Payment(deal) { go_on_paying(mut s, mut job, deal) } else { .None }
+}
+
+/// Puts the question to the nodes that the job is about now.
+priv fn ask(mut s: Session, mut job: Job) {
+    job.question = match job.order {
+        .Accounts(addresses) => .Some(s.engine.ask_accounts(addresses)),
+        .History { address, count } => .Some(s.engine.ask_history(address, count)),
+        .Transaction(hash) => .Some(s.engine.ask_transaction(hash)),
+        .Payment(deal) => match job.phase {
+            .Look | .Agreed { is_checked: false, .. } => .Some(s.engine.ask_accounts([deal.sender, deal.recipient])),
+            _ => .None,
+        },
+    }
+}
+
+/// Tells what was found out. Returns the exit status if nothing more comes.
+priv fn hear(mut s: Session, mut job: Job, move finding: albatross_light.lookup.Finding) -> Option<u8>
+    needs { std.sys.Clock }
+{
+    if job.order is .Payment(deal) { return hear_of_payment(mut s, mut job, deal, finding) }
+    match move finding {
+        .Accounts { as_of, holdings } => {
+            let now = albatross_light.cli.Told { as_of, holdings }
+            let before: Option<albatross_light.cli.Told> = if job.seen is .Accounts(t) { .Some(t.clone()) } else { .None }
+            let page = albatross_light.cli.accounts_text(
+                now, before, was_replaced(job) == .Some(true), s.engine.chain().policy())
+            show_page(mut s, job.id, page)
+            job.gone = .None
+            job.seen = .Accounts(now)
+            if as_of.is_final { .Some(0) } else { .None }
+        }
+        .History { entries, nodes, unproven, lost, has_more, is_last, .. } => {
+            let .History { address, count } = job.order else { return .None }
+            // How to get more isn't the same here as on the command line.
+            let now = albatross_light.cli.Listed { entries, nodes, unproven, lost, has_more: false, count }
+            let before: Option<albatross_light.cli.Listed> = if job.seen is .History(l) { .Some(l.clone()) } else { .None }
+            let page = albatross_light.cli.history_text(address, now, before, is_last)
+            if has_more && page.contains("Nobody can prove") {
+                let most = albatross_light.lookup.MAX_ENTRIES
+                page.push(if count < most {
+                    "There can be more: ask for up to $most entries.\n"
+                } else {
+                    "There can be more, but this program shows no more than $most entries.\n"
+                })
+            }
+            show_page(mut s, job.id, page)
+            job.gone = .None
+            if is_last {
+                let doubts = albatross_light.cli.history_doubts(now, .None, false)
+                let status: u8 = if doubts.is_empty() { 0 } else { 1 }
+                for line in move doubts { problem(mut s, job.id, line) }
+                return .Some(status)
+            }
+            job.seen = .History(now)
+            .None
+        }
+        .Transaction(shown) => {
+            let page = albatross_light.cli.transaction_text(shown, seen_transaction(job), was_replaced(job))
+            show_page(mut s, job.id, page)
+            job.gone = .None
+            let is_final = shown.is_final
+            job.seen = .Transaction(shown)
+            if is_final { .Some(0) } else { .None }
+        }
+        .Revoked { number, is_replaced } => {
+            job.gone = .Some((number, is_replaced))
+            .None
+        }
+        .NotFound(nodes) => {
+            let final_head = s.engine.chain().macro_head().header().block_number
+            let lines = albatross_light.cli.not_found_lines(nodes, seen_transaction(job), was_replaced(job), final_head)
+            for line in move lines { problem(mut s, job.id, line) }
+            .Some(1)
+        }
+        .Unanswered(why) => {
+            let reason = albatross_light.cli.silence_text(why)
+            let lines: Vec<str> = match job.seen {
+                .Transaction(shown) =>
+                    albatross_light.cli.transaction_doubts(.Some(shown.clone()), was_replaced(job), reason),
+                .Accounts(told) => match albatross_light.cli.doubt_about(.Some(told.clone()), was_replaced(job)) {
+                    .Some(doubt) => [doubt, reason],
+                    .None => [reason],
+                },
+                _ => [reason],
+            }
+            for line in move lines { problem(mut s, job.id, line) }
+            .Some(1)
+        }
+        .Payment(_) => .None
+    }
+}
+
+priv fn seen_transaction(job: Job) -> Option<albatross_light.lookup.Shown> {
+    if job.seen is .Transaction(shown) { .Some(shown.clone()) } else { .None }
+}

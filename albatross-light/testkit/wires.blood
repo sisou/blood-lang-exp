@@ -1,0 +1,50 @@
+/// The same nodes without a simulated network, for clients that leave the WebSocket to somebody else: the messages go
+/// straight from one side to the other.
+namespace albatross_light.testkit
+
+/// Connects a client to the node on this port. `wire` is a new number for each connection. Returns whether there is
+/// such a node.
+pub fn World.connect(mut w: World, port: u16, wire: u32) -> bool {
+    let .Some(i) = w.hosts.find_index({ h => h.port == port }) else { return false }
+    w.hosts[i].calls += 1
+    w.hosts[i].lines.push(Line { socket: wire.to_i32(), node: Node.new(w.hosts[i].identity) })
+    true
+}
+
+/// Ends a connection.
+pub fn World.disconnect(mut w: World, wire: u32) {
+    for host in mut w.hosts {
+        let count = host.lines.len()
+        host.lines.retain { l => l.socket != wire.to_i32() }
+        if host.lines.len() < count { host.goodbyes += 1 }
+    }
+}
+
+/// Hands a binary message of the client to the node.
+pub fn World.deliver(mut w: World, wire: u32, message: [u8]) {
+    for host in mut w.hosts {
+        for line in mut host.lines {
+            if line.socket != wire.to_i32() { continue }
+            let understood: Option<()> = try line.node.receive(message)
+            assert understood.is_some()
+        }
+    }
+}
+
+/// Lets new blocks come and all nodes act. Returns their messages.
+pub fn World.turn(mut w: World, now: u64, wall: std.time.Timestamp) -> Vec<(u32, Vec<u8>)> {
+    grow(mut w, now, wall)
+    let said: Vec<(u32, Vec<u8>)> = []
+    for host in mut w.hosts {
+        if host.manner == .Mute { continue }
+        for i in 0..host.lines.len() {
+            if !host.lines[i].node.heard.is_empty() { talk(mut host, i, w.blocks, w.height, now) }
+            let message = host.lines[i].node.take_output()
+            if !message.is_empty() { said.push((host.lines[i].socket.to_u32(), message)) }
+        }
+    }
+    said
+}
+
+/// When something happens next, if the client does nothing.
+pub fn World.wake_at(w: World, now: u64, wall: std.time.Timestamp) -> u64 { next_event(w, now, wall) }

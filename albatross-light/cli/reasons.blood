@@ -2,7 +2,7 @@
 namespace albatross_light.cli
 
 /// Why there is no connection to a node, as the end of a sentence.
-priv fn end_text(why: albatross_light.client.End) -> str {
+pub fn end_text(why: albatross_light.client.End) -> str {
     match why {
         .Broken(cause) => broken_text(cause),
         .Unfit(cause) => unfit_text(cause),
@@ -73,7 +73,7 @@ priv fn fault_text(fault: albatross_light.sync.Fault) -> str {
 }
 
 /// What the user can do if the client may be wrong and not the nodes.
-priv fn doubt_text(doubt: albatross_light.sync.Doubt) -> str {
+pub fn doubt_text(doubt: albatross_light.sync.Doubt) -> str {
     match doubt {
         .Clock => "the blocks of several nodes seem to be from the future: is the clock of this computer right?",
         .Version => "the blocks of several nodes have a version that this program doesn't know: it may be too old",
@@ -83,7 +83,7 @@ priv fn doubt_text(doubt: albatross_light.sync.Doubt) -> str {
 }
 
 /// Why nodes couldn't help with a question.
-priv fn silence_text(why: albatross_light.lookup.Silence) -> str {
+pub fn silence_text(why: albatross_light.lookup.Silence) -> str {
     match why {
         .NoFitNode => "no answer: none of the connected nodes can prove this",
         .NoGoodAnswer => "no answer: the nodes didn't answer, or didn't prove what they said",

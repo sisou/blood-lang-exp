@@ -59,7 +59,7 @@ priv fn run(mut c: Client, time: u64) -> Vec<str>
     let told: Vec<str> = []
     let news: Vec<News> = []
     let (last, count): (u64, u64) = (0, 0)
-    while std.sys.Clock.now() < end || c.sync.busy() {
+    while std.sys.Clock.now() < end || c.engine.sync.busy() {
         c.poll(mut news, .Some(end))?
         for item in news { told.push(words(item, c.chain())) }
         // A client that doesn't wait keeps a processor busy.

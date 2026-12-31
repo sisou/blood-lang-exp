@@ -186,10 +186,10 @@ test "send refuses a payment that would fail" {
 priv fn checked(
     sender: Option<albatross_light.account.Account>, recipient: Option<albatross_light.account.Account>, value: u64,
 ) -> str fails { albatross_light.account.BadAddress } {
-    let plan = Plan { fee: 0, ..plan_for(value, PAID)? }
+    let deal = Deal { fee: 0, ..deal_for(value, PAID)? }
     let one = albatross_light.lookup.Holdings { account: sender.clone(), ..empty_handed() }
     let two = albatross_light.lookup.Holdings { account: recipient.clone(), ..empty_handed() }
-    let parties = check_parties(plan, block_1000(false, 0), one, two) catch { Unusable { reason } => return reason }
+    let parties = check_parties(deal, block_1000(false, 0), one, two) catch { Unusable { reason } => return reason }
     "${parties.number} ${parties.balance} ${parties.is_known}"
 }
 
@@ -387,7 +387,7 @@ test "a payment is for one network only" {
         (Network.Mainnet, albatross_light.block.NetworkId.MainAlbatross), (.Testnet, .TestAlbatross)
         (.Unit, .UnitAlbatross)
     ] {
-        assert transfer_of(Plan { network, ..plan_for(1, PAID)? }, 0).network == id
+        assert transfer_of(Deal { network, ..deal_for(1, PAID)? }, 0).network == id
     }
 }
 
@@ -410,8 +410,8 @@ test "a payment can only get into the next blocks" {
 test "what has to be known before a payment is agreed to is shown" {
     let parties = Parties { number: 10_000, time: NOW, balance: 20_00000, is_known: true }
     let main = albatross_light.block.Policy.for_network(.MainAlbatross)
-    let plan = Plan { network: .Mainnet, fee: 0, message: [], ..plan_for(5_00000, PAID)? }
-    assert plan_text(plan, parties, main) == """
+    let deal = Deal { network: .Mainnet, fee: 0, message: [], ..deal_for(5_00000, PAID)? }
+    assert plan_text(deal, parties, main) == """
         network           mainnet: this is real money
         from              $KEY_ADDRESS
         to                $PAID
@@ -421,8 +421,8 @@ test "what has to be known before a payment is agreed to is shown" {
         time limit        it gets into one of the next 600 blocks, or never
 
         """
-    let test_plan = Plan { network: .Testnet, message: std.bytes.of_str("\u{1b}[2J\""), ..plan_for(5_00000, PAID)? }
-    let text = plan_text(test_plan, parties, main)
+    let test_deal = Deal { network: .Testnet, message: std.bytes.of_str("\u{1b}[2J\""), ..deal_for(5_00000, PAID)? }
+    let text = plan_text(test_deal, parties, main)
     assert text.starts_with("network           testnet: its coins are worth nothing\n")
     assert text.contains("message           \"\\x1b[2J\\\"\"\n") && !text.contains("nothing is at")
 }
@@ -438,7 +438,7 @@ test "send says at the question that it is about real money" {
             std.sys.Stdio.Capture.feed_text("no\n")
             let s = session_among(1)?
             defer s.client.close()
-            assert make_payment(mut s, Plan { network, is_agreed: false, ..plan_for(12_50000, PAID)? })? == 1
+            assert make_payment(mut s, Plan { is_agreed: false, ..plan_to(Deal { network, ..deal_for(12_50000, PAID)? }) })? == 1
             let told = std.sys.Stdio.Capture.stderr_text()?
             assert told.contains(question)
         }

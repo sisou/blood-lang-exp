@@ -3,6 +3,7 @@ Package {
     name: "albatross-light"
     version: "0.1.0"
     entry: "albatross_light.cli.main"
+    ffi: Ffi { symbols: ["alb_*"] }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "tls", source: .Blood, caps: [.Fs] },

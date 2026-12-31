@@ -1,0 +1,187 @@
+/// The functions that `site/worker.js` calls.
+///
+/// The page says what has happened, then calls `alb_step`, then reads what it has to do with `alb_take`. `now` and
+/// `wall` are the milliseconds of `performance.now()` and `Date.now()`, as there is no clock in here. All texts are
+/// UTF-8.
+namespace albatross_light.web
+
+/// What lives behind the handle that the page has.
+pub struct App {
+    session: Option<Session>
+    /// Wishes that the page hasn't read yet, in the form of `push_wish`.
+    out: Vec<u8>
+}
+
+/// The clock as the page has read it before the call.
+priv layer PageClock(now_ms: f64, wall_ms: f64): std.sys.Clock {
+    // The page starts at 0, and a time before that has to be possible.
+    fn now() -> u64 { DAY + (now_ms * 1.0e6).to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (wall_ms * 1.0e6).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv const DAY: u64 = 86_400_000_000_000
+
+/// Does something with the session if there is one, and keeps what the page has to do for it.
+priv fn with_session(app: u64, act: (mut Session) -> ()) {
+    let a = std.hot.box_take<App>(app)
+    defer std.hot.box_put<App>(app, move a)
+    let .Some(s) = std.mem.replace(mut a.session, .None) else { return }
+    act(mut s)
+    let wishes = s.take_wishes()
+    for wish in move wishes { push_wish(mut a.out, move wish) }
+    a.session = .Some(s)
+}
+
+priv fn text_of(bytes: [u8]) -> str { std.bytes.to_str(bytes) ?? "" }
+
+@export("alb_new")
+pub fn alb_new() -> u64 { std.hot.box_new<App>(App { session: .None, out: [] }) }
+
+/// Starts a client. If that isn't possible, the page is told that it is over.
+@export("alb_open")
+pub fn alb_open(
+    app: u64, now: f64, wall: f64, network: u32, genesis: [u8], nodes: [u8], kept: [u8], is_fresh: bool, random: u64,
+) {
+    let choice = Choice {
+        network: match network { 0 => .Mainnet, 1 => .Testnet, _ => .Unit }
+        genesis: genesis.to_vec(), nodes: text_of(nodes), kept: text_of(kept), is_fresh
+    }
+    let a = std.hot.box_take<App>(app)
+    defer std.hot.box_put<App>(app, move a)
+    provide { PageClock(now, wall) } {
+        try { a.session = .Some(Session.open(choice, random)?) } catch {
+            albatross_light.cli.Unusable { reason } =>
+                push_wish(mut a.out, .Tell(std.json.encode(Over { text: reason })))
+        }
+    }
+}
+
+/// `secrets` are 128 bytes from `crypto.getRandomValues`.
+@export("alb_opened")
+pub fn alb_opened(app: u64, now: f64, wall: f64, id: u32, secrets: [u8]) {
+    if secrets.len() != albatross_light.client.SECRETS { return }
+    provide { PageClock(now, wall) } { with_session(app) { mut s => s.opened(id.to_u64(), secrets) } }
+}
+
+@export("alb_received")
+pub fn alb_received(app: u64, now: f64, wall: f64, id: u32, bytes: [u8]) {
+    provide { PageClock(now, wall) } { with_session(app) { mut s => s.received(id.to_u64(), bytes) } }
+}
+
+/// `why` is 0 if the WebSocket never opened, 1 if that took too long, and otherwise the code of its close event.
+@export("alb_closed")
+pub fn alb_closed(app: u64, now: f64, wall: f64, id: u32, why: u32) {
+    provide { PageClock(now, wall) } {
+        with_session(app) { mut s =>
+            let reason: albatross_light.transport.Why = match why {
+                0 => .Unreachable { kind: .Other { code: 0 } },
+                1 => .TimedOut { stage: .Connect },
+                // The browser's own words for a connection that has ended without a Close frame, or with an empty one.
+                1005 => .Goodbye { code: .None },
+                1006 => .Ended,
+                _ => .Goodbye { code: .Some(std.num.min(why, 65535).to_u16()) },
+            }
+            s.closed(id.to_u64(), reason)
+        }
+    }
+}
+
+/// Does what is due. Returns in how many milliseconds the next step is due, or a negative number if none is.
+@export("alb_step")
+pub fn alb_step(app: u64, now: f64, wall: f64) -> f64 {
+    let at = std.u64.MAX
+    provide { PageClock(now, wall) } {
+        with_session(app) { mut s =>
+            s.step()
+            at = s.wake_at()
+        }
+    }
+    if at == std.u64.MAX { return -1.0 }
+    std.num.max((at.to_f64() - DAY.to_f64()) / 1.0e6 - now, 0.0)
+}
+
+/// How many bytes `alb_take` has.
+@export("alb_ready")
+pub fn alb_ready(app: u64) -> u32 { std.hot.with_box_mut<App, u32>(app) { a => a.out.len().to_u32() } }
+
+/// Moves what the page has to do into `out`, which has room for `alb_ready` bytes.
+@export("alb_take")
+pub fn alb_take(app: u64, mut out: [u8]) {
+    let a = std.hot.box_take<App>(app)
+    defer std.hot.box_put<App>(app, move a)
+    let _ = std.slice.copy_bytes(mut out, a.out)
+    a.out.clear()
+}
+
+@export("alb_account")
+pub fn alb_account(app: u64, now: f64, wall: f64, job: u32, addresses: [u8]) {
+    provide { PageClock(now, wall) } { with_session(app) { mut s => s.account(job, text_of(addresses)) } }
+}
+
+@export("alb_history")
+pub fn alb_history(app: u64, now: f64, wall: f64, job: u32, address: [u8], count: u32) {
+    provide { PageClock(now, wall) } { with_session(app) { mut s => s.history(job, text_of(address), count.to_u64()) } }
+}
+
+@export("alb_transaction")
+pub fn alb_transaction(app: u64, now: f64, wall: f64, job: u32, hash: [u8]) {
+    provide { PageClock(now, wall) } { with_session(app) { mut s => s.transaction(job, text_of(hash)) } }
+}
+
+@export("alb_status")
+pub fn alb_status(app: u64, now: f64, wall: f64, job: u32) {
+    provide { PageClock(now, wall) } { with_session(app) { mut s => s.status(job) } }
+}
+
+@export("alb_pay")
+pub fn alb_pay(
+    app: u64, now: f64, wall: f64, job: u32, to: [u8], amount: [u8], fee: [u8], message: [u8], is_real_money: bool,
+) {
+    let payout = Payout {
+        to: text_of(to), amount: text_of(amount), fee: text_of(fee), message: text_of(message), is_real_money
+    }
+    provide { PageClock(now, wall) } { with_session(app) { mut s => s.pay(job, payout) } }
+}
+
+@export("alb_answer")
+pub fn alb_answer(app: u64, now: f64, wall: f64, job: u32, is_yes: bool) {
+    provide { PageClock(now, wall) } { with_session(app) { mut s => s.answer(job, is_yes) } }
+}
+
+@export("alb_stop")
+pub fn alb_stop(app: u64, now: f64, wall: f64, job: u32) {
+    provide { PageClock(now, wall) } { with_session(app) { mut s => s.stop(job) } }
+}
+
+/// Ends all commands and forgets the key.
+@export("alb_stop_all")
+pub fn alb_stop_all(app: u64, now: f64, wall: f64) {
+    provide { PageClock(now, wall) } { with_session(app) { mut s => s.stop_all() } }
+}
+
+/// Uses the key in the bytes of a key file for payments. The page is told its address, or what is wrong with the file,
+/// and has to overwrite the bytes.
+@export("alb_use_key")
+pub fn alb_use_key(app: u64, now: f64, wall: f64, file: [u8]) {
+    provide { PageClock(now, wall) } { with_session(app) { mut s => s.use_key(file) } }
+}
+
+@export("alb_forget_key")
+pub fn alb_forget_key(app: u64, now: f64, wall: f64) {
+    provide { PageClock(now, wall) } { with_session(app) { mut s => s.forget_key() } }
+}
+
+/// Writes the 65 bytes of a new key file. `random` are 32 bytes from `crypto.getRandomValues`. The page has to
+/// overwrite both.
+@export("alb_make_key")
+pub fn alb_make_key(random: [u8], mut file: [u8]) {
+    if random.len() != 32 { return }
+    let zeros: [u8; 32] = [0; 32]
+    let seed = std.crypto.Secret.init_with(zeros) { mut out => let _ = std.slice.copy_bytes(mut out, random) }
+    let digits = albatross_light.cli.key_digits(seed)
+    let _ = std.slice.copy_bytes(mut file, digits)
+    std.mem.volatile_zero(mut digits)
+    seed.wipe()
+}

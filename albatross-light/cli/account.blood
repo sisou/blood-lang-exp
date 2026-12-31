@@ -38,7 +38,12 @@ priv fn show_accounts(plan: Owned) -> u8 needs { System } fails { std.sys.IoErro
 priv fn chosen_addresses(owners: Owners) -> Vec<albatross_light.account.Address> fails { Unusable } {
     let operands: Vec<str> = [owners.first.clone()]
     operands.append_cloned(owners.more)
-    let addresses = read_addresses(operands)?
+    addresses_of_owners(operands)?
+}
+
+/// The addresses in these words, whose accounts can be looked up.
+pub fn addresses_of_owners(words: Vec<str>) -> Vec<albatross_light.account.Address> fails { Unusable } {
+    let addresses = read_addresses(words)?
     if addresses.is_empty() { fail Unusable { reason: "there is no address" } }
     if addresses.len() > MAX_SHOWN {
         let count = addresses.len()
@@ -93,17 +98,22 @@ priv fn tell_accounts(mut s: Session, addresses: Vec<albatross_light.account.Add
 }
 
 /// What was proven about addresses, and for which block.
-priv struct Told { as_of: albatross_light.lookup.AsOf, holdings: Vec<albatross_light.lookup.Holdings> }
+pub struct Told { as_of: albatross_light.lookup.AsOf, holdings: Vec<albatross_light.lookup.Holdings> }
 
 /// Says so if what was shown doesn't count any more.
 priv fn doubt(told: Option<Told>, was_replaced: Option<bool>) needs { std.sys.Stdio } {
-    let .Some(before) = told else { return }
-    let .Some(is_replaced) = was_replaced else { return }
-    complain("${fate_text(before.as_of.number, is_replaced)}, so what was shown for it may be wrong")
+    if doubt_about(told, was_replaced) is .Some(text) { complain(text) }
+}
+
+/// What to say if what was shown doesn't count any more.
+pub fn doubt_about(told: Option<Told>, was_replaced: Option<bool>) -> Option<str> {
+    let .Some(before) = told else { return .None }
+    let .Some(is_replaced) = was_replaced else { return .None }
+    .Some("${fate_text(before.as_of.number, is_replaced)}, so what was shown for it may be wrong")
 }
 
 /// What has become of a block if what was shown for it doesn't count any more.
-priv fn fate_text(number: u32, was_replaced: bool) -> str {
+pub fn fate_text(number: u32, was_replaced: bool) -> str {
     if was_replaced { return "block $number was replaced" }
     "this program has missed some blocks and can't tell whether block $number is still in the chain"
 }
@@ -115,7 +125,7 @@ priv fn turn_text(number: u32, was_replaced: bool) -> str {
 
 /// What there is to say if this is proven `now` and that was told `before`. `was_replaced` is about the block of the
 /// latter.
-priv fn accounts_text(
+pub fn accounts_text(
     now: Told, before: Option<Told>, was_replaced: bool, policy: albatross_light.block.Policy,
 ) -> str {
     let page = ""

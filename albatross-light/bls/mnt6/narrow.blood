@@ -1,0 +1,85 @@
+// Kernel: products and Montgomery reduction of 768-bit integers in digits of 28 bits for WebAssembly, whose SIMD multiplies 32-bit lanes and which has no carries.
+// Reference: bls/mnt6/limbs_tests.blood#slow_product
+// Test: bls/mnt6/limbs_tests.blood#products and reductions for WebAssembly match the bit by bit reference
+namespace albatross_light.bls.mnt6
+
+/// The bits of a digit. A product of two has 56, so a column can take the 28 products that it gets, and what is carried
+/// into it, before anything has to be carried on.
+priv const DIGIT: u64 = 28
+priv const DIGIT_MASK: u64 = 0xfff_ffff
+
+/// `MODULUS` in digits.
+priv const NARROW_MODULUS: [u32; 28] = narrow(MODULUS)
+
+/// An integer below 2^768 in digits, the lowest first.
+@inline(always)
+priv fn narrow(a: [u64; 12]) -> [u32; 28] {
+    let r: [u32; 28] = [0; 28]
+    for i in 0..28 {
+        let (limb, shift) = (i * DIGIT / 64, i * DIGIT % 64)
+        let bits = a[limb] >> shift
+        if shift > 64 - DIGIT && limb < 11 { bits |= a[limb + 1] << (64 - shift) }
+        r[i] = (bits & DIGIT_MASK).to_u32()
+    }
+    r
+}
+
+/// Adds `a * k` to the columns of `t` from `at` on.
+@inline(always)
+@overflow(wrap)
+priv fn add_narrow_row(mut t: [u64; 56], at: u64, a: [u32; 28], k: u64) {
+    for j in 0..28 { t[at + j] = t[at + j] + a[j].to_u64() * k }
+}
+
+/// The same as `multiply`.
+@inline(never)
+@overflow(wrap)
+priv fn multiply_narrow(a: [u64; 12], b: [u64; 12]) -> [u64; 24] {
+    let (x, y) = (narrow(a), narrow(b))
+    let t: [u64; 56] = [0; 56]
+    for i in 0..28 { add_narrow_row(mut t, i, x, y[i].to_u64()) }
+    let r: [u64; 24] = [0; 24]
+    let carry: u64 = 0
+    for i in 0..55 {
+        carry += t[i]
+        let (limb, shift) = (i * DIGIT / 64, i * DIGIT % 64)
+        let digit = carry & DIGIT_MASK
+        carry >>= DIGIT
+        r[limb] |= digit << shift
+        if shift > 64 - DIGIT && limb < 23 { r[limb + 1] |= digit >> (64 - shift) }
+    }
+    r
+}
+
+/// The same as `reduce`. 27 digits and 12 more bits are cleared, which makes 768.
+@inline(never)
+@overflow(wrap)
+priv fn reduce_narrow(x: [u64; 24]) -> [u64; 12] {
+    let t: [u64; 56] = [0; 56]
+    for i in 0..55 {
+        let (limb, shift) = (i * DIGIT / 64, i * DIGIT % 64)
+        let bits = x[limb] >> shift
+        if shift > 64 - DIGIT && limb < 23 { bits |= x[limb + 1] << (64 - shift) }
+        t[i] = bits & DIGIT_MASK
+    }
+    for i in 0..27 {
+        add_narrow_row(mut t, i, NARROW_MODULUS, t[i] * REDUCER & DIGIT_MASK)
+        t[i + 1] = t[i + 1] + (t[i] >> DIGIT)
+    }
+    add_narrow_row(mut t, 27, NARROW_MODULUS, t[27] * REDUCER & 0xfff)
+    let r: [u64; 12] = [0; 12]
+    let carry = t[27] >> 12
+    // The digits begin 12 bits into a column now, so the lowest one has 16.
+    r[0] = carry & 0xffff
+    carry >>= 16
+    for i in 28..55 {
+        carry += t[i]
+        let digit = carry & DIGIT_MASK
+        carry >>= DIGIT
+        let at = (i - 28) * DIGIT + 16
+        let (limb, shift) = (at / 64, at % 64)
+        r[limb] |= digit << shift
+        if shift > 64 - DIGIT && limb < 11 { r[limb + 1] |= digit >> (64 - shift) }
+    }
+    subtract_modulus(r)
+}

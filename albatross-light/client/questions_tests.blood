@@ -117,7 +117,7 @@ test "a node that is gone isn't waited for, whatever the reason" {
             let why = if is_forger { "Dropped: Refused: InvalidSeed" } else { "Broken: Ended" }
             assert run(mut c, 5 * SECOND)?[0] == "lost 9001, 0 ready: $why"
             if is_forger { let _ = c.ask_accounts([alice()?]) }
-            assert run(mut c, SECOND)?.is_empty() && c.desk.lacks() == albatross_light.messages.ACCOUNTS_PROOF
+            assert run(mut c, SECOND)?.is_empty() && c.engine.desk.lacks() == albatross_light.messages.ACCOUNTS_PROOF
         }
     }
 }
@@ -174,7 +174,7 @@ test "a client remembers what the nodes offer that others told of" {
         let c = client_of(1)?
         defer c.close()
         let _ = run(mut c, SECOND)?
-        let services = [entry.services for entry in c.book.entries]
+        let services = [entry.services for entry in c.engine.book.entries]
         assert services == [.Some(91), .Some(albatross_light.messages.ACCOUNTS_PROOF)]
     }
 }
@@ -277,11 +277,11 @@ test "a client hands transactions to a node that takes them" {
         defer c.close()
         let _ = run(mut c, SECOND)?
         let news: Vec<News> = []
-        serve(mut c, [.Publish { peer: link.id, question: 1, bytes: [1, 2, 3] } for link in c.links], mut news)
+        serve(mut c.engine, [.Publish { peer: link.id, question: 1, bytes: [1, 2, 3] } for link in c.engine.links], mut news)
         // One that is gone already gets nothing.
-        serve(mut c, [.Publish { peer: 99, question: 1, bytes: [1, 2, 3] }], mut news)
+        serve(mut c.engine, [.Publish { peer: 99, question: 1, bytes: [1, 2, 3] }], mut news)
         // What came of it is news for the desk.
-        assert news.is_empty() && c.desk.next() is .Some(at) && at <= std.sys.Clock.now()
+        assert news.is_empty() && c.engine.desk.next() is .Some(at) && at <= std.sys.Clock.now()
         assert run(mut c, SECOND)?.is_empty()
         assert look_at(1).transactions == [[1, 2, 3]] && look_at(2).transactions.is_empty()
     }

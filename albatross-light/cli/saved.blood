@@ -40,6 +40,13 @@ priv fn read_saved(saved: Saved) -> Option<albatross_light.block.Checkpoint> nee
         std.sys.IoError { kind: .NotFound, .. } => return .None
         std.sys.IoError { kind, .. } => fail Unusable { reason: "${saved.path}: ${kind.message()}" }
     }
+    let read = block_in(text, saved.policy)
+    if read is .None { fail Unusable { reason: "${saved.path}: not a file that this program wrote" } }
+    read
+}
+
+/// The election block in what `text_of` has made, if it's that.
+pub fn block_in(text: [u8], policy: albatross_light.block.Policy) -> Option<albatross_light.block.Checkpoint> {
     let read: Option<albatross_light.block.Checkpoint> = try {
         let fields = std.json.Cursor.new(text)
         let hash = albatross_light.block.BlockHash { bytes: [0; 32] }
@@ -47,10 +54,12 @@ priv fn read_saved(saved: Saved) -> Option<albatross_light.block.Checkpoint> nee
         if digits.len() != 64 || std.enc.hex_decode(digits, mut hash.bytes)? != 32 { fail std.NotFound {} }
         albatross_light.block.Checkpoint { block_number: fields.field("election_block")?.decode<u32>()?, hash }
     }
-    match read {
-        .Some(block) if saved.policy.is_election_block_at(block.block_number) => .Some(block),
-        _ => fail Unusable { reason: "${saved.path}: not a file that this program wrote" },
-    }
+    if read is .Some(block) && policy.is_election_block_at(block.block_number) { read } else { .None }
+}
+
+/// An election block as text that is kept for the next run.
+pub fn text_of(block: albatross_light.block.Checkpoint) -> str {
+    "{\"election_block\": ${block.block_number}, \"hash\": \"${block.hash.to_hex()}\"}\n"
 }
 
 /// Removes the file, whose block is no good. `number` is that of the block to go on from. It doesn't matter much if
@@ -78,7 +87,7 @@ priv fn keep(mut saved: Saved, chain: albatross_light.chain.Blockchain, has_caug
         // Another client has come further.
         return
     }
-    let text = "{\"election_block\": $number, \"hash\": \"${block.hash().to_hex()}\"}\n"
+    let text = text_of(albatross_light.block.Checkpoint { block_number: number, hash: block.hash() })
     // It has a parent, see `place_for`.
     std.sys.Fs.make_dir_all(std.path.parent(saved.path) ?? "/")?
     // Ordered is enough: at worst the file is the older one after a power failure.

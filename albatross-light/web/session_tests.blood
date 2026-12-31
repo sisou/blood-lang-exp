@@ -1,0 +1,313 @@
+namespace albatross_light.web
+
+/// What the tests get from the system. The page has a clock of its own, so nobody looks at this one.
+priv bundle Desk = { std.sys.SystemFs, std.sys.Clock.Fixed }
+
+/// The payment in the recording with this amount.
+priv fn payout(amount: str) -> Payout {
+    Payout { to: PAID, amount: amount.clone(), fee: "0.00138", message: "Thank you!", is_real_money: false }
+}
+
+/// A page that has asked whether to send this amount after block 462.
+priv fn asked(amount: str) -> Table
+    needs { std.sys.Fs }
+    fails {
+        std.sys.IoError, std.json.Bad, std.Malformed, albatross_light.block.DecodeError, albatross_light.cli.Unusable
+    }
+{
+    let t = table(462, 3)?
+    press(mut t, 0, .Key("$KEY\n"))
+    press(mut t, 7, .Pay(payout(amount)))
+    run(mut t, 100.0)
+    t
+}
+
+/// The transactions that the nodes have got.
+priv fn handed_out(t: Table) -> u64 {
+    let count = 0u64
+    for host in t.world.hosts { count += host.transactions.len() }
+    count
+}
+
+test "commands wait until the client is up to date, and then until their answer is final" {
+    provide { Desk } {
+        let t = table(468, 3)?
+        press(mut t, 1, .Transaction(" ${std.text.ascii_upper_str(SENT)}\n"))
+        press(mut t, 2, .History(PAYER, 25))
+        press(mut t, 3, .Status)
+        run(mut t, 500.0)
+        assert t.state.contains("\"status\":\"synced\",\"text\":\"synced: block 468 in epoch 3\",\"head\":468,")
+        assert t.state.contains("\"epoch\":3,\"final_head\":456,\"nodes\":3,\"resumed\":false}")
+        assert read(mut t, 1)? == """
+            note: waiting until the client is up to date ...
+            from              $PAYER
+            to                $PAID
+            amount            12.50000 NIM
+            fee               0.00138 NIM
+            message           "Thank you!"
+            result            succeeded
+            time              2026-12-30 19:43:51 UTC
+            block             463, not final yet
+            hash              $SENT
+
+            """
+        let list = read(mut t, 2)?
+        assert list.contains("sent              12.50000 NIM, and a fee of 0.00138 NIM\n")
+        assert list.ends_with("Nobody can prove that nothing is missing.\n")
+        // This one says what there is at once.
+        assert read(mut t, 3)? == """
+            network           unit
+            client            still waiting for nodes
+            last final block  456
+            connected to      0 nodes
+            = 0
+
+            """
+        run(mut t, 25.0 * SECOND)
+        assert read(mut t, 1)? == "final             block 463 can't be replaced any more\n= 0\n"
+        assert read(mut t, 2)? == "final             nothing in this list can be replaced any more\n= 0\n"
+        assert t.session.jobs.is_empty()
+    }
+}
+
+test "a payment is sent after a yes, and followed until it is final" {
+    provide { Desk } {
+        let t = asked("12.5")?
+        assert t.told.contains("{\"tell\":\"key\",\"address\":\"$PAYER\",\"problem\":null}")
+        assert read(mut t, 7)? == """
+            note: waiting until the client is up to date ...
+            network           unit: its coins are worth nothing
+            from              $PAYER
+            to                $PAID
+                              nothing is at this address so far
+            amount            12.50000 NIM
+            fee               0.00138 NIM
+            message           "Thank you!"
+                              everybody can read it, and it stays for ever
+            balance           5000001.50000 NIM, and 4999988.99862 NIM after that
+            time limit        it gets into one of the next 40 blocks, or never
+            question: Send it?
+
+            """
+        assert handed_out(t) == 0
+        press(mut t, 7, .Answer(true))
+        // A second click changes nothing.
+        press(mut t, 7, .Answer(true))
+        press(mut t, 7, .Answer(false))
+        run(mut t, 100.0)
+        assert read(mut t, 7)? == """
+            hash              $SENT
+            last block        502, about 2026-12-30 19:44 UTC or later
+                              if this program stops early, look up the hash once that block is final,
+                              and don't send it again before that
+            note: handed to nodes over 3 connections
+
+            """
+        run(mut t, 40.0 * SECOND)
+        assert read(mut t, 7)? == """
+            in the chain      block 463, not final yet
+            final             it has arrived in block 463
+            = 0
+
+            """
+        assert handed_out(t) == 3
+    }
+}
+
+test "nothing is sent without a yes, or if it comes too late" {
+    for (wait, answer, reason) in [
+        (0.0f64, Option<bool>.Some(false), "the answer wasn't yes")
+        (0.0, .None, "stopped\nproblem: nobody has got the payment")
+        // The nodes can't be reached any more, so the client can't look at the accounts again in time.
+        (61.0 * SECOND, .Some(true), albatross_light.cli.TOO_LATE)
+    ] {
+        provide { Desk } {
+            let t = asked("12.5")?
+            let _ = read(mut t, 7)?
+            if wait > 0.0 {
+                for host in mut t.world.hosts { host.manner = .Mute }
+            }
+            press(mut t, 7, if answer is .Some(is_yes) { .Answer(is_yes) } else { .Stop })
+            run(mut t, wait + 1.0)
+            assert read(mut t, 7)? == "problem: $reason\nproblem: nothing was sent\n= 1\n"
+            assert handed_out(t) == 0 && t.session.jobs.is_empty()
+        }
+    }
+}
+
+test "whoever stops a payment learns whether it can still arrive" {
+    // Nobody takes it, it is out, or it's in a block.
+    for (takes, wait, status, end) in [
+        (false, 100.0f64, 1u8, "no node has got the payment\nproblem: nothing was sent")
+        (true, 100.0, 3, "the payment can still arrive until block 502 is final: the last known final block is 456\n...")
+        (true, 5.0 * SECOND, 3,
+            "the payment is in block 463, which isn't final yet: the last known final block is 456\n...")
+    ] {
+        provide { Desk } {
+            let t = asked("12.5")?
+            for host in mut t.world.hosts { host.takes = takes }
+            press(mut t, 7, .Answer(true))
+            run(mut t, wait)
+            let _ = read(mut t, 7)?
+            press(mut t, 7, .Leave)
+            let warning = "problem: don't send it again before block 502 is final, and only if its hash isn't found then"
+            assert read(mut t, 7)? == "problem: stopped\nproblem: ${end.replace("...", warning)}\n= $status\n"
+            // Nobody can pay with the key any more.
+            press(mut t, 8, .Pay(payout("1")))
+            let refused = "problem: there is no key to pay with: open its file\nproblem: nothing was sent\n= 1\n"
+            assert read(mut t, 8)? == refused
+        }
+    }
+}
+
+test "what can't be right is refused at once" {
+    provide { Desk } {
+        let t = table(462, 1)?
+        press(mut t, 0, .Key("$KEY and more"))
+        assert do_wishes(mut t) == false
+        let what = "not a key file: that has 64 hex digits and nothing else"
+        assert t.told == ["{\"tell\":\"key\",\"address\":null,\"problem\":\"$what\"}"]
+        press(mut t, 0, .Key(KEY))
+        let short = "\"NQ07\" is not an address: it has to have 36 characters, not counting spaces"
+        let amount = "\"1,5\" is not an amount in NIM, like 12 or 0.5, with five decimal places at most"
+        for (button, reason) in [
+            (Button.Account("NQ07"), short.clone()), (.History("NQ07", 25), short.clone())
+            (.History(PAYER, 0), "the number of entries has to be 1 to 500")
+            (.History(PAYER, 501), "the number of entries has to be 1 to 500")
+            (.Transaction("12"), "\"12\" is not a hash")
+            (.Pay(payout("1,5")), "$amount\nproblem: nothing was sent")
+            (.Pay(Payout { to: "NQ07", ..payout("1") }), "$short\nproblem: nothing was sent")
+        ] {
+            press(mut t, 1, button)
+            let said = read(mut t, 1)?
+            assert said.starts_with("problem: ") && said.ends_with("\n= 1\n")
+            assert said.contains(reason)
+        }
+        assert t.session.jobs.is_empty()
+    }
+}
+
+test "coins of mainnet are only paid if the user knows what they are" {
+    let start = provide { PageClock(0.0, 0.0) } { Session.open(Choice { network: .Mainnet }, 1)? }
+    provide { PageClock(0.0, 0.0) } {
+        start.use_key(std.bytes.of_str(KEY))
+        let _ = start.take_wishes()
+        start.pay(1, payout("1"))
+        assert start.jobs.is_empty()
+        start.pay(2, Payout { is_real_money: true, ..payout("1") })
+        assert start.jobs.len() == 1
+    }
+}
+
+test "a client can only start with what it needs" {
+    for (choice, reason) in [
+        (Choice { network: .Unit }, "no nodes of UnitAlbatross are known: name some")
+        (Choice { network: .Testnet, nodes: "localhost:8443" },
+            "localhost:8443: not an address like /dns4/seed.example.com/tcp/443/wss")
+    ] {
+        provide { std.sys.Clock.Fixed } {
+            let said = try { let _ = Session.open(choice, 1)?; "" } catch {
+                albatross_light.cli.Unusable { reason } => reason
+            }
+            assert said == reason
+        }
+    }
+}
+
+test "a later run goes on from the block that was kept, if it still counts" {
+    provide { Desk } {
+        let t = table(462, 1)?
+        let kept = text_to_keep(t.session.start, t.session.trusted)
+        let policy = t.session.engine.chain().policy()
+        // Only a block after the one that is trusted anyway is worth it.
+        assert kept_block(kept, t.session.trusted, policy) is .None
+        let earlier = albatross_light.block.Checkpoint { block_number: 304, hash: t.session.trusted.hash }
+        let found = kept_block(text_to_keep(t.session.start, earlier), earlier, policy)
+        assert found is .Some(block) && block == t.session.start
+        // Another release may trust another block, and the page may have kept anything.
+        let other = albatross_light.block.Checkpoint {
+            block_number: 304, hash: albatross_light.block.BlockHash { bytes: [1; 32] }
+        }
+        for text in [kept, "", "x", "${earlier.hash.to_hex()} x"] {
+            assert kept_block(text, other, policy) is .None
+        }
+        assert kept_block("${earlier.hash.to_hex()} x", earlier, policy) is .None
+    }
+}
+
+/// Three nodes with a chain that goes from genesis into its fourth epoch.
+priv fn long_world() -> albatross_light.testkit.World
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
+{
+    let blocks = [block.clone() for block in albatross_light.testkit.load_blocks("long_chain", 0)? if block.block_number() <= 462]
+    let hosts = [albatross_light.testkit.Host.new(n, blocks[0].hash()) for n in 1u8..4]
+    albatross_light.testkit.World { height: blocks.len() - 1, blocks, hosts }
+}
+
+/// What the page was told to keep last.
+priv fn kept_by(t: Table) -> Option<str> {
+    let found: Option<str> = .None
+    for json in t.told { if json.starts_with("{\"tell\":\"keep\"") { found = .Some(json.clone()) } }
+    found
+}
+
+test "the page keeps the last election block for the next visit" {
+    provide { Desk } {
+        let world = long_world()?
+        let t = table_with(world.clone(), "", false)?
+        run(mut t, SECOND)
+        assert t.state.contains("\"status\":\"synced\"") && t.state.contains("\"resumed\":false")
+        let block = t.session.engine.chain().election_head()
+        assert block.header().block_number == 456
+        let start = "${t.session.trusted.hash.to_hex()} "
+        let kept = kept_by(t) ?? ""
+        assert kept.starts_with("{\"tell\":\"keep\",\"network\":\"unit\",\"text\":\"$start")
+        let text = text_to_keep(
+            albatross_light.block.Checkpoint { block_number: 456, hash: block.hash() }, t.session.trusted)
+
+        // The next visit starts from there, and has nothing new to keep.
+        let next = table_with(world.clone(), text, false)?
+        assert next.session.start.block_number == 456
+        run(mut next, SECOND)
+        assert next.state.contains("\"status\":\"synced\"") && next.state.contains("\"resumed\":true")
+        assert kept_by(next) is .None
+
+        // Unless the user doesn't want it.
+        let fresh = table_with(world.clone(), text, true)?
+        assert fresh.session.start == fresh.session.trusted
+        run(mut fresh, SECOND)
+        assert kept_by(fresh) == .Some(kept.clone())
+
+        // If the nodes don't have it, the client starts again from the block that it trusts.
+        let wrong = albatross_light.block.Checkpoint {
+            block_number: 456, hash: albatross_light.block.BlockHash { bytes: [1; 32] }
+        }
+        let lost = table_with(world.clone(), text_to_keep(wrong, t.session.trusted), false)?
+        assert lost.session.start == wrong
+        run(mut lost, 60.0 * SECOND)
+        assert lost.told.contains("{\"tell\":\"keep\",\"network\":\"unit\",\"text\":\"\"}")
+        assert lost.state.contains("\"resumed\":false") && kept_by(lost) == .Some(kept)
+    }
+}
+
+test "lines have a label if the command line program would give them one" {
+    assert lines_of("") == []
+    assert lines_of("hash              ab\n                  more\nfailed to send    2 NIM\n\nAll of this is proven.\n") == [
+        Line { label: .Some("hash"), text: "ab" }, Line { label: .Some(""), text: "more" }
+        Line { label: .Some("failed to send"), text: "2 NIM" }, Line { text: "" }
+        Line { text: "All of this is proven." }
+    ]
+}
+
+test "wishes have the form that the page reads" {
+    let out: Vec<u8> = []
+    push_wish(mut out, .Dial { id: 1, url: "ab" })
+    push_wish(mut out, .Send { id: 258, bytes: [9] })
+    push_wish(mut out, .HangUp { id: 3 })
+    push_wish(mut out, .Tell("{}"))
+    assert out == [
+        0, 0, 0, 7, 1, 0, 0, 0, 1, 'a', 'b', 0, 0, 0, 6, 2, 0, 0, 1, 2, 9, 0, 0, 0, 5, 3, 0, 0, 0, 3
+        0, 0, 0, 7, 4, 0, 0, 0, 0, '{', '}'
+    ]
+}

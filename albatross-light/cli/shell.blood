@@ -205,14 +205,20 @@ priv fn order_of(move words: Vec<str>) -> Order fails { cli.Usage } {
     }
 }
 
-/// How far the client is.
 priv fn status_text(s: Session, network: Network) -> str needs { std.sys.Clock } {
-    let chain = s.client.chain()
+    client_text(network, s.client.status(), s.client.chain(), s.start.block_number, s.client.connected())
+}
+
+/// How far a client is that has started from the block with the number `from` and is connected to so many nodes.
+pub fn client_text(
+    network: Network, status: albatross_light.sync.Status, chain: albatross_light.chain.Blockchain, from: u32,
+    nodes: u64,
+) -> str {
     let page = ""
     push_fact(mut page, "network", network_word(network))
-    push_fact(mut page, "client", progress_text(s.client.status(), chain, s.start.block_number))
+    push_fact(mut page, "client", progress_text(status, chain, from))
     push_fact(mut page, "last final block", "${chain.macro_head().header().block_number}")
-    push_fact(mut page, "connected to", counted(s.client.connected(), "node"))
+    push_fact(mut page, "connected to", counted(nodes, "node"))
     page
 }
 

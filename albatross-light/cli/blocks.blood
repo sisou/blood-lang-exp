@@ -44,7 +44,7 @@ priv fn show_block(file: cli.RawOperand) -> u8
 }
 
 /// Reads a block from its bytes or from hex digits, with spaces and line breaks anywhere.
-priv fn read_block(input: [u8]) -> albatross_light.block.Block fails { Unusable } {
+pub fn read_block(input: [u8]) -> albatross_light.block.Block fails { Unusable } {
     if input.is_empty() { fail Unusable { reason: "not a block: it is empty" } }
     // The first byte of a block tells its kind, 0 or 1. No text starts like that.
     let bytes = if input[0] <= 1 { input.to_vec() } else { hex_digits(input)? }

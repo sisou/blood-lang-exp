@@ -246,8 +246,8 @@ test "nodes tell of others, and only the secure ones are called" {
         defer c.close()
         let told = run(mut c, 100 * SECOND)?
         // Nobody knows this name. The user isn't told: it isn't one of theirs.
-        assert told.len() == 1 && c.book.entries.len() == 2
-        assert c.book.entries[1].address == secure && c.book.entries[1].failures >= 3
+        assert told.len() == 1 && c.engine.book.entries.len() == 2
+        assert c.engine.book.entries[1].address == secure && c.engine.book.entries[1].failures >= 3
         assert look_at(2).calls == 0
     }
 }
@@ -262,12 +262,12 @@ test "nodes tell of others as long as they are connected" {
         let known = albatross_light.testkit.contact(albatross_light.testkit.identity(2), [address.clone()])
         change_node(1) { mut n => n.contacts = [known.clone()] }
         let _ = run(mut c, 5 * SECOND)?
-        assert c.book.entries.len() == 1
+        assert c.engine.book.entries.len() == 1
         assert run(mut c, 10 * SECOND)?.is_empty()
-        assert c.book.entries[1].address == address && c.book.entries[1].failures == 1
+        assert c.engine.book.entries[1].address == address && c.engine.book.entries[1].failures == 1
         assert look_at(1).calls == 1 && c.connected() == 1
         // It's no reason to doubt that this is the only node.
-        assert c.book.len() == 1
+        assert c.engine.book.len() == 1
     }
 }
 
@@ -284,8 +284,8 @@ test "a client remembers what nodes told while there is no network" {
         let _ = run(mut c, SECOND)?
         change_node(1) { mut h => h.until = 0 }
         let _ = run(mut c, 300 * SECOND)?
-        assert c.connected() == 0 && c.book.entries.len() == 7
-        assert !c.book.entries.any({ entry => entry.failures >= 3 })
+        assert c.connected() == 0 && c.engine.book.entries.len() == 7
+        assert !c.engine.book.entries.any({ entry => entry.failures >= 3 })
     }
 }
 

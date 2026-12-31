@@ -6,6 +6,8 @@ A light client follows the chain without executing it. It downloads block header
 
 It connects to Nimiq's nodes by itself, catches up and follows the chain live. No Rust is involved.
 
+**In your browser:** https://sisou.github.io/blood-lang-exp/albatross-light/
+
 **This is an experiment.** Nobody has audited it, the cryptography in it, or Blood's TLS. Don't trust it with anything of value.
 
 ## What it does
@@ -178,6 +180,18 @@ let pushed = chain.push(block)?   // fails with Orphan or InvalidBlock(why)
 for event in pushed.events { .. } // Extended, Rebranched, Finalized, Fork, ..
 ```
 
+## In the browser
+
+[The web page](https://sisou.github.io/blood-lang-exp/albatross-light/) is the same client, compiled to WebAssembly. It connects to the nodes itself, as they speak WebSocket, and there is no server in between. Its buttons do what `shell` does: `Account`, `History`, `Transaction`, `Send` and `Status`. Several commands can go on at a time. Unlike in the shell, they all wait until their answer is final, and `Stop` ends one early.
+
+- The browser takes care of TLS and WebSocket. Everything after that, from Noise to the pairings, is the code in this folder. The page brings the clock and the random numbers.
+- The first visit to testnet has to check every validator election since genesis. That is slower than on the command line: with the elections up to December 2026 the computation alone takes about half a minute on a cloud machine. The page keeps the last election block in the browser's storage, so the next visit goes on from there. As with the file of the command line program, that block is trusted.
+- `Make a new key` saves a key file that the command line program can use too, once only you can read it (`chmod 600`). Its address is only shown after the saved file has been opened. The key stays in the page's memory until you disconnect.
+- The page keeps the hashes of payments whose end it hasn't seen, and shows them on the next visit. The rule is the same as above: don't send a payment again before its last block is final.
+- You have to trust whoever serves the page, each time that you open it. With coins of value, that is a reason to use the command line instead.
+
+`./build-site.sh` makes [`site/albatross-light.wasm`](site/) from [`web/`](web/). To try the page on your own computer, serve `site/` with any web server, like `python3 -m http.server -d site`. A page that came over `https` can only call nodes with `wss`.
+
 ## How it is checked
 
 Upstream's Rust code is the reference. The code in [`oracle/`](oracle/) runs it at a fixed commit and records what it does in [`fixtures/`](fixtures/): results of the cryptography, valid and damaged blocks, transactions, accounts and proofs, network messages, and ten made-up chains with 1,301 steps and 14,950 queries. The tests repeat all of it and compare every result, event and answer. `oracle/generate.sh` writes these fixtures again. Six others it can't write: `yamux.json` and `noise.json` are recordings of connections to one of upstream's nodes, the latter with a second handshake that another implementation computed, `gossipsub.json` holds messages that such nodes sent on several connections, `sending.json` holds transactions as such nodes pass them on, and a block that has them, `payments.json` holds the blocks and answers of such nodes while this port made three payments, and `checkpoint.json` holds the same about two payments, before and after the next macro block. The script needs Git, Perl, Rust 1.97.1 or newer, [the packages that upstream is built with](https://github.com/nimiq/core-rs-albatross#installation), and a few minutes.
@@ -187,6 +201,8 @@ During development the port was also compared with upstream on random chains (mo
 The client as a whole is tested in a simulated network whose nodes go away, fall silent or send false blocks. It has also followed local networks of upstream's own nodes for hours, through broken connections, slow lines and validator elections. There, what `account` shows for 44 addresses of all kinds was the same as what the nodes themselves say for the same block, while payments went on. So was the `history` of 104 addresses, with 2,619 entries. `send` paid there while connections broke, while blocks were replaced, while all nodes were started again and while validators were elected, and what it said about payments that arrived, failed or expired was what the nodes say.
 
 On Nimiq's public testnet, `sync`, `keygen`, `account`, and `shell` with `status` were tried and work. `history`, `transaction` and `send` weren't tried there yet. **Nothing was tried on mainnet yet.**
+
+The web page's program is tested with the same played nodes. In Chromium the page was also tried with such nodes behind real WebSockets: looking things up, a payment until it was final, broken connections, and leaving early. **It wasn't tried with testnet or mainnet yet**, nor with other browsers.
 
 ### Blocks of the real network
 
@@ -225,11 +241,13 @@ Medians of `blood bench` on a shared 4-core cloud machine, so only a rough guide
 | check a BLS signature | 9 ms |
 | decode a voting key, once per validator and epoch | 4 ms |
 
+As WebAssembly, catching up takes about six times as long.
+
 ## Where things are
 
 | Folder | |
 |---|---|
-| [`client/`](client/) | the client as a whole: the event loop, and which nodes to connect to |
+| [`client/`](client/) | the client as a whole: which nodes to connect to and what to do with their answers (`engine.blood`), and the event loop around it (`client.blood`) |
 | [`sync/`](sync/) | what to ask which node, and how to judge the nodes |
 | [`lookup/`](lookup/) | what to ask nodes about accounts, the history of an address and transactions, which answers count, and whether something can still change |
 | [`peer/`](peer/) | one connection: Nimiq's messages on one side, encrypted bytes on the other |
@@ -243,6 +261,7 @@ Medians of `blood bench` on a shared 4-core cloud machine, so only a rough guide
 | [`bls/`](bls/) | MNT6-753 fields, curves and pairing, BLS signatures |
 | [`curve25519/`](curve25519/) | Ed25519 signatures and the random seeds |
 | [`replay/`](replay/), [`cli/`](cli/) | reading recorded chains, and the command line program |
+| [`web/`](web/), [`site/`](site/) | the client for the web page as a state machine with the commands of the shell, and the page itself |
 | [`testkit/`](testkit/) | for tests: loading fixtures, and a simulated network with nodes |
 | [`oracle/`](oracle/), [`fixtures/`](fixtures/) | upstream's behaviour and the Rust programs that record it |
 

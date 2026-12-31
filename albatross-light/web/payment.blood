@@ -1,0 +1,123 @@
+/// The steps of a payment. They are those of `send` in `albatross_light.cli`, and so are their texts.
+///
+/// Once a payment is signed, it can get into the chain until its last block, whatever happens to the page. So the page
+/// is told the hash before anybody else has the payment, and nothing may invite the user to pay the same again too
+/// early.
+namespace albatross_light.web
+
+/// Tells what was found out about the two accounts, or about the payment. Returns the exit status if that was all.
+priv fn hear_of_payment(
+    mut s: Session, mut job: Job, deal: albatross_light.cli.Deal, move finding: albatross_light.lookup.Finding,
+) -> Option<u8> needs { std.sys.Clock } {
+    if finding is .Payment(state) { return hear_state(mut s, mut job, deal, state) }
+    let parties = parties_in(deal, finding) catch {
+        albatross_light.cli.Unusable { reason } => return refused(mut s, job.id, reason)
+    }
+    // It doesn't matter when the answer is final.
+    if job.question is .Some(question) { let _ = s.engine.forget_question(question) }
+    job.question = .None
+    match job.phase {
+        .Look => {
+            let page = albatross_light.cli.plan_text(deal, parties, s.engine.chain().policy())
+            show_page(mut s, job.id, page)
+            job.phase = .Ask
+            tell(mut s, Remark { tell: "question", job: job.id, text: albatross_light.cli.question_text(deal.network) })
+        }
+        .Agreed { at, head, .. } => job.phase = .Agreed { at, head, is_checked: true }
+        .Ask | .Sent(_) => {}
+    }
+    .None
+}
+
+/// The same as `refuse_payment`, for a job that the caller ends.
+priv fn refused(mut s: Session, job: u32, reason: str) -> Option<u8> {
+    problem(mut s, job, reason.clone())
+    problem(mut s, job, "nothing was sent")
+    .Some(1)
+}
+
+priv fn parties_in(deal: albatross_light.cli.Deal, finding: albatross_light.lookup.Finding) -> albatross_light.cli.Parties
+    fails { albatross_light.cli.Unusable }
+{
+    match finding {
+        .Accounts { as_of, holdings } => albatross_light.cli.check_parties(deal, as_of, holdings[0], holdings[1])?
+        .Unanswered(why) => fail albatross_light.cli.Unusable { reason: albatross_light.cli.silence_text(why) }
+        _ => fail albatross_light.cli.Unusable { reason: albatross_light.cli.silence_text(.NoGoodAnswer) }
+    }
+}
+
+/// Tells what the client has found out about a payment that was sent.
+priv fn hear_state(
+    mut s: Session, mut job: Job, deal: albatross_light.cli.Deal, state: albatross_light.lookup.PaymentState,
+) -> Option<u8> needs { std.sys.Clock } {
+    let .Sent(sent) = job.phase else { return .None }
+    let next = Sent { due: std.sys.Clock.now() + albatross_light.cli.REMINDER, ..sent }
+    show_page(mut s, job.id, albatross_light.cli.state_text(state, deal.fee, sent.place))
+    let status: Option<u8> = match state {
+        .Sent(nodes) => {
+            next.is_out = true
+            note(mut s, job.id, "handed to nodes over ${if nodes == 1 { "1 connection" } else { "$nodes connections" }}")
+            .None
+        }
+        .Included { number, .. } => {
+            next.place = .Some(number)
+            .None
+        }
+        .Reverted(_) => {
+            next.place = .None
+            .None
+        }
+        .Final { succeeded, .. } => .Some(if succeeded { 0 } else { 1 }),
+        .Expired(_) => .Some(1),
+        .Unknown { .. } => {
+            problem(mut s, job.id, "don't send it again before you know what became of it: look up its hash")
+            .Some(UNSURE)
+        }
+    }
+    job.phase = .Sent(next)
+    status
+}
+
+/// Does what comes next once the user has agreed. Returns the exit status if the payment can't be made.
+priv fn go_on_paying(mut s: Session, mut job: Job, deal: albatross_light.cli.Deal) -> Option<u8>
+    needs { std.sys.Clock }
+{
+    let now = std.sys.Clock.now()
+    let number = s.engine.chain().head().block_number()
+    match job.phase {
+        .Look | .Ask => {}
+        .Agreed { at, head, is_checked } => {
+            if !albatross_light.cli.is_prompt(at, head, now, number) {
+                return refused(mut s, job.id, albatross_light.cli.TOO_LATE)
+            }
+            if is_checked && s.engine.status() == .Synced {
+                sign(mut s, mut job, deal, number) catch {
+                    albatross_light.cli.Unusable { reason } => return refused(mut s, job.id, reason)
+                }
+            }
+        }
+        .Sent(sent) if now >= sent.due => {
+            job.phase = .Sent(Sent { due: now + albatross_light.cli.REMINDER, ..sent })
+            if s.engine.status() == .Synced && sent.place is .None {
+                note(mut s, job.id, albatross_light.cli.reminder_text(sent.is_out, number, sent.last))
+            }
+        }
+        .Sent(_) => {}
+    }
+    .None
+}
+
+/// Signs the payment after our block `head`, and hands it to the client.
+priv fn sign(mut s: Session, mut job: Job, deal: albatross_light.cli.Deal, head: u32)
+    needs { std.sys.Clock }
+    fails { albatross_light.cli.Unusable }
+{
+    let secret = key_of(s)?
+    defer secret.wipe()
+    let signed = albatross_light.cli.sign_deal(deal, secret, head, s.engine.chain().policy())?
+    // This has to be known before anybody else has the payment.
+    show_page(mut s, job.id, albatross_light.cli.signed_text(signed, s.engine.chain()))
+    let last = albatross_light.transaction.last_block(signed.transfer.validity_start, s.engine.chain().policy())
+    job.question = .Some(s.engine.pay(signed, head))
+    job.phase = .Sent(Sent { last, due: std.sys.Clock.now() + albatross_light.cli.GRACE })
+}

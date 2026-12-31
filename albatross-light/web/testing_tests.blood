@@ -1,0 +1,174 @@
+/// Helpers for the tests in this folder: a session, played nodes, and what `site/worker.js` does between them.
+namespace albatross_light.web
+
+priv const SECOND: f64 = 1000.0
+
+/// The payment in `fixtures/payments.json`.
+priv const KEY: str = "9d23290e8f3bc17ed3bd528303dee916589ab5244b19622cabf3c989ff402647"
+priv const PAYER: str = "NQ02 1PF8 XJUU TXMU ETJB 2GYH CPYB GNP8 KX2N"
+priv const PAID: str = "NQ24 8AAM K52E PS4K 6VPE BKA1 BE9Y ANBV E307"
+priv const SENT: str = "14c86f0599161cb0252d9d3feb7cd10ba1fece37b79eef47a99bfa45acfdc544"
+
+/// A page and its network. The time only goes on when nothing else is to be done.
+priv struct Table {
+    session: Session
+    world: albatross_light.testkit.World
+    /// The milliseconds since the start, and what the time was then.
+    now: f64 = 0.0
+    wall: f64
+    /// The WebSockets that are open, by the numbers that the session has given them.
+    open: Vec<u32> = []
+    /// What the page was told, in JSON, but not how far the client is.
+    told: Vec<str> = []
+    /// What it was told last about that.
+    state: str = ""
+}
+
+priv fn stamp(ms: f64) -> std.time.Timestamp { std.time.Timestamp { ns: ms.to_i64() * 1_000_000 } }
+
+/// A page that has just connected to so many nodes of `fixtures/payments.json`, whose chain ends with block `head` for
+/// now.
+priv fn table(head: u32, nodes: u8) -> Table
+    needs { std.sys.Fs }
+    fails {
+        std.sys.IoError, std.json.Bad, std.Malformed, albatross_light.block.DecodeError, albatross_light.cli.Unusable
+    }
+{
+    let file = albatross_light.testkit.load("payments.json")?
+    table_with(albatross_light.testkit.recorded_world(file, head, 523, nodes)?, "", false)?
+}
+
+/// The same with these nodes, whose ports begin with 9001, and with what an earlier run has kept.
+priv fn table_with(move world: albatross_light.testkit.World, kept: str, is_fresh: bool) -> Table
+    fails { albatross_light.cli.Unusable }
+{
+    let choice = Choice {
+        network: .Unit, genesis: world.blocks[0].encode(), kept: kept.clone(), is_fresh
+        nodes: std.text.join(["/ip4/127.0.0.1/tcp/${host.port}/ws" for host in world.hosts], "\n")
+    }
+    let wall = world.blocks[world.height].timestamp().to_f64()
+    let session = provide { PageClock(0.0, wall) } { Session.open(choice, 1)? }
+    Table { session, world, wall }
+}
+
+/// Does what a button does at this time.
+priv enum Button {
+    Account(str)
+    History(str, u64)
+    Transaction(str)
+    Status
+    Pay(Payout)
+    Answer(bool)
+    Stop
+    Key(str)
+    Leave
+}
+
+priv fn press(mut t: Table, job: u32, button: Button) {
+    provide { PageClock(t.now, t.wall + t.now) } {
+        match button {
+            .Account(text) => t.session.account(job, text)
+            .History(text, count) => t.session.history(job, text, count)
+            .Transaction(text) => t.session.transaction(job, text)
+            .Status => t.session.status(job)
+            .Pay(payout) => t.session.pay(job, payout)
+            .Answer(is_yes) => t.session.answer(job, is_yes)
+            .Stop => t.session.stop(job)
+            .Key(file) => t.session.use_key(std.bytes.of_str(file))
+            .Leave => t.session.stop_all()
+        }
+    }
+}
+
+/// What the page was told about a job since the last call, in the form of the command line program.
+priv fn read(mut t: Table, job: u32) -> str fails { std.json.Bad } {
+    let _ = do_wishes(mut t)
+    let out = ""
+    let rest: Vec<str> = []
+    let told = std.mem.take(mut t.told)
+    for json in move told {
+        let c = std.json.Cursor.new(std.bytes.of_str(json))
+        let kind = c.field("tell")?.as_str()?
+        if !json.contains("\"job\":$job,") {
+            rest.push(json)
+            continue
+        }
+        if kind == "page" {
+            let lines = c.field("lines")?
+            while lines.next_elem()? is .Some(line) {
+                let label = line.opt_str("label")?
+                let text = line.field("text")?.as_str()?
+                if label is .Some(l) { std.text.push_pad_end(mut out, l, albatross_light.cli.LABEL_WIDTH, std.text.Char(32)) }
+                out.push("$text\n")
+            }
+        } else if kind == "done" {
+            out.push("= ${c.field("status")?.as_u64()?}\n")
+        } else {
+            out.push("$kind: ${c.field("text")?.as_str()?}\n")
+        }
+    }
+    t.told = rest
+    out
+}
+
+/// Lets so many milliseconds pass.
+priv fn run(mut t: Table, time: f64) {
+    let end = t.now + time
+    let count = 0u64
+    while true {
+        let wake = provide { PageClock(t.now, t.wall + t.now) } {
+            t.session.step()
+            t.session.wake_at()
+        }
+        let is_busy = do_wishes(mut t)
+        for (wire, message) in t.world.turn((t.now * 1.0e6).to_u64(), stamp(t.wall + t.now)) {
+            is_busy = true
+            provide { PageClock(t.now, t.wall + t.now) } { t.session.received(wire.to_u64(), message) }
+        }
+        count += 1
+        // A client that doesn't wait keeps a processor busy.
+        assert count < 5000
+        if is_busy { continue }
+        let next = t.world.wake_at((t.now * 1.0e6).to_u64(), stamp(t.wall + t.now)).to_f64() / 1.0e6
+        if wake != std.u64.MAX { next = std.num.min(next, (wake.to_f64() - DAY.to_f64()) / 1.0e6) }
+        if t.now >= end { return }
+        t.now = std.num.min(end, std.num.max(std.f64.floor(next) + 1.0, t.now))
+    }
+}
+
+/// Does what the page has to do. Returns whether anything of it was about the network.
+priv fn do_wishes(mut t: Table) -> bool {
+    let is_busy = false
+    let wishes = t.session.take_wishes()
+    for wish in move wishes {
+        match move wish {
+            .Dial { id, url } => {
+                is_busy = true
+                let wire = id.to_u32()
+                let port = std.text.parse_u64(url["ws://127.0.0.1:".len()..url.len() - 1]) ?? 0
+                assert url == "ws://127.0.0.1:$port/"
+                let is_there = t.world.connect(port.to_u16(), wire)
+                provide { PageClock(t.now, t.wall + t.now) } {
+                    if is_there {
+                        t.open.push(wire)
+                        t.session.opened(id, [(id % 256).to_u8(); 128])
+                    } else {
+                        t.session.closed(id, .Unreachable { kind: .Other { code: 0 } })
+                    }
+                }
+            }
+            .Send { id, bytes } => {
+                is_busy = true
+                assert t.open.contains(id.to_u32())
+                t.world.deliver(id.to_u32(), bytes)
+            }
+            .HangUp { id } => {
+                t.open.retain { wire => wire != id.to_u32() }
+                t.world.disconnect(id.to_u32())
+            }
+            .Tell(json) if json.starts_with("{\"tell\":\"state\"") => t.state = json
+            .Tell(json) => t.told.push(json)
+        }
+    }
+    is_busy
+}

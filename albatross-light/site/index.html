@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src data:; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>Albatross light client</title>
+<meta name="description" content="A light client for the Nimiq blockchain, written in Blood, that runs in this page.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23123c4a'/%3E%3Cpath d='M4 13c6-1 9 1 12 6 3-5 6-7 12-6-5 2-8 5-10 11h-4C12 18 9 15 4 13z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="top">
+  <h1>Albatross light client</h1>
+  <p>This page connects to the Nimiq network by itself. It checks the chain and every answer in your browser, so it
+    doesn’t have to trust the nodes that it asks.</p>
+</header>
+
+<noscript><p class="warning">The client is a program that runs in this page, so it needs JavaScript.</p></noscript>
+
+<main>
+  <section class="panel" aria-labelledby="network-title">
+    <form id="connect">
+      <fieldset id="choice">
+        <legend id="network-title">Network</legend>
+        <div class="segments">
+          <label><input type="radio" name="network" value="testnet" checked><span>Testnet</span></label>
+          <label><input type="radio" name="network" value="mainnet"><span>Mainnet</span></label>
+          <label><input type="radio" name="network" value="unit"><span>Your own</span></label>
+        </div>
+        <div id="own" hidden>
+          <label class="field">First block
+            <input type="file" id="genesis">
+            <small>The bytes of the genesis block, like <code>fixtures/genesis_unit.dat</code></small>
+          </label>
+        </div>
+        <details id="more">
+          <summary>Options</summary>
+          <label class="field">Nodes
+            <textarea id="nodes" rows="2" spellcheck="false" autocapitalize="off" autocomplete="off"
+              placeholder="/dns4/seed.example.com/tcp/443/wss"></textarea>
+            <small>Addresses to call instead of the known ones. A page with https can only call nodes with wss.</small>
+          </label>
+          <label class="check"><input type="checkbox" id="fresh">
+            <span>Check the chain from the start again, not from where the last visit got to</span></label>
+        </details>
+      </fieldset>
+      <button class="primary" id="connect-button">Connect</button>
+    </form>
+
+    <div id="state" hidden>
+      <div class="state-line">
+        <span class="dot" id="dot" aria-hidden="true"></span>
+        <strong id="state-text" role="status"></strong>
+        <button type="button" id="disconnect">Disconnect</button>
+      </div>
+      <div class="progress" id="progress" role="progressbar" aria-label="Catching up" aria-valuemin="0"
+        aria-valuemax="100" hidden><div id="progress-bar"></div></div>
+      <small id="hint" hidden>The first visit to a network takes some time. The next one goes on from where this one got to.</small>
+      <dl class="figures">
+        <div><dt>Network</dt><dd id="figure-network"></dd></div>
+        <div><dt>Block</dt><dd id="figure-head"></dd></div>
+        <div><dt>Block time</dt><dd id="figure-time"></dd></div>
+        <div><dt>Final up to</dt><dd id="figure-final"></dd></div>
+        <div><dt>Nodes</dt><dd id="figure-nodes"></dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="panel" id="commands" aria-labelledby="commands-title" hidden>
+    <h2 id="commands-title">Commands</h2>
+    <div class="buttons" id="command-buttons">
+      <button type="button" data-form="account" aria-expanded="false">Account</button>
+      <button type="button" data-form="history" aria-expanded="false">History</button>
+      <button type="button" data-form="transaction" aria-expanded="false">Transaction</button>
+      <button type="button" data-form="send" aria-expanded="false">Send</button>
+      <button type="button" id="status-button">Status</button>
+    </div>
+
+    <form class="command" id="account" hidden>
+      <p>Shows what addresses own, with a proof.</p>
+      <label class="field">Address
+        <textarea name="addresses" rows="2" spellcheck="false" autocapitalize="characters" autocomplete="off" required
+          placeholder="NQ07 0000 0000 0000 0000 0000 0000 0000 0000"></textarea>
+        <small>Up to 20, one after the other</small>
+      </label>
+      <button class="primary">Look up</button>
+    </form>
+
+    <form class="command" id="history" hidden>
+      <p>Shows the last things that have happened to an address, with proofs.</p>
+      <label class="field">Address
+        <input name="address" spellcheck="false" autocapitalize="characters" autocomplete="off" required
+          placeholder="NQ07 0000 0000 0000 0000 0000 0000 0000 0000">
+      </label>
+      <label class="field narrow">Entries
+        <input name="count" type="number" inputmode="numeric" min="1" max="500" value="10" required>
+      </label>
+      <button class="primary">Look up</button>
+    </form>
+
+    <form class="command" id="transaction" hidden>
+      <p>Shows the transaction with a hash, and whether it is final.</p>
+      <label class="field">Hash
+        <input name="hash" spellcheck="false" autocapitalize="off" autocomplete="off" required
+          placeholder="64 hex digits">
+      </label>
+      <button class="primary">Look up</button>
+    </form>
+
+    <form class="command" id="send" hidden>
+      <p>Pays somebody. You see what will be sent, and are asked before anything is.</p>
+      <div class="key" id="key">
+        <p id="key-text" role="status">There is no key to pay with.</p>
+        <div class="buttons">
+          <button type="button" id="open-key">Open a key file</button>
+          <button type="button" id="make-key">Make a new key</button>
+          <button type="button" id="forget-key" hidden>Forget the key</button>
+        </div>
+        <input type="file" id="key-file" hidden aria-label="Key file">
+        <small>The key stays in this page and is gone when you disconnect. It is never stored or sent.</small>
+      </div>
+      <label class="field">Recipient
+        <input name="to" spellcheck="false" autocapitalize="characters" autocomplete="off" required
+          placeholder="NQ07 0000 0000 0000 0000 0000 0000 0000 0000">
+      </label>
+      <div class="row">
+        <label class="field">Amount in NIM
+          <input name="amount" inputmode="decimal" autocomplete="off" required placeholder="12.5">
+        </label>
+        <label class="field">Fee in NIM
+          <input name="fee" inputmode="decimal" autocomplete="off" placeholder="0">
+        </label>
+      </div>
+      <label class="field">Message
+        <input name="message" autocomplete="off">
+        <small>Up to 64 bytes. Everybody can read it.</small>
+      </label>
+      <label class="check danger" id="real-money" hidden><input type="checkbox" name="isRealMoney">
+        <span>I know that this is real money, and that nobody has audited this program.</span></label>
+      <button class="primary">Check the payment</button>
+    </form>
+  </section>
+
+  <section id="output" aria-label="Answers"></section>
+
+  <details class="panel" id="log-panel" hidden>
+    <summary>Network log</summary>
+    <ol id="log"></ol>
+  </details>
+</main>
+
+<footer>
+  <p><strong>This is an experiment, and nobody has audited it.</strong> Use testnet coins, or amounts that you can lose.</p>
+  <p>There is no server behind this page. The nodes that it calls see your IP address and what you look up. This browser
+    keeps the last block that was checked, and the hashes of payments that weren’t final yet.</p>
+  <p>The client is written in <a href="https://blood-lang.org">Blood</a> and runs as WebAssembly.
+    <a href="https://github.com/sisou/blood-lang-exp/tree/main/albatross-light">Source code</a></p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,103 @@
+/// What the module wants from the page: to carry bytes, and to show something.
+namespace albatross_light.web
+
+/// Something that the page has to do.
+priv enum Wish {
+    /// Open a WebSocket, and tell under this number what comes of it.
+    Dial { id: u64, url: str }
+    /// Send a message with these bytes.
+    Send { id: u64, bytes: Vec<u8> }
+    /// Close a WebSocket. Nothing that still comes from it counts.
+    HangUp { id: u64 }
+    /// Show or keep something, which is in JSON. See `site/worker.js`.
+    Tell(str)
+}
+
+/// The kinds of wishes as the page sees them.
+priv const DIAL: u8 = 1
+priv const SEND: u8 = 2
+priv const HANG_UP: u8 = 3
+priv const TELL: u8 = 4
+
+/// Adds a wish for the page to read: how long the rest is, the kind, the number of the WebSocket or 0, and the content.
+priv fn push_wish(mut out: Vec<u8>, move wish: Wish) {
+    let (kind, id, content) = match move wish {
+        .Dial { id, url } => (DIAL, id, std.bytes.of_str(url)),
+        .Send { id, bytes } => (SEND, id, bytes),
+        .HangUp { id } => (HANG_UP, id, Vec<u8>.new()),
+        .Tell(json) => (TELL, 0u64, std.bytes.of_str(json)),
+    }
+    out.push_u32_be((content.len() + 5).to_u32())
+    out.push(kind)
+    out.push_u32_be(id.to_u32())
+    out.push_bytes(content)
+}
+
+/// How far the client is.
+@derive(std.Json)
+priv struct State {
+    tell: str = "state"
+    status: str
+    text: str
+    head: u32
+    /// When the head was made, in milliseconds since 1970.
+    time: u64
+    epoch: u32
+    final_head: u32
+    nodes: u64
+    /// Whether the client has started from a block that it has found in an earlier run.
+    resumed: bool
+}
+
+/// A line of a page of text. If it says one thing, it has a label, which is empty if the line belongs to the one before.
+@derive(Eq, std.Json, Show)
+priv struct Line {
+    @std.Json(omit_empty: true)
+    label: Option<str> = .None
+    text: str
+}
+
+/// Something that a command has found out.
+@derive(std.Json)
+priv struct Page { tell: str = "page", job: u32, lines: Vec<Line> }
+
+/// What a command has to say besides that: a `note`, a `problem`, or a `question` that can be answered with yes or no.
+@derive(std.Json)
+priv struct Remark { tell: str, job: u32, text: str }
+
+/// A command has ended with this exit status, see `albatross-light --help`.
+@derive(std.Json)
+priv struct Done { tell: str = "done", job: u32, status: u8 }
+
+/// Something about the connections or the chain, for those who want to know everything.
+@derive(std.Json)
+priv struct Entry { tell: str = "log", text: str }
+
+/// The client can't start, or can't go on.
+@derive(std.Json)
+priv struct Over { tell: str = "over", text: str }
+
+/// What the next run needs to go on from here.
+@derive(std.Json)
+priv struct Keep { tell: str = "keep", network: str, text: str }
+
+/// The key that payments are made with has another address now, or there is none any more.
+@derive(std.Json)
+priv struct Holder { tell: str = "key", address: Option<str>, problem: Option<str> = .None }
+
+/// The lines of a page that the command line program would print.
+priv fn lines_of(page: str) -> Vec<Line> {
+    let lines = [line_of(text) for text in page.split("\n")]
+    // There is nothing after the last line break.
+    if lines.len() > 0 && lines[lines.len() - 1].text == "" { lines.truncate(lines.len() - 1) }
+    lines
+}
+
+/// No sentence has two spaces in a row, but there are always some between the label and what it is about.
+priv fn line_of(text: str) -> Line {
+    let width = albatross_light.cli.LABEL_WIDTH
+    if text.len() <= width || text.byte(width - 1) != ' ' || text.byte(width - 2) != ' ' || text.byte(width) == ' ' {
+        return Line { text: text.clone() }
+    }
+    Line { label: .Some(std.text.trim(text[..width]).clone()), text: text[width..].clone() }
+}

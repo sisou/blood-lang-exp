@@ -1,7 +1,7 @@
 /// Text for the terminal: pages of facts, with a table of validators.
 namespace albatross_light.cli
 
-priv const LABEL_WIDTH: u64 = 18
+pub const LABEL_WIDTH: u64 = 18
 
 /// Adds a line that says one thing.
 priv fn push_fact(mut page: str, label: str, value: str) {

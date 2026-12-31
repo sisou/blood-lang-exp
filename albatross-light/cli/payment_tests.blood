@@ -2,11 +2,20 @@ namespace albatross_light.cli
 
 /// What the user wants to pay with the key in the file `key`.
 priv fn plan_for(value: u64, to: str) -> Plan fails { albatross_light.account.BadAddress } {
+    plan_to(deal_for(value, to)?)
+}
+
+priv fn deal_for(value: u64, to: str) -> Deal fails { albatross_light.account.BadAddress } {
+    Deal {
+        network: .Unit, sender: albatross_light.account.Address.parse(KEY_ADDRESS)?
+        recipient: albatross_light.account.Address.parse(to)?, value, fee: 138, message: std.bytes.of_str("Thank you!")
+    }
+}
+
+/// Makes this payment without a question.
+priv fn plan_to(deal: Deal) -> Plan {
     Plan {
-        network: .Unit, key: cli.RawOperand { path: std.path.OsPath.from_str("key") }
-        sender: albatross_light.account.Address.parse(KEY_ADDRESS)?
-        recipient: albatross_light.account.Address.parse(to)?
-        value, fee: 138, message: std.bytes.of_str("Thank you!"), is_agreed: true
+        deal: deal.clone(), key: cli.RawOperand { path: std.path.OsPath.from_str("key") }, is_agreed: true
         reach: Reach { node: [], genesis: .None, roots: .None, fresh: false }
     }
 }
@@ -39,7 +48,7 @@ test "a payment is followed until it is final, whether it has succeeded or not" 
             final             it has arrived in block 463
 
             """)
-        (465, Plan { fee: 500, message: [], ..plan_for(2_00000, contract)? }, 1, """
+        (465, plan_to(Deal { fee: 500, message: [], ..deal_for(2_00000, contract)? }), 1, """
             failed            in block 466, and only the fee of 0.00500 NIM was paid, not final yet
             final             it has failed in block 466, and only the fee of 0.00500 NIM was paid
 
@@ -185,7 +194,7 @@ test "the command that looks a payment up leads to the same network" {
         }, "unit $SENT $nodes --genesis='my chain/genesis.dat' --roots=/etc/roots.pem")
     ] {
         provide { std.sys.Env.Test } {
-            let command = search_command(Plan { network, reach: reach.clone(), ..plan.clone() }, hash, false)
+            let command = search_command(Plan { deal: Deal { network, ..plan.deal.clone() }, reach: reach.clone(), ..plan.clone() }, hash, false)
             assert command == "albatross-light transaction $options"
         }
     }

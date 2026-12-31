@@ -8,7 +8,7 @@ namespace albatross_light.cli
 priv const UNSURE: u8 = 3
 
 /// How often to tell that the payment still isn't in the chain.
-priv const REMINDER: u64 = 60_000_000_000
+pub const REMINDER: u64 = 60_000_000_000
 
 /// A payment that nodes may have, and what the user was told about it.
 @derive(Copy)
@@ -35,7 +35,7 @@ priv fn follow_payment(
     let last = albatross_light.transaction.last_block(signed.transfer.validity_start, s.client.chain().policy())
     let question = s.client.pay(signed, head)
     defer s.client.forget_question(question)
-    let p = Followed { question, fee: plan.fee, last, due: std.sys.Clock.now() + GRACE }
+    let p = Followed { question, fee: plan.deal.fee, last, due: std.sys.Clock.now() + GRACE }
     let status = try { watch_payment(mut s, mut p)? } catch {
         std.sys.IoError { kind, .. } => {
             complain("cannot go on: ${kind.message()}")
@@ -80,7 +80,7 @@ priv fn leave_open(
 /// What can still become of a payment that nodes have got. `place` is the number of the block that it was seen in,
 /// `last` that of the last one that can have it, and `final_head` that of the last final one that our chain has. The
 /// client may be cut off, so there can be later ones.
-priv fn open_text(place: Option<u32>, last: u32, final_head: u32) -> str {
+pub fn open_text(place: Option<u32>, last: u32, final_head: u32) -> str {
     let known = "the last known final block is $final_head"
     match place {
         .Some(number) if number > final_head => "the payment is in block $number, which isn't final yet: $known"
@@ -97,7 +97,7 @@ priv fn search_command(plan: Plan, hash: albatross_light.transaction.Transaction
 {
     if is_inside { return "transaction ${hash.to_hex()}" }
     let reach = plan.reach
-    let words: Vec<str> = ["albatross-light", "transaction", network_word(plan.network), hash.to_hex()]
+    let words: Vec<str> = ["albatross-light", "transaction", network_word(plan.deal.network), hash.to_hex()]
     if std.sys.Env.arg0_bytes() is .Some(name) { words[0] = shell_word(name) }
     for node in reach.node { words.push("--node=${shell_word(std.bytes.of_str(node))}") }
     if reach.genesis is .Some(path) { words.push("--genesis=${shell_word(path.view_of())}") }
@@ -146,7 +146,7 @@ priv fn tell_findings(mut s: Session, mut p: Followed) -> Option<u8> needs { std
 }
 
 /// How the payment is doing. `place` is the number of the block that it was in so far, as in `Followed`.
-priv fn state_text(state: albatross_light.lookup.PaymentState, fee: u64, place: Option<u32>) -> str {
+pub fn state_text(state: albatross_light.lookup.PaymentState, fee: u64, place: Option<u32>) -> str {
     let page = ""
     match state {
         .Sent(_) => {}
@@ -175,7 +175,7 @@ priv fn state_text(state: albatross_light.lookup.PaymentState, fee: u64, place: 
 }
 
 /// What to say if nothing has happened for a while.
-priv fn reminder_text(is_sent: bool, head: u32, last: u32) -> str {
+pub fn reminder_text(is_sent: bool, head: u32, last: u32) -> str {
     if head >= last {
         return "no later block can have the payment: this is block $head, and block $last has to be final"
     }

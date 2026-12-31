@@ -5,7 +5,7 @@ namespace albatross_light.cli
 
 /// How long the client can take for something before the user is told what keeps it. The same goes for the next thing
 /// that keeps it. As long as nothing changes, it isn't told again.
-priv const GRACE: u64 = 10_000_000_000
+pub const GRACE: u64 = 10_000_000_000
 
 /// How often to look whether the user has typed something.
 priv const GLANCE: u64 = 100_000_000
@@ -134,7 +134,7 @@ priv fn end_early(mut s: Session, why: Stop) needs { std.sys.Fs, std.sys.Stdio }
     }
 }
 
-priv fn network_word(network: Network) -> str {
+pub fn network_word(network: Network) -> str {
     match network { .Mainnet => "mainnet", .Testnet => "testnet", .Unit => "unit" }
 }
 
@@ -337,7 +337,7 @@ priv fn report_line(
 }
 
 /// How far the client is.
-priv fn progress_text(
+pub fn progress_text(
     status: albatross_light.sync.Status, chain: albatross_light.chain.Blockchain, from: u32,
 ) -> str {
     let head = head_text(chain)

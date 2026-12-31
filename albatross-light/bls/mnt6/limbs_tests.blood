@@ -98,3 +98,27 @@ test "products and reductions match the bit by bit reference" {
     let wide_edges: [[u64; 24]; 4] = [[0; 24], slow_product(one, one), slow_product(top, top), largest]
     for x in wide_edges { assert reduce(x) == slow_reduction(x) }
 }
+
+// The kernels for WebAssembly run anywhere, only slower.
+test "products and reductions for WebAssembly match the bit by bit reference" {
+    let ones: [u64; 12] = [0xffff_ffff_ffff_ffff; 12]
+    let zero: [u64; 12] = [0; 12]
+    let one: [u64; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let top = largest_element()
+    let edges: [[u64; 12]; 4] = [zero, one, top, ones]
+    for a in edges {
+        for b in edges { assert multiply_narrow(a, b) == slow_product(a, b) }
+    }
+    let state: u64 = 0x9e37_79b9_7f4a_7c15
+    for _ in 0..40 {
+        let a = random_limbs(mut state, 768)
+        let b = random_limbs(mut state, 768)
+        assert multiply_narrow(a, b) == slow_product(a, b)
+        let x = slow_product(a, random_limbs(mut state, 752))
+        assert reduce_narrow(x) == slow_reduction(x)
+    }
+    let largest: [u64; 24] = [0xffff_ffff_ffff_ffff; 24]
+    for i in 0..12 { largest[12 + i] = top[i] }
+    let wide_edges: [[u64; 24]; 4] = [[0; 24], slow_product(one, one), slow_product(top, top), largest]
+    for x in wide_edges { assert reduce_narrow(x) == slow_reduction(x) }
+}
