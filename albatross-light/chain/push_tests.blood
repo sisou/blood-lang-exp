@@ -1,0 +1,113 @@
+namespace albatross_light.chain
+
+test "a block may be ten minutes ahead of the clock" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        let (chain, blocks) = opening("forks", 1)?
+        let drift = 600_000i64
+        let earliest = blocks[0].timestamp().to_i64() - drift
+        std.sys.Clock.Test.advance(std.time.millis(earliest - 1))
+        assert outcome(try chain.push(blocks[0].clone())) == "InvalidBlock(InvalidTimestamp)"
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert outcome(try chain.push(blocks[0].clone())) == "Extended"
+    }
+}
+
+/// A clock that was never set.
+priv layer Clock1969: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: -5_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+test "a time before 1970 counts as 1970" {
+    provide { std.sys.SystemFs, Clock1969 } {
+        let (chain, blocks) = opening("forks", 1)?
+        assert latest_timestamp() == 600_000
+        assert outcome(try chain.push(blocks[0].clone())) == "InvalidBlock(InvalidTimestamp)"
+    }
+}
+
+test "a number that skips blocks after a fork is refused" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (chain, blocks) = opening("forks", 12)?
+        for block in blocks { let _ = outcome(try chain.push(block.clone())) }
+        // The branches a1 a2 a3 a4 and b1 b2 b3 both start at 203.
+        let b1 = blocks[5].hash()
+        let b2 = blocks[7]
+        assert blocks[5].block_number() == 203 && b2.parent_hash() == b1
+        assert chain.contains(b1, true) && !chain.contains(b1, false)
+        let head = chain.head().hash()
+        let stored = chain.store.infos.len()
+        for number in [201u32, 203, 205, 206, 207, 231, 233, 4_294_967_295] {
+            assert outcome(try chain.push(renumbered(b2, number)?)) == "InvalidBlock(InvalidBlockNumber)"
+        }
+        assert outcome(try chain.push(renumbered(b2, 200)?)) == "Ignored"
+        assert outcome(try chain.push(renumbered(b2, 232)?)) == "InvalidBlock(InvalidBlockType)"
+        assert chain.head().hash() == head && chain.store.infos.len() == stored
+    }
+}
+
+test "voting keys are decoded once they are needed" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (chain, blocks) = opening("macro_sync", 14)?
+        assert outcome(try chain.push(blocks[1].clone())) == "Orphan"
+        assert chain.voters.keys.is_empty()
+        assert outcome(try chain.push_macro(macro_in(blocks[2])?)) == "Extended"
+        let decoded = chain.voters.keys.len()
+        assert decoded > 0 && decoded <= chain.validators().view_of().len()
+        // Too few votes to be worth a look at any key.
+        assert outcome(try chain.push_macro(macro_in(blocks[12])?)) == "InvalidBlock(InvalidJustification)"
+        assert chain.voters.keys.len() == decoded
+        // Whoever is elected has to have a proper key.
+        assert outcome(try chain.push_macro(macro_in(blocks[13])?)) == "Extended"
+        assert chain.voters.keys.len() == chain.validators().view_of().len()
+    }
+}
+
+test "nothing follows a seed that is no point" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (chain, blocks) = opening("rebranch_to_macro", 2)?
+        // As if `push_macro` had taken such a block, which only the voters can make.
+        assert chain.store.infos.modify(chain.head) { info => info.entropy = .None }
+        assert blocks[0].is_skip() && !blocks[1].is_skip()
+        for block in blocks { assert outcome(try chain.push(block.clone())) == "InvalidBlock(InvalidSeed)" }
+        assert (try chain.proposer_at(201, 201)) is .Err(.NoProposer)
+        assert chain.store.infos.len() == 1
+    }
+}
+
+test "a macro block has to fit its parent before the macro head" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (chain, blocks) = opening("macro_sync", 3)?
+        let header = macro_in(blocks[2])?.header().to_owned()
+        header.parent_hash = chain.head().hash()
+        header.parent_election_hash = albatross_light.block.BlockHash { bytes: [1; 32] }
+        let block = albatross_light.block.MacroBlock.new(header, .None, .None)
+        // Its number is wrong right after genesis, but not wrong for the end of a later batch.
+        assert outcome(try chain.push(.Macro(block.clone()))) == "InvalidBlock(InvalidBlockNumber)"
+        assert outcome(try chain.push_macro(block)) == "InvalidBlock(InvalidParentElectionHash)"
+    }
+}
+
+test "a branch that had to make room can come back" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (chain, blocks) = opening("forks", 12)?
+        for block in blocks[..6] { let _ = outcome(try chain.push(block.clone())) }
+        // The first two blocks of a branch that wins later.
+        let (b1, b2) = (blocks[5].clone(), blocks[7].clone())
+        assert chain.contains(b1.hash(), true) && !chain.contains(b1.hash(), false)
+        for mark in 0u8..MAX_ASIDE.to_u8() { let _ = add(mut chain.store, 203, b1.parent_hash(), mark, false) }
+        assert !chain.contains(b1.hash(), true)
+        let head = chain.head().hash()
+        assert outcome(try chain.push(b2.clone())) == "Orphan" && chain.head().hash() == head
+        assert outcome(try chain.push(b1.clone())) == "Forked"
+        assert outcome(try chain.push(b2.clone())) != "Orphan"
+        assert chain.contains(b2.hash(), true)
+    }
+}

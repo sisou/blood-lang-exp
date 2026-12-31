@@ -1,0 +1,97 @@
+namespace albatross_light.lookup
+
+/// Headers of blocks that follow each other, the highest first. `branch` is a part of their hashes.
+priv fn headers_down(from: u32, to: u32, branch: u64) -> Vec<Header> {
+    [Header {
+        at: Place { number: from - n, hash: made_up_hash(1000 * branch + (from - n).to_u64()) }
+        parent: made_up_hash(1000 * branch + (from - n).to_u64() - 1), is_empty: false
+    } for n in 0u32..=from - to]
+}
+
+priv fn seeing(blocks: Vec<Header>, macro_number: u32) -> Sight {
+    Sight {
+        policy: albatross_light.block.Policy.unit()
+        macro_head: Place { number: macro_number, hash: made_up_hash(macro_number.to_u64()) }
+        head: blocks[0].at.number, blocks: blocks.clone()
+    }
+}
+
+test "skip blocks of our own chain and macro blocks are empty, whatever is in their headers" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("forks", 201)?
+        while !s.chain.head().is_skip() { play(mut s)? }
+        let end = s.chain.head().block_number()
+        let policy = s.chain.policy()
+        let sight = sight_of(s.chain, 200)
+        assert [h.at.number for h in sight.blocks] == [end - n for n in 0u32..end - 200] && sight.head == end
+        assert sight.macro_head == Place { number: 200, hash: s.chain.genesis().hash() }
+        for h in sight.blocks {
+            let .Some(block) = s.chain.block(h.at.hash) else { fail std.NotFound {} }
+            assert h.is_empty == block.is_skip() && h.parent == block.parent_hash()
+            // The recording has no real bodies. Without our chain, nobody can tell.
+            assert !header_of(block, policy).is_empty
+        }
+        assert sight.blocks[0].is_empty && sight_of(s.chain, end - 1).blocks.len() == 1
+        assert sight_of(s.chain, end).blocks.is_empty()
+        while s.chain.macro_head().header().block_number == 200 { play(mut s)? }
+        assert sight_of(s.chain, 230).blocks[0].is_empty
+    }
+}
+
+test "blocks that are too high, or that are final and don't have it, are forgotten, also those beside the way" {
+    let t = new_trail(200, 205)
+    let own = headers_down(207, 201, 0)
+    note_sight(mut t, seeing(own, 200), 0)
+    note_sight(mut t, seeing(headers_down(205, 201, 1), 200), 0)
+    assert t.pages.len() == 10
+    for h in own {
+        let content: Content = if h.at.number == 204 { .With { succeeded: true } } else { .Without }
+        let _ = t.pages.modify(h.at.hash) { page => page.content = content }
+    }
+    let sight = seeing(own, 200)
+    sight.macro_head = own[2].at
+    note_sight(mut t, sight, 0)
+    let way = way_back(t, sight)
+    assert is_closed(t) && [step.is_final for step in way.steps] == [true; 5]
+    tidy(mut t, way)
+    // Up to there, no block has it.
+    assert t.floor == 203 && t.pages.len() == 4
+    assert !t.pages.contains(own[4].at.hash) && t.pages.contains(own[3].at.hash)
+}
+
+test "blocks beside the way are kept as long as there aren't too many" {
+    let t = new_trail(200, 900)
+    let own = headers_down(210, 201, 0)
+    note_sight(mut t, seeing(own, 200), 0)
+    note_sight(mut t, seeing(headers_down(456, 201, 1), 200), 0)
+    let sight = seeing(own, 200)
+    tidy(mut t, way_back(t, sight))
+    assert t.pages.len() == 266
+    note_sight(mut t, seeing(headers_down(201, 201, 2), 200), 0)
+    tidy(mut t, way_back(t, sight))
+    assert t.pages.len() == 10
+    let way = way_back(t, sight)
+    assert way.gap is .None && [step.at.number for step in way.steps] == [210 - n for n in 0u32..=9]
+}
+
+test "if the chain jumps, the block that has the payment isn't forgotten, however many others there are" {
+    // One of the first blocks can't be had, so all after it are kept. The last one has the payment.
+    let own = headers_down(500, 201, 0)
+    let t = new_trail(200, 900)
+    note_sight(mut t, seeing(own, 200), 0)
+    for h in own {
+        let content: Content = if h.at.number == 500 { .With { succeeded: true } } else { .Without }
+        if h.at.number != 207 { let _ = t.pages.modify(h.at.hash) { page => page.content = content } }
+    }
+    let ahead = seeing(headers_down(520, 520, 0), 520)
+    note_sight(mut t, ahead, 0)
+    tidy(mut t, way_back(t, ahead))
+    assert t.pages.len() == 2
+    // Now the blocks before the last one come, and they lead back to it.
+    fill_gap(mut t, headers_down(519, 489, 0))
+    let q = new_payment_question(sign_until(900)?, 200)
+    q.told_in = .Some((500, true))
+    let found: Vec<Finding> = []
+    let is_over = tell_place(mut q, way_back(t, ahead), mut found)
+    assert is_over && found == [Finding.Payment(.Final { number: 500, succeeded: true })]
+}

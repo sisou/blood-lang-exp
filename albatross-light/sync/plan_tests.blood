@@ -1,0 +1,279 @@
+namespace albatross_light.sync
+
+test "a new peer is asked for its head, and then for the blocks up to it" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 460)?
+        let peer = join(mut net, .Honest)
+        expect_news(mut net, ["ask 1: head"])
+        pass(mut net, 0)
+        expect_news(mut net, ["ask 1: blocks to 460", "head 457", "head 458", "head 459", "head 460"])
+        assert net.asked.is_empty() && peer == 1
+    }
+}
+
+test "from far behind, the election blocks come first and then the last batch" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(328, 585)?
+        let _ = join(mut net, .Honest)
+        pass(mut net, 0)
+        expect_news(mut net, [
+            "ask 1: head", "ask 1: epochs after 328", "ask 1: block 456", "ask 1: block 584"
+            "head 456", "other event", "final", "head 584", "other event", "final"
+            "ask 1: blocks to 585", "head 585"
+        ])
+    }
+}
+
+test "one request fills a gap over several batches" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 554)?
+        let _ = join(mut net, .Honest)
+        pass(mut net, 0)
+        expect_news(mut net, ["ask 1: head", "ask 1: blocks to 554", "head 552", "final", "head 553", "head 554"])
+    }
+}
+
+test "the next election block is fetched like any other block" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 584)?
+        let _ = join(mut net, .Honest)
+        pass(mut net, 0)
+        expect_news(mut net, ["ask 1: head", "ask 1: blocks to 584", "head 584", "other event", "final"])
+    }
+}
+
+test "election blocks that nobody names any more are dropped" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(328, 585)?
+        net.pushes = false
+        let peer = join(mut net, .Honest)
+        pass(mut net, 0)
+        assert net.sync.ready.len() == 2 && !net.sync.peers[0].proven
+        step(mut net)
+        assert net.sync.ready.len() == 1 && net.sync.peers[0].proven
+        leave(mut net, peer)
+        assert net.sync.ready.is_empty() && !net.sync.busy() && net.sync.heads().number == 456
+    }
+}
+
+test "peers with few strikes come first, then those with a good record, then the rested ones" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 456)?
+        let records = [(1u64, true, 1u64), (0, false, 3), (0, true, 5), (0, false, 2), (0, true, 4)]
+        for (strikes, proven, last_used) in records {
+            net.sync.peers.push(Peer { strikes, proven, last_used, ..new_peer(0, 0) })
+        }
+        assert by_merit(net.sync) == [4, 2, 3, 1, 0]
+    }
+}
+
+test "if a peer takes too long, another one is asked, and the third time it is dropped" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        start_ticks(mut net)
+        let _ = join(mut net, .HeadsOnly)
+        pass(mut net, 0)
+        let _ = join(mut net, .Honest)
+        pass(mut net, 1900 * MS)
+        expect_news(mut net, ["ask 1: head", "ask 1: blocks to 457", "ask 2: head"])
+        pass(mut net, 100 * MS)
+        expect_news(mut net, ["ask 2: head", "ask 2: blocks to 457", "ask 1: head", "head 457"])
+        // Good answers to other questions don't help.
+        net.head += 1
+        leave(mut net, 2)
+        pass(mut net, 60 * SECOND)
+        let told = news(mut net)
+        assert told.count({ line => line == "forget 1" }) == 3
+        assert told[told.len() - 1] == "drop 1: TimedOut"
+        assert told.count({ line => line == "ask 1: head" }) > 3 && net.nodes.is_empty()
+    }
+}
+
+test "strangers without an answer don't keep a peer with a good record from being asked" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        for _ in 0..3 { let _ = join(mut net, .Silent) }
+        let _ = join(mut net, .Honest)
+        pass(mut net, 0)
+        // Peers 1 and 2 have taken all places.
+        for peer in 1u64..=3 { reply(mut net, peer, head_of(458, made_up_hash(peer))) }
+        let old = news(mut net)
+        assert old[old.len() - 2..] == ["ask 1: blocks to ?", "ask 2: blocks to ?"]
+        assert net.sync.peers[3].proven && net.sync.chain().head().block_number() == 457
+        net.head += 2
+        let block = block_at(net, 459)
+        announce(mut net, 4, block)
+        expect_news(mut net, ["ask 4: blocks to 459"])
+        pass(mut net, 0)
+        expect_news(mut net, ["head 458", "head 459"])
+    }
+}
+
+test "without a good record, one more peer is asked every two seconds" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        for _ in 0..5 { let _ = join(mut net, .Silent) }
+        for peer in 1u64..=5 { reply(mut net, peer, head_of(460, made_up_hash(peer))) }
+        let asked = Vec.new<u64>()
+        for _ in 0..9 {
+            asked.push(net.sync.peers.count { p => p.open.any({ o => o.job is .Fill(_) }) })
+            net.now += SECOND
+            net.sync.tick(net.now, mut net.actions)
+            settle(mut net)
+        }
+        assert asked == [2, 2, 3, 3, 4, 4, 5, 5, 5]
+    }
+}
+
+test "a request is given up if its answer has come from elsewhere" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 458)?
+        let slow = join(mut net, .Silent)
+        let quick = join(mut net, .Silent)
+        for early in [true, false] {
+            let number = net.sync.chain().head().block_number()
+            reply(mut net, slow, head_at(net, number + 1))
+            if !early { net.now += HEDGE }
+            let _ = news(mut net)
+            let block = block_at(net, number + 1)
+            announce(mut net, quick, block)
+            // If the peer has had time to answer, it still has to show that it does.
+            let told = news(mut net)
+            assert told.contains("forget 1") == early && net.asked.any({ a => a.peer == slow }) != early
+            if early {
+                net.now += 5 * SECOND
+                net.sync.tick(net.now, mut net.actions)
+                settle(mut net)
+            }
+        }
+    }
+}
+
+test "a late answer changes nothing" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        start_ticks(mut net)
+        let peer = join_node(mut net, Node { peer: 0, manner: .HeadsOnly, lag: 0, delay: 0 })
+        pass(mut net, 1 * SECOND)
+        let request = net.asked[0].request
+        pass(mut net, 10 * SECOND)
+        let _ = news(mut net)
+        let block = block_at(net, 457)
+        for request in [request, 0, 1_000_000] {
+            net.sync.answered(peer, request, .MissingBlocks([block.clone()]), net.now, mut net.actions)
+            net.sync.failed(peer, request, .Garbled, net.now, mut net.actions)
+            net.sync.answered(peer + 1, request, .Unknown, net.now, mut net.actions)
+        }
+        settle(mut net)
+        assert news(mut net).is_empty() && net.sync.peers[0].strikes == 1
+        assert net.sync.chain().head().block_number() == 456
+    }
+}
+
+test "a peer that is asked too often gets a rest, but no strike" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        start_ticks(mut net)
+        let _ = join(mut net, .Fails(.RateLimited))
+        pass(mut net, 60 * SECOND)
+        assert net.nodes.len() == 1 && net.sync.peers[0].strikes == 0
+        let asked = news(mut net).len()
+        assert asked >= 10 && asked <= 30
+    }
+}
+
+test "a rest is one for all kinds of blocks" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        let peer = join(mut net, .Silent)
+        reply(mut net, peer, head_of(100_000, made_up_hash(0)))
+        reply(mut net, peer, .MacroChain { epochs: add_elections(mut net, 20), checkpoint: .None })
+        assert net.asked.len() == PIPELINE
+        let request = net.asked[3].request
+        net.asked.retain { a => a.request != request }
+        let _ = news(mut net)
+        net.sync.failed(peer, request, .RateLimited, net.now, mut net.actions)
+        settle(mut net)
+        expect_news(mut net, [])
+        net.now += REST
+        net.sync.tick(net.now, mut net.actions)
+        settle(mut net)
+        assert net.asked.count({ a => a.what is .Block(_) }) == PIPELINE
+    }
+}
+
+test "election blocks are fetched ahead, but not too many" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        net.pushes = false
+        let hashes = add_elections(mut net, 60)
+        for _ in 0..6 {
+            let peer = join(mut net, .Silent)
+            reply(mut net, peer, head_of(100_000, made_up_hash(0)))
+            reply(mut net, peer, .MacroChain { epochs: hashes.clone(), checkpoint: .None })
+        }
+        // Every block only once.
+        let blocks = news(mut net).filter { line => line.starts_with("ask") && line.contains("block ") }
+        assert blocks == ["ask ${1 + i / 8}: block ${456 + 128 * (i + 1)}" for i in 0u64..32]
+        // The first one can't be pushed yet, and so nothing comes after the 32nd.
+        while net.asked.find_index({ a => a.what is .Block(_) }) is .Some(i) {
+            let Asked { peer, request, what, .. } = net.asked[i].clone()
+            net.asked.retain { a => a.request != request }
+            net.sync.answered(peer, request, honest_answer(net, 0, what), net.now, mut net.actions)
+            act(mut net)
+        }
+        assert net.sync.ready.len() == MAX_READY && news(mut net).is_empty()
+        // But if somebody names another next block, that one is fetched.
+        let peer = join(mut net, .Silent)
+        reply(mut net, peer, head_of(100_000, made_up_hash(0)))
+        reply(mut net, peer, .MacroChain { epochs: [made_up_hash(1), made_up_hash(2)], checkpoint: .None })
+        expect_news(mut net, ["ask 7: head", "ask 7: epochs after 456", "ask 7: block ?"])
+    }
+}
+
+test "heads are asked for once a minute, and every five seconds if nobody announces blocks" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 456)?
+        start_ticks(mut net)
+        let peer = join(mut net, .Honest)
+        pass(mut net, 30 * SECOND)
+        assert news(mut net).count({ line => line == "ask 1: head" }) == 7
+        net.gossip = false
+        for number in 457u32..473 {
+            net.head += 1
+            let block = block_at(net, number)
+            announce(mut net, peer, block)
+            pass(mut net, 4 * SECOND)
+        }
+        assert news(mut net).count({ line => line == "ask 1: head" }) == 1 && net.sync.heads().number == 472
+    }
+}
+
+test "heads are asked for every two seconds as long as a gap stays open" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        start_ticks(mut net)
+        let _ = join(mut net, .HeadsOnly)
+        let _ = join(mut net, .Honest)
+        net.nodes[1].lag = 1
+        pass(mut net, 9 * SECOND)
+        assert news(mut net).count({ line => line == "ask 2: head" }) == 5
+    }
+}
+
+test "time may stand still, go back or jump" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        let peer = join(mut net, .Silent)
+        reply(mut net, peer, head_of(458, made_up_hash(0)))
+        for now in [5 * SECOND, 0, 5 * SECOND, 5 * SECOND, 6 * SECOND, 1u64 << 63, 0, std.u64.MAX, std.u64.MAX - 1, 0] {
+            net.sync.tick(now, mut net.actions)
+            act(mut net)
+            let other = join(mut net, .Silent)
+            net.sync.failed(other, net.asked[net.asked.len() - 1].request, .RateLimited, now, mut net.actions)
+            net.asked.truncate(net.asked.len() - 1)
+            act(mut net)
+        }
+        assert net.sync.now == std.u64.MAX
+    }
+}

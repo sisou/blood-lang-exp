@@ -1,0 +1,156 @@
+/// How the commands `history` and `transaction` show what has happened.
+namespace albatross_light.cli
+
+/// Adds something that has happened to an address, as its owner sees it.
+priv fn push_entry(mut page: str, shown: albatross_light.lookup.Shown, owner: albatross_light.account.Address) {
+    match shown.entry.what {
+        .Transaction(executed) => push_payment(mut page, executed, owner)
+        .Reward { validator, value, .. } => {
+            push_fact(mut page, "received", "${nim(value)} as a reward")
+            push_fact(mut page, "of the validator", validator.to_text())
+        }
+        _ => push_rest(mut page, shown.entry.what)
+    }
+    push_when(mut page, shown)
+}
+
+/// Adds a transaction that the owner of an address has sent or was sent.
+priv fn push_payment(
+    mut page: str, executed: albatross_light.transaction.Executed, owner: albatross_light.account.Address,
+) {
+    let t = executed.transaction
+    let amount = nim(t.value)
+    if t.sender == owner {
+        if executed.succeeded {
+            push_fact(mut page, "sent", if t.fee == 0 { amount } else { "$amount, and a fee of ${nim(t.fee)}" })
+        } else {
+            push_fact(mut page, "failed to send", "$amount, ${cost_text(t.fee)}")
+        }
+        push_fact(mut page, "to", recipient_text(t))
+    } else {
+        if executed.succeeded {
+            push_fact(mut page, "received", amount)
+        } else {
+            push_fact(mut page, "not received", "$amount: the transaction failed")
+        }
+        push_fact(mut page, "from", sender_text(t))
+    }
+    push_message(mut page, t)
+}
+
+/// Adds something that somebody has asked for by its hash.
+priv fn push_transaction(mut page: str, shown: albatross_light.lookup.Shown) {
+    if shown.entry.what is .Transaction(executed) {
+        let t = executed.transaction
+        push_fact(mut page, "from", sender_text(t))
+        push_fact(mut page, "to", recipient_text(t))
+        push_fact(mut page, "amount", nim(t.value))
+        push_fact(mut page, "fee", if t.fee == 0 { "none" } else { nim(t.fee) })
+        push_message(mut page, t)
+        push_fact(mut page, "result", if executed.succeeded { "succeeded" } else { "failed, ${cost_text(t.fee)}" })
+    } else {
+        push_rest(mut page, shown.entry.what)
+    }
+    push_when(mut page, shown)
+}
+
+/// What a transaction has cost that failed, for the end of a sentence.
+priv fn cost_text(fee: u64) -> str {
+    if fee == 0 { "and nothing was paid" } else { "and only the fee of ${nim(fee)} was paid" }
+}
+
+/// Adds what isn't a transaction.
+priv fn push_rest(mut page: str, what: albatross_light.history.What) {
+    match what {
+        .Transaction(_) => {}
+        .Reward { validator, recipient, value } => {
+            push_fact(mut page, "reward", nim(value))
+            if validator == NOBODY && recipient == NOBODY {
+                push_fact(mut page, "to", "nobody: these coins were burned")
+                return
+            }
+            push_fact(mut page, "to", recipient.to_text())
+            push_fact(mut page, "of the validator", validator.to_text())
+        }
+        .Penalty { validator, offense_block, .. } => {
+            push_fact(mut page, "punished", "a validator that missed its turn to make block $offense_block")
+            push_fact(mut page, "validator", validator.to_text())
+        }
+        .Jail { validator, offense_block, .. } => {
+            push_fact(mut page, "punished", "a validator with jail, for what it did for block $offense_block")
+            push_fact(mut page, "validator", validator.to_text())
+        }
+        .Equivocation { validator, offense_block, offense } => {
+            let deed = match offense {
+                .Fork => "made two blocks with number $offense_block",
+                .DoubleProposal(_) => "proposed two blocks with number $offense_block",
+                .DoubleVote { .. } => "voted twice for block $offense_block",
+            }
+            push_fact(mut page, "proven", "a validator $deed")
+            push_fact(mut page, "validator", validator.to_text())
+        }
+    }
+}
+
+/// Adds in which block something happened, and by which hash everybody knows it.
+priv fn push_when(mut page: str, shown: albatross_light.lookup.Shown) {
+    let entry = shown.entry
+    push_fact(mut page, "time", moment_text(entry.block_time))
+    let where = if entry.network.is_albatross() { "" } else { " of the chain before this protocol" }
+    let state = if shown.is_final { "final" } else { "not final yet" }
+    push_fact(mut page, "block", "${entry.block_number}$where, $state")
+    push_fact(mut page, "hash", entry.hash().to_hex())
+}
+
+priv fn sender_text(t: albatross_light.transaction.Transaction) -> str {
+    match t.sender_type {
+        .Basic => t.sender.to_text(),
+        .Vesting => "${t.sender.to_text()}, a vesting contract",
+        .Htlc => "${t.sender.to_text()}, a hashed time lock",
+        .Staking => "the staking contract${withdrawal_text(t.sender_data)}",
+    }
+}
+
+priv fn recipient_text(t: albatross_light.transaction.Transaction) -> str {
+    let kind = if t.creates_contract() { "a new" } else { "a" }
+    match t.recipient_type {
+        .Basic => t.recipient.to_text(),
+        .Vesting => "${t.recipient.to_text()}, $kind vesting contract",
+        .Htlc => "${t.recipient.to_text()}, $kind hashed time lock",
+        .Staking => "the staking contract${order_text(t.recipient_data)}",
+    }
+}
+
+/// What the staking contract was told to do, for the end of a sentence, or nothing if this program doesn't know it.
+/// = `IncomingStakingTransactionData`
+priv fn order_text(data: [u8]) -> str {
+    match if data.is_empty() { 255 } else { data[0] } {
+        0 => ", to make a validator",
+        1 => ", to change a validator",
+        2 => ", to deactivate a validator",
+        3 => ", to activate a validator again",
+        4 => ", to retire a validator",
+        5 => ", to begin to stake",
+        6 => ", to add to a stake",
+        7 => ", to choose another validator for a stake",
+        8 => ", to change how much of a stake is active",
+        9 => ", to retire a stake",
+        10 => ", to change what a validator signals",
+        _ => "",
+    }
+}
+
+/// Why the staking contract has paid something. = `OutgoingStakingTransactionData`
+priv fn withdrawal_text(data: [u8]) -> str {
+    match if data.is_empty() { 255 } else { data[0] } {
+        0 => ", which paid out a validator's deposit",
+        1 => ", which paid out a stake",
+        _ => "",
+    }
+}
+
+/// Adds the message of a payment, if there is one. What contracts are told isn't for people.
+priv fn push_message(mut page: str, t: albatross_light.transaction.Transaction) {
+    if t.recipient_type != .Basic || t.recipient_data.is_empty() { return }
+    push_fact(mut page, "message", message_text(t.recipient_data))
+}

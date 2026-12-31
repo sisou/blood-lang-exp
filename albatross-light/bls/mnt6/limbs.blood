@@ -1,0 +1,205 @@
+// Kernel: products and Montgomery reduction of 768-bit integers, one unrolled row of 12 limbs at a time, with two carry chains.
+// Reference: bls/mnt6/limbs_tests.blood#slow_product
+// Test: bls/mnt6/limbs_tests.blood#products and reductions match the bit by bit reference
+namespace albatross_light.bls.mnt6
+
+/// The modulus of `Fq`, from `ark-mnt4-753/src/fields/fr.rs`.
+priv const MODULUS: [u64; 12] = [
+    0xd90776e240000001, 0x4ea099170fa13a4f, 0xd6c381bc3f005797, 0xb9dff97634993aa4,
+    0x3eebca9429212636, 0xb26c5c28c859a99b, 0x99d124d9a15af79d, 0x07fdb925e8a0ed8d,
+    0x5eb7e8f96c97d873, 0xb7f997505b8fafed, 0x10229022eee2cdad, 0x0001c4c62d92c411,
+]
+
+/// `-1 / MODULUS` modulo 2^64.
+priv const REDUCER: u64 = 0xc90776e23fffffff
+
+/// Adds `a * k` to the limbs of `t` from `at` on. Returns the limb that belongs at `at + 12`.
+@inline(always)
+priv fn add_row(mut t: [u64; 24], at: u64, a: [u64; 12], k: u64) -> u64 {
+    let p0 = std.u64.mul_wide(a[0], k)
+    let p1 = std.u64.mul_wide(a[1], k)
+    let p2 = std.u64.mul_wide(a[2], k)
+    let p3 = std.u64.mul_wide(a[3], k)
+    let p4 = std.u64.mul_wide(a[4], k)
+    let p5 = std.u64.mul_wide(a[5], k)
+    let p6 = std.u64.mul_wide(a[6], k)
+    let p7 = std.u64.mul_wide(a[7], k)
+    let p8 = std.u64.mul_wide(a[8], k)
+    let p9 = std.u64.mul_wide(a[9], k)
+    let p10 = std.u64.mul_wide(a[10], k)
+    let p11 = std.u64.mul_wide(a[11], k)
+    let (m1, c1) = std.u64.carrying_add(p1.lo, p0.hi, false)
+    let (m2, c2) = std.u64.carrying_add(p2.lo, p1.hi, c1)
+    let (m3, c3) = std.u64.carrying_add(p3.lo, p2.hi, c2)
+    let (m4, c4) = std.u64.carrying_add(p4.lo, p3.hi, c3)
+    let (m5, c5) = std.u64.carrying_add(p5.lo, p4.hi, c4)
+    let (m6, c6) = std.u64.carrying_add(p6.lo, p5.hi, c5)
+    let (m7, c7) = std.u64.carrying_add(p7.lo, p6.hi, c6)
+    let (m8, c8) = std.u64.carrying_add(p8.lo, p7.hi, c7)
+    let (m9, c9) = std.u64.carrying_add(p9.lo, p8.hi, c8)
+    let (m10, c10) = std.u64.carrying_add(p10.lo, p9.hi, c9)
+    let (m11, c11) = std.u64.carrying_add(p11.lo, p10.hi, c10)
+    let (t0, d0) = std.u64.carrying_add(t[at], p0.lo, false)
+    let (t1, d1) = std.u64.carrying_add(t[at + 1], m1, d0)
+    let (t2, d2) = std.u64.carrying_add(t[at + 2], m2, d1)
+    let (t3, d3) = std.u64.carrying_add(t[at + 3], m3, d2)
+    let (t4, d4) = std.u64.carrying_add(t[at + 4], m4, d3)
+    let (t5, d5) = std.u64.carrying_add(t[at + 5], m5, d4)
+    let (t6, d6) = std.u64.carrying_add(t[at + 6], m6, d5)
+    let (t7, d7) = std.u64.carrying_add(t[at + 7], m7, d6)
+    let (t8, d8) = std.u64.carrying_add(t[at + 8], m8, d7)
+    let (t9, d9) = std.u64.carrying_add(t[at + 9], m9, d8)
+    let (t10, d10) = std.u64.carrying_add(t[at + 10], m10, d9)
+    let (t11, d11) = std.u64.carrying_add(t[at + 11], m11, d10)
+    t[at] = t0
+    t[at + 1] = t1
+    t[at + 2] = t2
+    t[at + 3] = t3
+    t[at + 4] = t4
+    t[at + 5] = t5
+    t[at + 6] = t6
+    t[at + 7] = t7
+    t[at + 8] = t8
+    t[at + 9] = t9
+    t[at + 10] = t10
+    t[at + 11] = t11
+    let (m12, _) = std.u64.carrying_add(p11.hi, 0, c11)
+    let (t12, _) = std.u64.carrying_add(m12, 0, d11)
+    t12
+}
+
+/// The product of two integers below 2^768.
+@inline(never)
+priv fn multiply(a: [u64; 12], b: [u64; 12]) -> [u64; 24] {
+    let t: [u64; 24] = [0; 24]
+    t[12] = add_row(mut t, 0, a, b[0])
+    t[13] = add_row(mut t, 1, a, b[1])
+    t[14] = add_row(mut t, 2, a, b[2])
+    t[15] = add_row(mut t, 3, a, b[3])
+    t[16] = add_row(mut t, 4, a, b[4])
+    t[17] = add_row(mut t, 5, a, b[5])
+    t[18] = add_row(mut t, 6, a, b[6])
+    t[19] = add_row(mut t, 7, a, b[7])
+    t[20] = add_row(mut t, 8, a, b[8])
+    t[21] = add_row(mut t, 9, a, b[9])
+    t[22] = add_row(mut t, 10, a, b[10])
+    t[23] = add_row(mut t, 11, a, b[11])
+    t
+}
+
+/// The factor that `a[i]` meets in row `i` of a square: itself, then twice the limbs above it.
+@inline(always)
+priv fn square_row(a: [u64; 12], i: u64) -> [u64; 12] {
+    let r: [u64; 12] = [0; 12]
+    r[i] = a[i]
+    if i < 11 { r[i + 1] = a[i + 1] << 1 }
+    for j in i + 2..12 { r[j] = (a[j] << 1) | (a[j - 1] >> 63) }
+    r
+}
+
+/// The square of an integer below 2^767.
+///
+/// Products of two different limbs are computed once and doubled. The optimizer drops the work
+/// for the limbs that `square_row` leaves at zero.
+@inline(never)
+priv fn square(a: [u64; 12]) -> [u64; 24] {
+    let t: [u64; 24] = [0; 24]
+    t[12] = add_row(mut t, 0, square_row(a, 0), a[0])
+    t[13] = add_row(mut t, 1, square_row(a, 1), a[1])
+    t[14] = add_row(mut t, 2, square_row(a, 2), a[2])
+    t[15] = add_row(mut t, 3, square_row(a, 3), a[3])
+    t[16] = add_row(mut t, 4, square_row(a, 4), a[4])
+    t[17] = add_row(mut t, 5, square_row(a, 5), a[5])
+    t[18] = add_row(mut t, 6, square_row(a, 6), a[6])
+    t[19] = add_row(mut t, 7, square_row(a, 7), a[7])
+    t[20] = add_row(mut t, 8, square_row(a, 8), a[8])
+    t[21] = add_row(mut t, 9, square_row(a, 9), a[9])
+    t[22] = add_row(mut t, 10, square_row(a, 10), a[10])
+    t[23] = add_row(mut t, 11, square_row(a, 11), a[11])
+    t
+}
+
+/// `x / 2^768` modulo `MODULUS`, for `x` below `2^768 * MODULUS`. The result is fully reduced.
+///
+/// This is Montgomery's reduction: adding a multiple of `MODULUS` clears one limb at a time.
+@inline(never)
+priv fn reduce(x: [u64; 24]) -> [u64; 12] {
+    let t: [u64; 24] = x
+    let h0 = add_row(mut t, 0, MODULUS, t[0].wrapping_mul(REDUCER))
+    let (s0, c0) = std.u64.carrying_add(t[12], h0, false)
+    t[12] = s0
+    let h1 = add_row(mut t, 1, MODULUS, t[1].wrapping_mul(REDUCER))
+    let (s1, c1) = std.u64.carrying_add(t[13], h1, c0)
+    t[13] = s1
+    let h2 = add_row(mut t, 2, MODULUS, t[2].wrapping_mul(REDUCER))
+    let (s2, c2) = std.u64.carrying_add(t[14], h2, c1)
+    t[14] = s2
+    let h3 = add_row(mut t, 3, MODULUS, t[3].wrapping_mul(REDUCER))
+    let (s3, c3) = std.u64.carrying_add(t[15], h3, c2)
+    t[15] = s3
+    let h4 = add_row(mut t, 4, MODULUS, t[4].wrapping_mul(REDUCER))
+    let (s4, c4) = std.u64.carrying_add(t[16], h4, c3)
+    t[16] = s4
+    let h5 = add_row(mut t, 5, MODULUS, t[5].wrapping_mul(REDUCER))
+    let (s5, c5) = std.u64.carrying_add(t[17], h5, c4)
+    t[17] = s5
+    let h6 = add_row(mut t, 6, MODULUS, t[6].wrapping_mul(REDUCER))
+    let (s6, c6) = std.u64.carrying_add(t[18], h6, c5)
+    t[18] = s6
+    let h7 = add_row(mut t, 7, MODULUS, t[7].wrapping_mul(REDUCER))
+    let (s7, c7) = std.u64.carrying_add(t[19], h7, c6)
+    t[19] = s7
+    let h8 = add_row(mut t, 8, MODULUS, t[8].wrapping_mul(REDUCER))
+    let (s8, c8) = std.u64.carrying_add(t[20], h8, c7)
+    t[20] = s8
+    let h9 = add_row(mut t, 9, MODULUS, t[9].wrapping_mul(REDUCER))
+    let (s9, c9) = std.u64.carrying_add(t[21], h9, c8)
+    t[21] = s9
+    let h10 = add_row(mut t, 10, MODULUS, t[10].wrapping_mul(REDUCER))
+    let (s10, c10) = std.u64.carrying_add(t[22], h10, c9)
+    t[22] = s10
+    let h11 = add_row(mut t, 11, MODULUS, t[11].wrapping_mul(REDUCER))
+    let (s11, _) = std.u64.carrying_add(t[23], h11, c10)
+    t[23] = s11
+    subtract_modulus([t[12], t[13], t[14], t[15], t[16], t[17], t[18], t[19], t[20], t[21], t[22], t[23]])
+}
+
+/// `a + b`, for a sum below 2^768.
+@inline(always)
+priv fn sum(a: [u64; 12], b: [u64; 12]) -> [u64; 12] {
+    let r: [u64; 12] = [0; 12]
+    let carry = false
+    for i in 0..12 {
+        let (s, c) = std.u64.carrying_add(a[i], b[i], carry)
+        r[i] = s
+        carry = c
+    }
+    r
+}
+
+/// `a - b` modulo 2^768, and whether `b` was larger.
+@inline(always)
+priv fn difference(a: [u64; 12], b: [u64; 12]) -> ([u64; 12], bool) {
+    let r: [u64; 12] = [0; 12]
+    let borrow = false
+    for i in 0..12 {
+        let (d, c) = std.u64.borrowing_sub(a[i], b[i], borrow)
+        r[i] = d
+        borrow = c
+    }
+    (r, borrow)
+}
+
+/// Brings an integer below `2 * MODULUS` below `MODULUS`.
+@inline(always)
+priv fn subtract_modulus(a: [u64; 12]) -> [u64; 12] {
+    let (r, borrow) = difference(a, MODULUS)
+    if borrow { a } else { r }
+}
+
+/// The integer that at most 96 little-endian bytes hold.
+pub fn limbs_of(bytes: [u8]) -> [u64; 12] {
+    let r: [u64; 12] = [0; 12]
+    for i in 0..bytes.len() { r[i / 8] |= bytes[i].to_u64() << (i % 8 * 8) }
+    r
+}

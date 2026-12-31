@@ -1,0 +1,120 @@
+/// Blocks and answers that no honest node sends.
+namespace albatross_light.sync
+
+/// A block like this one with some bytes changed, if the result is a block at all.
+priv fn garbled(mut rng: std.rand.Rng, block: albatross_light.block.Block) -> Option<albatross_light.block.Block> {
+    let bytes = block.encode()
+    for _ in 0..1 + rng.below(3) {
+        // Mostly at the start, where the numbers are, or at the end with its signatures.
+        let at = match rng.below(4) {
+            0 => rng.below(20),
+            1 => bytes.len() - 1 - rng.below(120),
+            _ => rng.below(bytes.len()),
+        }
+        bytes[at] = [0u8, 1, 127, 255, rng.below(256).to_u8()][rng.below(5)]
+    }
+    (try albatross_light.block.Block.decode(bytes)).ok()
+}
+
+/// A block like this one with odd values in its header, maybe after `parent`, and maybe without signatures.
+priv fn odd(
+    mut rng: std.rand.Rng, block: albatross_light.block.Block, parent: albatross_light.block.BlockHash,
+) -> albatross_light.block.Block {
+    let numbers = [0u32, 1, 199, 200, 201, 455, 456, 457, 460, 461, 488, 584, 585, std.u32.MAX - 1, std.u32.MAX]
+    let times = [0u64, 1, 3999, 4000, std.u64.MAX - 1, std.u64.MAX]
+    let versions = [0u16, 1, 2, 3, std.u16.MAX]
+    let (number, time, version) = (rng.below(20), rng.below(20), rng.below(20))
+    let (follows, signed, special) = (rng.below(3) > 0, rng.below(3) > 0, rng.below(4))
+    match block {
+        .Macro(m) => {
+            let header = m.header().to_owned()
+            if number < numbers.len() { header.block_number = numbers[number] }
+            if time < times.len() { header.timestamp = times[time] }
+            if version < versions.len() { header.version = versions[version] }
+            if follows { header.parent_hash = parent }
+            if special == 0 { header.validators = .None }
+            if special == 1 { header.seed = [0; 96] }
+            let changed = albatross_light.block.MacroBlock.new(header, .None, m.justification.clone())
+            if !signed { changed.justification = .None }
+            .Macro(changed)
+        }
+        .Micro(m) => {
+            let header = m.header().to_owned()
+            if number < numbers.len() { header.block_number = numbers[number] }
+            if time < times.len() { header.timestamp = times[time] }
+            if version < versions.len() { header.version = versions[version] }
+            if follows { header.parent_hash = parent }
+            if special == 1 { header.seed = [0; 96] }
+            let changed = albatross_light.block.MicroBlock.new(header, m.justification.clone())
+            if !signed { changed.justification = .None }
+            .Micro(changed)
+        }
+    }
+}
+
+test "whatever block comes, and however, nothing breaks and the chain stays the same" (seed: u64) {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let rng = std.rand.seeded(seed)
+        let base = network(456, 624)?
+        let _ = join(mut base, .Silent)
+        for number in [457u32, 458] {
+            let block = block_at(base, number)
+            announce(mut base, 1, block)
+        }
+        let _ = news(mut base)
+        let numbers = [456u32, 457, 458, 459, 461, 488, 520, 584]
+        let sources = [block_at(base, number) for number in numbers].filter { b => !b.is_skip() }
+        for _ in 0..15 {
+            let net = base.clone()
+            let head = net.sync.heads().head
+            let source = sources[rng.below(sources.len())]
+            let changed: Option<albatross_light.block.Block> =
+                if rng.below(2) == 0 { garbled(mut rng, source) } else { .Some(odd(mut rng, source, head)) }
+            let .Some(block) = changed else { continue }
+            let claim = Claim { number: block.block_number(), hash: block.hash() }
+            let way = rng.below(4)
+            match way {
+                0 => announce(mut net, 1, block),
+                1 => take_answer(mut net.sync, 1, .Fill(claim), .MissingBlocks([block]), mut net.actions),
+                2 => {
+                    net.sync.peers[0].epochs = [claim.hash]
+                    net.sync.peers[0].first_epoch = last_epoch(net.sync) + 1
+                    let job = Job.Election { hash: claim.hash, epoch: last_epoch(net.sync) + 1 }
+                    take_answer(mut net.sync, 1, job, .Block(block), mut net.actions)
+                }
+                _ => {
+                    net.sync.start = .At(claim.hash)
+                    take_answer(mut net.sync, 1, .Start(claim.hash), .Block(block), mut net.actions)
+                }
+            }
+            // `settle` checks the bounds.
+            settle(mut net)
+            assert !net.sync.busy()
+            // A block to start with is good by its hash.
+            assert way == 3 || net.places.contains(net.sync.heads().head)
+        }
+    }
+}
+
+test "an answer of another kind is as good as none" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 460)?
+        let _ = join(mut net, .Silent)
+        let hash = made_up_hash(0)
+        let claim = Claim { number: 460, hash }
+        let jobs: Vec<Job> = [.Head, .Epochs { first: 3 }, .Start(hash), .Election { hash, epoch: 3 }, .Fill(claim)]
+        let answers: Vec<albatross_light.messages.Response> = [
+            .Unknown, head_at(net, 460), .MacroChain { epochs: [hash], checkpoint: .None }
+            .Block(block_at(net, 457)), .MissingBlocks([block_at(net, 457)])
+        ]
+        for i in 0..jobs.len() {
+            for j in 0..answers.len() {
+                // They are in the same order, but there are two jobs for single blocks.
+                if j == [1u64, 2, 3, 3, 4][i] { continue }
+                let own = net.clone()
+                take_answer(mut own.sync, 1, jobs[i], answers[j].clone(), mut own.actions)
+                assert own.actions.is_empty() && own.sync.peers[0].strikes == 1
+            }
+        }
+    }
+}

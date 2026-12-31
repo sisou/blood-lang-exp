@@ -1,0 +1,114 @@
+/// Texts that the commands for accounts and payments have in common.
+namespace albatross_light.cli
+
+/// An address that has no key, so coins that are sent there are lost. = `Address::burn_address`
+priv const NOBODY: albatross_light.account.Address = albatross_light.account.Address { bytes: [0; 20] }
+
+/// An amount, with its unit.
+priv fn nim(luna: u64) -> str { "${albatross_light.account.amount_text(luna)} NIM" }
+
+/// Reads an amount in NIM that the user gave.
+priv fn read_amount(text: str) -> u64 fails { Unusable } {
+    albatross_light.account.parse_amount(text) catch {
+        _ => fail Unusable {
+            reason: "${quoted(text)} is not an amount in NIM, like 12 or 0.5, with five decimal places at most"
+        }
+    }
+}
+
+/// A time, which can be any number of milliseconds since 1970, to the second.
+priv fn moment_text(milliseconds: u64) -> str {
+    let whole = time_text(milliseconds - milliseconds % 1000)
+    if !whole.ends_with("Z") { return time_text(milliseconds) }
+    whole.replace("T", " ").replace("Z", " UTC")
+}
+
+/// How long a validator takes for a block, in milliseconds. = `Policy::BLOCK_SEPARATION_TIME`
+priv const BLOCK_TIME: u64 = 1000
+
+/// When the block with this number should come, if `from` came at this time. It's later if validators miss their turn,
+/// so it's only told to the minute.
+priv fn about_when(number: u32, from: u32, time: u64) -> str {
+    let ahead = std.u32.saturating_sub(number, from).to_u64() * BLOCK_TIME
+    let text = moment_text(std.u64.saturating_add(time, ahead))
+    if !text.ends_with(" UTC") { return "about $text" }
+    let minutes = text[..text.len() - ":00 UTC".len()].clone()
+    "about $minutes UTC"
+}
+
+/// A text from somebody else, in quotes. Nothing in it can change the terminal or pretend to be the end of the text.
+/// Letters of languages that are written from right to left can move what follows on the same line, so it should be the
+/// last thing there.
+priv fn quoted(text: str) -> str {
+    "\"${std.text.escape_term_hazards(text.replace("\\", "\\\\").replace("\"", "\\\""))}\""
+}
+
+/// The message of a payment, which can be any bytes: in quotes if it's a text, and otherwise in hex without quotes.
+priv fn message_text(message: [u8]) -> str {
+    let text = std.text.from_utf8_slice(message) catch {
+        std.Malformed { .. } => return "0x${std.enc.hex_str(message)}"
+    }
+    quoted(text)
+}
+
+/// An argument as a word for a shell. It has no line breaks, and nothing in it can change the terminal.
+priv fn shell_word(argument: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(argument)
+    let signs: Vec<u8> = std.bytes.of_str("/.,:_-+@%")
+    let is_plain = !argument.is_empty()
+    for byte in argument { is_plain = is_plain && (std.text.is_ascii_alnum(byte) || signs.contains(byte)) }
+    if is_plain { return text }
+    if std.bytes.of_str(text) == argument && std.text.escape_term_hazards(text) == text {
+        return std.os.shell_quote(text)
+    }
+    let digits = ["\\x${std.enc.hex_str([byte])}" for byte in argument]
+    "$$'${std.text.join(digits, "")}'"
+}
+
+/// Reads an address that the user gave.
+priv fn read_address(text: str) -> albatross_light.account.Address fails { Unusable } {
+    albatross_light.account.Address.parse(text) catch {
+        why => fail Unusable { reason: "${quoted(text)} is not an address: ${bad_address_text(why)}" }
+    }
+}
+
+priv fn bad_address_text(why: albatross_light.account.BadAddress) -> str {
+    match why {
+        .WrongLength => "it has to have 36 characters, not counting spaces",
+        .WrongStart => "it has to begin with NQ",
+        .WrongCharacter => "it has a character that no address has",
+        .WrongCheck => "its check digits don't fit, so something in it is wrong",
+    }
+}
+
+/// Reads addresses that the user gave without quotes, so that each group of characters is a word of its own.
+///
+/// There can be `NQ` anywhere in an address, so one only ends once it is long enough.
+priv fn read_addresses(operands: Vec<str>) -> Vec<albatross_light.account.Address> fails { Unusable } {
+    let words = std.text.split_whitespace(std.text.join(operands, " "))
+    let addresses: Vec<albatross_light.account.Address> = []
+    let start: u64 = 0
+    while start < words.len() {
+        let end = start
+        let length: u64 = 0
+        while end < words.len() && length < 36 {
+            length += words[end].len()
+            end += 1
+        }
+        if (try albatross_light.account.Address.parse(std.text.join(words[start..end].to_vec(), " "))) is .Ok(address) {
+            addresses.push(address)
+            start = end
+            continue
+        }
+        // If a part is missing, the next address has made up for it. That one isn't to blame.
+        for i in start + 1..end {
+            if std.text.ascii_upper_str(words[i]).starts_with("NQ") {
+                end = i
+                break
+            }
+        }
+        let _ = read_address(std.text.join(words[start..end].to_vec(), " "))?
+        return []
+    }
+    addresses
+}

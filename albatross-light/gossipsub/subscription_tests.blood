@@ -1,0 +1,545 @@
+namespace albatross_light.gossipsub
+
+priv const TOPIC: str = "block-header"
+priv const OUTLET: str = "regular-transaction"
+priv const MAX_MESSAGE: u64 = 1000
+/// When the tests start.
+priv const START: u64 = 5000 * SECOND
+
+/// What a subscription makes of bytes.
+@derive(Eq)
+priv struct Outcome {
+    messages: Vec<Vec<u8>>
+    reply: Vec<u8>
+    violation: Option<Violation>
+}
+
+priv fn Subscription.read(mut s: Subscription, bytes: [u8], now: u64) -> Outcome {
+    let out = Outcome { messages: [], reply: [], violation: .None }
+    s.receive(bytes, now, mut out.messages, mut out.reply) catch { violation => out.violation = .Some(violation) }
+    out
+}
+
+priv fn subscribed() -> Subscription { Subscription.new(TOPIC, MAX_MESSAGE, OUTLET) }
+
+/// A field whose value is made of the given parts.
+priv fn field(key: u64, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for part in parts { body.push_bytes(part) }
+    let out: Vec<u8> = []
+    albatross_light.protobuf.push_field(mut out, key, body)
+    out
+}
+
+priv fn number(key: u64, value: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    albatross_light.block.push_varint(mut out, key)
+    albatross_light.block.push_varint(mut out, value)
+    out
+}
+
+/// An RPC of the given fields, with its length.
+priv fn rpc(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for part in parts { body.push_bytes(part) }
+    let out: Vec<u8> = []
+    push_rpc(mut out, body)
+    out
+}
+
+priv fn text(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// The field with this key for our topic.
+priv fn our(key: u64) -> Vec<u8> { field(key, [text(TOPIC)]) }
+
+priv fn data(s: str) -> Vec<u8> { field(MESSAGE_DATA, [text(s)]) }
+
+/// The field for a published message with these fields.
+priv fn publish(parts: Vec<Vec<u8>>) -> Vec<u8> { field(RPC_PUBLISH, parts) }
+
+/// The field for a published message on the topic.
+priv fn published(s: str) -> Vec<u8> { publish([data(s), our(MESSAGE_TOPIC)]) }
+
+/// The field for a control message with these fields.
+priv fn control(key: u64, parts: Vec<Vec<u8>>) -> Vec<u8> { field(RPC_CONTROL, [field(key, parts)]) }
+
+/// The id of a message on the topic.
+priv fn id_of(data: [u8]) -> Vec<u8> {
+    let id = message_id(TOPIC, data)
+    id.bytes.to_vec()
+}
+
+/// An id that isn't that of any message.
+priv fn some_id(n: u64) -> Vec<u8> {
+    let id = Vec.filled<u8>(24, 7)
+    id.push_u64_be(n)
+    id
+}
+
+priv fn ihave(ids: Vec<Vec<u8>>) -> Vec<u8> {
+    let parts: Vec<Vec<u8>> = [our(IHAVE_TOPIC)]
+    for id in ids { parts.push(field(IHAVE_ID, [id.clone()])) }
+    control(CONTROL_IHAVE, parts)
+}
+
+/// The request for these messages, with its length.
+priv fn iwant(ids: Vec<Vec<u8>>) -> Vec<u8> {
+    rpc([control(CONTROL_IWANT, [field(IWANT_ID, [id.clone()]) for id in ids])])
+}
+
+/// A node's subscription to a topic, or the end of it, without its length.
+priv fn announced(topic: str, subscribes: bool) -> Vec<u8> {
+    let start = number(SUBSCRIPTION_SUBSCRIBE, if subscribes { 1 } else { 0 })
+    field(RPC_SUBSCRIPTION, [start, field(SUBSCRIPTION_TOPIC, [text(topic)])])
+}
+
+priv fn prune(backoff: u64) -> Vec<u8> {
+    rpc([control(CONTROL_PRUNE, [our(PRUNE_TOPIC), number(PRUNE_BACKOFF, backoff)])])
+}
+
+/// The recorded RPCs of a node, one after the other.
+priv fn recorded(doc: std.json.Cursor) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    let rpcs = doc.field("rpcs")?
+    let out: Vec<u8> = []
+    while rpcs.next_elem()? is .Some(r) { out.push_bytes(std.enc.hex_decode_vec(r.field("bytes")?.as_str()?)?) }
+    out
+}
+
+test "subscribes and asks for a place in the mesh first" {
+    let s = subscribed()
+    let greeting = s.greeting(START)
+    assert std.enc.hex_str(greeting) == "240a100801120c626c6f636b2d6865616465721a101a0e0a0c626c6f636b2d686561646572"
+    assert s.next_tick() == .None
+}
+
+test "a recorded stream reads the same however it is cut" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("gossipsub.json")?
+        let doc = std.json.Cursor.new(raw)
+        let stream = recorded(doc)?
+        let s = subscribed()
+        let whole = s.read(stream, START)
+        assert whole.violation == .None
+
+        let expected = doc.field("messages")?
+        let count: u64 = 0
+        while expected.next_elem()? is .Some(m) {
+            assert whole.messages[count].len() == m.field("len")?.as_u64()?
+            assert std.enc.hex_str(id_of(whole.messages[count])) == m.field("id")?.as_str()?
+            count += 1
+        }
+        assert whole.messages.len() == count
+        // Neither of the two announced messages was among them.
+        let missing: Vec<Vec<u8>> = [
+            std.enc.hex_decode_vec("c337f37203e1a247fe8048b28b2aee0ecb80f72a11ceeaa7a66be53673b30dfd")?,
+            std.enc.hex_decode_vec("ffa818aad9e91db198fc2ac125689ff54d80e4f543adeed4d4735ebb16117fe3")?,
+        ]
+        assert whole.reply == iwant(missing)
+        assert std.enc.hex_str(whole.reply[..7]) == "481a4612440a20"
+        assert s.next_tick() == .Some(START + 62 * SECOND)
+        assert s.takes()
+
+        for step in 1..=stream.len() {
+            let s = subscribed()
+            let messages: Vec<Vec<u8>> = []
+            let reply: Vec<u8> = []
+            let at: u64 = 0
+            while at < stream.len() {
+                let to = std.num.min(at + step, stream.len())
+                s.receive(stream[at..to], START, mut messages, mut reply)?
+                at = to
+            }
+            assert messages == whole.messages
+            assert reply == whole.reply
+            assert s.next_tick() == .Some(START + 62 * SECOND)
+            assert s.takes()
+            assert s.held.is_empty() && s.left == 0
+        }
+    }
+}
+
+test "damaged streams are read or refused" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("gossipsub.json")?
+        let stream = recorded(std.json.Cursor.new(raw))?
+        let refused: u64 = 0
+        for at in 0..stream.len() {
+            for flip in [0x01u8, 0x80, 0xff] {
+                let damaged = stream.clone()
+                damaged[at] ^= flip
+                let s = subscribed()
+                if s.read(damaged, START).violation.is_some() { refused += 1 }
+                assert s.held.len() + s.left <= MAX_RPC
+            }
+        }
+        assert refused > 0
+    }
+}
+
+test "an RPC that is cut inside of its messages is refused" {
+    let id = some_id(1)
+    // The place where the message inside of the RPC is cut, with all the lengths around it right.
+    let message = data("abc")
+    message.push_bytes(our(MESSAGE_TOPIC))
+    for to in 0..=message.len() {
+        let s = subscribed()
+        let out = s.read(rpc([publish([message[..to].to_vec()])]), START)
+        assert out.violation.is_none() == (to == 0 || to == 5 || to == message.len())
+        assert out.messages.len() == (if to == message.len() { 1 } else { 0 })
+    }
+    let ids = our(IHAVE_TOPIC)
+    ids.push_bytes(field(IHAVE_ID, [id.clone()]))
+    for to in 0..=ids.len() {
+        let s = subscribed()
+        let out = s.read(rpc([control(CONTROL_IHAVE, [ids[..to].to_vec()])]), START)
+        assert out.violation.is_none() == (to == 0 || to == 14 || to == ids.len())
+        assert out.reply.is_empty() == (to < ids.len())
+    }
+}
+
+test "a message is handed on once" {
+    let s = subscribed()
+    assert s.read(rpc([published("a"), published("b"), published("a")]), START).messages == [text("a"), text("b")]
+    assert s.read(rpc([published("b")]), START + SECOND).messages.is_empty()
+    // Another author and number don't make it another message.
+    let author = field(0x0a, [text("somebody")])
+    let again = publish([author, data("a"), field(0x1a, [text("12345678")]), our(MESSAGE_TOPIC)])
+    assert s.read(rpc([again]), START + SECOND).messages.is_empty()
+}
+
+test "only messages of the topic that aren't too long are handed on" {
+    let s = subscribed()
+    let longest = "x".repeat(MAX_MESSAGE)
+    let input: Vec<Vec<u8>> = [
+        publish([data("other topic"), field(MESSAGE_TOPIC, [text("block-body")])]),
+        publish([data("longer topic"), field(MESSAGE_TOPIC, [text("block-headers")])]),
+        publish([data("no topic")]),
+        publish([]),
+        published("${longest}x"),
+        published(longest),
+    ]
+    let out = s.read(rpc(input), START)
+    assert out.violation == .None
+    assert out.messages == [text(longest)]
+    assert s.seen.recent.len() == 1
+}
+
+test "fields can come in any order, repeated, or not at all" {
+    let s = subscribed()
+    // The topic first, and the last of several values counts.
+    let turned = publish([field(MESSAGE_TOPIC, [text("another")]), our(MESSAGE_TOPIC), data("old"), data("new")])
+    assert s.read(rpc([turned]), START).messages == [text("new")]
+    let turned_away = publish([our(MESSAGE_TOPIC), data("x"), field(MESSAGE_TOPIC, [text("another")])])
+    assert s.read(rpc([turned_away]), START).messages.is_empty()
+    // A message without data is an empty one.
+    assert s.read(rpc([publish([our(MESSAGE_TOPIC)])]), START).messages == [text("")]
+    // The ids before the topic, and control messages in two parts, with a message between them.
+    let ids = control(CONTROL_IHAVE, [field(IHAVE_ID, [some_id(1)]), our(IHAVE_TOPIC), field(IHAVE_ID, [some_id(2)])])
+    let out = s.read(rpc([ids, published("m"), ihave([some_id(3)])]), START)
+    let asked = iwant([some_id(1), some_id(2)])
+    asked.push_bytes(iwant([some_id(3)]))
+    assert out.reply == asked
+    assert out.messages == [text("m")]
+    // The time before the topic, and no time at all.
+    let times = control(CONTROL_PRUNE, [number(PRUNE_BACKOFF, 5), number(PRUNE_BACKOFF, 10), our(PRUNE_TOPIC)])
+    let _ = s.read(rpc([times]), START)
+    assert s.next_tick() == .Some(START + 12 * SECOND)
+    let _ = s.read(rpc([control(CONTROL_PRUNE, [our(PRUNE_TOPIC)])]), START)
+    assert s.next_tick() == .Some(START + 62 * SECOND)
+}
+
+test "unknown fields and known ones of another type are passed over" {
+    let extra: Vec<u8> = b"\x78\x05\x79abcdefgh\x7a\x02hi\x7dwxyz\x7b\x08\x01\x7c".to_vec()
+    // The numbers of data, topic and id, but as varints.
+    let odd: Vec<u8> = b"\x10\x05\x20\x05".to_vec()
+    let ids = field(CONTROL_IHAVE, [extra.clone(), our(IHAVE_TOPIC), field(IHAVE_ID, [some_id(1)]), odd.clone()])
+    let peers = field(PRUNE_BACKOFF + 2, [text("a peer")])
+    let s = subscribed()
+    let out = s.read(rpc([
+        extra.clone(),
+        odd.clone(),
+        publish([extra.clone(), odd.clone(), data("a"), our(MESSAGE_TOPIC), odd.clone()]),
+        field(RPC_CONTROL, [extra.clone(), ids]),
+        control(CONTROL_PRUNE, [our(PRUNE_TOPIC), extra.clone(), peers, number(PRUNE_BACKOFF, 1)]),
+    ]), START)
+    assert out == Outcome { messages: [text("a")], reply: iwant([some_id(1)]), violation: .None }
+    assert s.next_tick() == .Some(START + 3 * SECOND)
+}
+
+test "bytes that aren't an RPC are a violation" {
+    for hex in ["03ffffff", "0112", "021205", "03120112", "031a010a", "051a031a010a", "051a0322010a", "030a0108"] {
+        let s = subscribed()
+        assert s.read(std.enc.hex_decode_vec(hex)?, START).violation == .Some(.BadRpc)
+    }
+}
+
+test "what came before a violation is kept" {
+    let s = subscribed()
+    let bytes = rpc([published("a")])
+    bytes.push_bytes(b"\x01\xff")
+    bytes.push_bytes(rpc([published("b")]))
+    assert s.read(bytes, START) == Outcome { messages: [text("a")], reply: [], violation: .Some(.BadRpc) }
+    s.restart()
+    assert s.read(rpc([published("a"), published("c")]), START).messages == [text("c")]
+}
+
+test "an RPC has at most 1 MiB, and a length as short as possible" {
+    // Empty ones have no effect.
+    let s = subscribed()
+    let bytes = b"\x00\x00".to_vec()
+    bytes.push_bytes(rpc([published("a")]))
+    assert s.read(bytes, START).messages == [text("a")]
+
+    // The longest, filled up with an unknown field.
+    let message = published("b")
+    let filled = message.clone()
+    albatross_light.protobuf.push_field(mut filled, 0x7a, Vec.filled<u8>(MAX_RPC - message.len() - 4, 0))
+    assert filled.len() == MAX_RPC
+    let longest = rpc([filled])
+    assert longest[..3].to_vec() == b"\x80\x80\x40"
+    assert s.read(longest, START).messages == [text("b")]
+
+    // Too long, endless, and in more bytes than needed.
+    for hex in ["818040", "ffff7f", "808080", "ffffffffffffffffff01", "8000", "858000"] {
+        let s = subscribed()
+        let out = s.read(std.enc.hex_decode_vec(hex)?, START)
+        assert out == Outcome { messages: [], reply: [], violation: .Some(.BadLength) }
+        s.restart()
+        assert s.read(rpc([message.clone()]), START).messages == [text("b")]
+    }
+}
+
+test "a claimed length takes no memory" {
+    let s = subscribed()
+    assert s.read(b"\x80\x80\x40abc", START).violation == .None
+    assert s.held.len() == 3
+    assert s.held.cap() < 1000
+}
+
+test "a new stream starts with a new RPC" {
+    let bytes = rpc([published("a")])
+    for to in 1..bytes.len() {
+        let s = subscribed()
+        assert s.read(bytes[..to], START).messages.is_empty()
+        s.restart()
+        assert s.read(bytes, START).messages == [text("a")]
+    }
+    // Also in the middle of a length.
+    let s = subscribed()
+    let _ = s.read(b"\x80\x80", START)
+    s.restart()
+    assert s.read(bytes, START).messages == [text("a")]
+    // Messages that were read before stay known.
+    s.restart()
+    assert s.read(bytes, START).messages.is_empty()
+}
+
+test "announced messages are asked for if they are new" {
+    let s = subscribed()
+    let _ = s.read(rpc([published("known")]), START)
+    let known = id_of("known")
+    // Known, asked for already, or no id of Nimiq's.
+    let ids: Vec<Vec<u8>> = [known, some_id(1), some_id(2), some_id(1), text("short"), Vec.filled<u8>(33, 1), []]
+    let bytes = rpc([ihave(ids)])
+    assert s.read(bytes, START).reply == iwant([some_id(1), some_id(2)])
+    assert s.read(bytes, START + SECOND - 1).reply.is_empty()
+    // It's announced again, so the request may have been lost.
+    assert s.read(bytes, START + SECOND).reply == iwant([some_id(1), some_id(2)])
+
+    let other = control(CONTROL_IHAVE, [field(IHAVE_TOPIC, [text("block-body")]), field(IHAVE_ID, [some_id(3)])])
+    let without = control(CONTROL_IHAVE, [field(IHAVE_ID, [some_id(3)])])
+    assert s.read(rpc([other, without]), START) == Outcome { messages: [], reply: [], violation: .None }
+}
+
+test "a node can't make us ask without end" {
+    let s = subscribed()
+    let ids = [some_id(i) for i in 0..250u64]
+    // The first hundred, whether they come together or one by one.
+    assert s.read(rpc([ihave(ids)]), START).reply == iwant(ids[..100].to_vec())
+    assert s.read(rpc([ihave(ids)]), START + SECOND / 2).reply.is_empty()
+    let one_by_one: Vec<u8> = []
+    for id in ids { one_by_one.push_bytes(rpc([ihave([id.clone()])])) }
+    let expected: Vec<u8> = []
+    for id in ids[..100] { expected.push_bytes(iwant([id.clone()])) }
+    assert s.read(one_by_one, START + SECOND).reply == expected
+    assert s.asked.len() == MAX_ASKED
+}
+
+test "ids are remembered for a minute at least" {
+    let s = subscribed()
+    let _ = s.read(rpc([published("a")]), START)
+    let _ = s.read(rpc([published("b")]), START + REMEMBER - 1)
+    // Now both are the older ones.
+    assert s.read(rpc([published("c")]), START + REMEMBER).messages == [text("c")]
+    assert s.read(rpc([published("a"), published("b")]), START + REMEMBER).messages.is_empty()
+    // Now they are forgotten.
+    let bytes = rpc([published("d"), published("a"), published("c")])
+    assert s.read(bytes, START + 2 * REMEMBER).messages == [text("d"), text("a")]
+}
+
+test "a bounded number of ids is remembered" {
+    let s = subscribed()
+    for i in 0..5 * MAX_SEEN {
+        assert s.read(rpc([published("$i")]), START).messages.len() == 1
+        assert s.seen.recent.len() <= MAX_SEEN && s.seen.older.len() <= MAX_SEEN
+        // The latest are never forgotten.
+        if i >= MAX_SEEN { assert s.read(rpc([published("${i - MAX_SEEN}")]), START).messages.is_empty() }
+    }
+}
+
+test "asks for a place in the mesh again when the time is over" {
+    let graft = "121a101a0e0a0c626c6f636b2d686561646572"
+    let longest = std.u64.MAX
+    for (backoff, wait) in [(60u64, 62u64), (10, 12), (1, 3), (0, 62), (3600, 3602), (3601, 3602), (longest, 3602)] {
+        let s = subscribed()
+        let _ = s.greeting(START)
+        assert s.read(prune(backoff), START) == Outcome { messages: [], reply: [], violation: .None }
+        let due = START + wait * SECOND
+        assert s.next_tick() == .Some(due)
+        let reply: Vec<u8> = []
+        s.tick(due - 1, mut reply)
+        assert reply.is_empty()
+        s.tick(due, mut reply)
+        assert std.enc.hex_str(reply) == graft
+        // Once.
+        assert s.next_tick() == .None
+        s.tick(due + 1, mut reply)
+        assert std.enc.hex_str(reply) == graft
+    }
+}
+
+test "the longest time to stay out of the mesh counts" {
+    let s = subscribed()
+    let _ = s.read(prune(60), START)
+    let _ = s.read(prune(10), START + SECOND)
+    assert s.next_tick() == .Some(START + 62 * SECOND)
+    let _ = s.read(prune(60), START + SECOND)
+    assert s.next_tick() == .Some(START + 63 * SECOND)
+    // Those for other topics don't.
+    let other = control(CONTROL_PRUNE, [field(PRUNE_TOPIC, [text("block-body")]), number(PRUNE_BACKOFF, 600)])
+    let _ = s.read(rpc([other]), START + SECOND)
+    assert s.next_tick() == .Some(START + 63 * SECOND)
+}
+
+test "a node that takes us in by itself needn't be asked" {
+    let s = subscribed()
+    let _ = s.read(prune(60), START)
+    let other = control(CONTROL_GRAFT, [field(GRAFT_TOPIC, [text("block-body")])])
+    let _ = s.read(rpc([other]), START)
+    assert s.next_tick().is_some()
+    let graft = control(CONTROL_GRAFT, [our(GRAFT_TOPIC)])
+    let _ = s.read(rpc([graft]), START)
+    assert s.next_tick() == .None
+}
+
+test "a greeting doesn't ask for a place in the mesh too early" {
+    let s = subscribed()
+    let _ = s.read(prune(60), START)
+    assert std.enc.hex_str(s.greeting(START + 62 * SECOND - 1)) == "120a100801120c626c6f636b2d686561646572"
+    assert s.next_tick() == .Some(START + 62 * SECOND)
+    assert s.greeting(START + 62 * SECOND).len() == 37
+    assert s.next_tick() == .None
+}
+
+test "a node says when it starts and stops to take what we publish" {
+    let s = subscribed()
+    assert !s.takes()
+    // Each of these is one RPC. The last change in it counts.
+    let steps: Vec<Vec<bool>> = [[true], [true], [false], [false], [true, false], [false, true]]
+    for changes in steps {
+        assert s.read(rpc([announced(OUTLET, change) for change in changes]), START).violation == .None
+        assert s.takes() == changes[changes.len() - 1]
+    }
+    // A new stream doesn't mean that this has changed.
+    let _ = s.read(b"\x02\x0a", START)
+    s.restart()
+    assert s.takes()
+    assert s.read(rpc([announced(OUTLET, false)]), START).violation == .None && !s.takes()
+}
+
+test "subscriptions to other topics don't count" {
+    let s = subscribed()
+    for topic in [TOPIC, "control-transaction", "regular-transactions", "regular-transactio", ""] {
+        let _ = s.read(rpc([announced(topic, true)]), START)
+        assert !s.takes()
+    }
+    let _ = s.read(rpc([announced(OUTLET, true)]), START)
+    for topic in [TOPIC, "control-transaction", ""] {
+        let _ = s.read(rpc([announced(topic, false)]), START)
+        assert s.takes()
+    }
+}
+
+test "the fields of a subscription can come in any order, repeated, or not at all" {
+    let ours = field(SUBSCRIPTION_TOPIC, [text(OUTLET)])
+    let other = field(SUBSCRIPTION_TOPIC, [text(TOPIC)])
+    let (start, end) = (number(SUBSCRIPTION_SUBSCRIBE, 1), number(SUBSCRIPTION_SUBSCRIBE, 0))
+    // Nodes add two numbers that say that they don't send parts of messages.
+    let extra: Vec<u8> = b"\x18\x00\x20\x00".to_vec()
+    let cases: Vec<(Vec<Vec<u8>>, bool, bool)> = [
+        // What the node says, and whether it takes messages then, if it didn't before and if it did.
+        ([start.clone(), ours.clone(), extra.clone()], true, true)
+        ([extra, ours.clone(), start.clone()], true, true)
+        ([number(SUBSCRIPTION_SUBSCRIBE, 1 << 40), ours.clone()], true, true)
+        ([ours.clone(), end.clone(), start.clone()], true, true)
+        ([other.clone(), start.clone(), ours.clone()], true, true)
+        ([start.clone(), ours.clone(), end], false, false)
+        ([ours.clone()], false, false)
+        ([start.clone(), ours, other], false, true)
+        ([start.clone()], false, true)
+        ([], false, true)
+    ]
+    for (parts, from_closed, from_open) in cases {
+        let said = rpc([field(RPC_SUBSCRIPTION, parts)])
+        for (before, after) in [(false, from_closed), (true, from_open)] {
+            let s = subscribed()
+            let _ = s.read(rpc([announced(OUTLET, before)]), START)
+            assert s.read(said, START).violation == .None
+            assert s.takes() == after
+        }
+    }
+}
+
+test "a subscription that is cut is refused and has no effect" {
+    let whole = number(SUBSCRIPTION_SUBSCRIBE, 1)
+    whole.push_bytes(field(SUBSCRIPTION_TOPIC, [text(OUTLET)]))
+    for to in 0..=whole.len() {
+        let s = subscribed()
+        let out = s.read(rpc([field(RPC_SUBSCRIPTION, [whole[..to].to_vec()])]), START)
+        assert out.violation.is_none() == (to == 0 || to == 2 || to == whole.len())
+        assert s.takes() == (to == whole.len())
+    }
+}
+
+test "messages are published like others that nodes have accepted" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("sending.json")?
+        let cases = std.json.Cursor.new(raw).field("messages")?
+        let (with_author, without): (u64, u64) = (0, 0)
+        while cases.next_elem()? is .Some(c) {
+            let transaction = std.enc.hex_decode_vec(c.field("transaction")?.as_str()?)?
+            let recorded = std.enc.hex_decode_vec(c.field("rpc")?.as_str()?)?
+            let reader = Subscription.new(OUTLET, MAX_MESSAGE, TOPIC)
+            let out = reader.read(recorded, START)
+            assert out.violation == .None && out.messages.len() == 1 && out.messages[0] == transaction
+            // Upstream's clients name themselves as the author.
+            if c.field("note")?.as_str()?.starts_with("without from and seqno") {
+                assert subscribed().publish(transaction) == recorded
+                without += 1
+            } else {
+                assert subscribed().publish(transaction).len() == recorded.len() - 50
+                with_author += 1
+            }
+        }
+        assert (with_author, without) == (2, 2)
+    }
+}
+
+test "what is published can be read" {
+    for len in [0u64, 1, 139, 230, 16_384, 200_000] {
+        let data = Vec.filled<u8>(len, 0x5a)
+        let s = Subscription.new(OUTLET, 200_000, TOPIC)
+        let out = s.read(subscribed().publish(data), START)
+        assert out == Outcome { messages: [data], reply: [], violation: .None }
+    }
+}

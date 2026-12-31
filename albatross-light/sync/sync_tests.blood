@@ -1,0 +1,194 @@
+namespace albatross_light.sync
+
+priv const BAD: [Manner; 15] = [
+    .Silent, .HeadsOnly, .ListsOnly, .Fails(.Ended), .Fails(.Garbled), .FarAhead, .MadeUpHead, .MadeUpEpochs
+    .MissingEpochs, .MicroEpochs, .TooManyEpochs, .WrongBlocks, .CutBlocks, .NoBlocks, .BadVotes
+]
+
+/// How a client did in a network.
+@derive(Copy, Show)
+priv struct Result {
+    /// When it first had the head of the network, or a block that was at most three before it.
+    arrived: Option<u64>
+    /// The longest time after that in which it wasn't as far.
+    pause: u64
+}
+
+/// Lets time pass, with checks after everything that happens, and watches the client.
+priv fn watch(mut net: Net, time: u64) -> Result needs { std.sys.Clock, std.test.Asserts } {
+    let end = net.now + time
+    let result = Result { arrived: .None, pause: 0 }
+    let last = net.now
+    while net.now < end {
+        pass(mut net, SECOND / 10)
+        if net.sync.chain().head().block_number() + 3 >= net.blocks[net.head].block_number() {
+            if result.arrived.is_none() { result.arrived = .Some(net.now) }
+            last = net.now
+        } else if result.arrived.is_some() {
+            result.pause = std.num.max(result.pause, net.now - last)
+        }
+        // Nothing that isn't on the main chain can become the head.
+        assert net.places.get_cloned(net.sync.chain().head().hash()) is .Some(place) && place <= net.head
+    }
+    result
+}
+
+/// Has a node connect at some time in the next second. It comes back whenever the client drops it.
+priv fn send_node(mut net: Net, manner: Manner, lag: u64) {
+    let delays = [50 * MS, 200 * MS, SECOND]
+    let delay = delays[net.rng.below(3)]
+    let wait = net.rng.below(1000) * MS
+    send(mut net, wait, .Join(Node { peer: 0, manner, lag, delay, returns: true }))
+}
+
+test "the client finds and follows the chain among all kinds of nodes" (seed: u64) {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let rng = std.rand.seeded(seed)
+        let starts = [456u32, 457, 460, 488, 489, 585]
+        let net = network(456, starts[rng.below(starts.len())])?
+        net.rng = rng
+        net.loss = 10
+        net.pace = 5
+        start_ticks(mut net)
+        start_blocks(mut net)
+        for _ in 0..2 { send_node(mut net, .Honest, 0) }
+        let lag = net.rng.below(12)
+        send_node(mut net, .Honest, lag)
+        for _ in 0..net.rng.below(9) {
+            let manner = BAD[net.rng.below(BAD.len())]
+            send_node(mut net, manner, 0)
+        }
+        send(mut net, 8 * SECOND, .Leave)
+        let result = watch(mut net, 20 * SECOND)
+        assert net.honest_bans == 0
+        assert result.arrived is .Some(time) && time <= 15 * SECOND && result.pause <= 10 * SECOND
+    }
+}
+
+test "wherever the chain stands, the client gets to its head" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let base = network(456, 456)?
+        for head in [456u32, 457, 487, 488, 489, 584, 585] {
+            let net = base.clone()
+            net.head = (head - 456).to_u64()
+            start_ticks(mut net)
+            for _ in 0..2 { send_node(mut net, .Honest, 0) }
+            let result = watch(mut net, 5 * SECOND)
+            assert result.arrived is .Some(_) && net.sync.heads().number == head
+        }
+    }
+}
+
+test "without announcements, the client is a few seconds behind" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 456)?
+        net.gossip = false
+        start_ticks(mut net)
+        start_blocks(mut net)
+        for _ in 0..2 { send_node(mut net, .Honest, 0) }
+        let result = watch(mut net, 30 * SECOND)
+        assert result.arrived is .Some(_) && result.pause <= 5 * SECOND
+    }
+}
+
+test "a slow node is good enough, but others are used if there are some" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 460)?
+        net.gossip = false
+        start_ticks(mut net)
+        let _ = join_node(mut net, Node { peer: 0, manner: .Honest, lag: 0, delay: 6 * SECOND })
+        assert watch(mut net, 30 * SECOND).arrived is .Some(_) && net.sync.heads().number == 460
+        net.head += 10
+        let _ = join_node(mut net, Node { peer: 0, manner: .Honest, lag: 0, delay: 100 * MS })
+        let _ = watch(mut net, 3 * SECOND)
+        assert net.sync.heads().number == 470
+        pass(mut net, 30 * SECOND)
+        assert net.nodes.len() == 2 && net.sync.peers.all { p => p.strikes == 0 }
+    }
+}
+
+test "one good node after a minute of bad ones is enough" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        start_ticks(mut net)
+        for i in 0..BAD.len() { send_node(mut net, BAD[i], 0) }
+        assert watch(mut net, 60 * SECOND).arrived is .Some(_)
+        assert net.sync.heads().number <= 457
+        net.head += 32
+        send_node(mut net, .Honest, 0)
+        let _ = watch(mut net, 25 * SECOND)
+        assert net.sync.heads().number == 489 && net.honest_bans == 0
+    }
+}
+
+test "a client that has slept goes on at once" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let base = network(328, 330)?
+        start_ticks(mut base)
+        for _ in 0..3 { send_node(mut base, .Honest, 0) }
+        let _ = watch(mut base, 3 * SECOND)
+        for (sleep, head) in [(100 * SECOND, 332u32), (100_000 * SECOND, 585)] {
+            let net = base.clone()
+            net.now += sleep
+            net.head = (head - 328).to_u64()
+            let _ = watch(mut net, 4 * SECOND)
+            assert net.sync.heads().number == head
+            assert net.nodes.len() == 3 && net.sync.peers.all { p => p.strikes <= 1 }
+        }
+    }
+}
+
+test "while the chain stands still, the client waits for it to go on" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        start_ticks(mut net)
+        for _ in 0..3 { send_node(mut net, .Honest, 0) }
+        let _ = watch(mut net, 100 * SECOND)
+        let _ = news(mut net)
+        let (last, next) = (block_at(net, 457).timestamp(), block_at(net, 458).timestamp())
+        assert net.sync.status(last + 100_000, 3) == .Stalled && net.nodes.len() == 3
+        // Nothing but heads, every five seconds.
+        pass(mut net, 10 * SECOND)
+        assert net.log.len() == 6 && net.log.all { line => line.ends_with("head") }
+        net.head += 1
+        pass(mut net, 6 * SECOND)
+        assert net.sync.heads().number == 458 && net.sync.status(next, 3) == .Synced
+    }
+}
+
+test "a client without peers does nothing, and starts when some come" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        start_ticks(mut net)
+        pass(mut net, 60 * SECOND)
+        expect_news(mut net, [])
+        assert net.sync.status(0, 1) == .Connecting
+        send_node(mut net, .Honest, 0)
+        let _ = watch(mut net, 4 * SECOND)
+        assert net.sync.heads().number == 457
+    }
+}
+
+test "a node that comes back is a new peer" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 460)?
+        let _ = join_node(mut net, Node { peer: 0, manner: .HeadsOnly, lag: 0, delay: 0, returns: true })
+        pass(mut net, 0)
+        expect_news(mut net, ["ask 1: head", "ask 1: blocks to 460"])
+        leave(mut net, 1)
+        let other = join(mut net, .Honest)
+        pass(mut net, 0)
+        expect_news(mut net, [
+            "ask 2: head", "ask 2: blocks to 460", "head 457", "head 458", "head 459", "head 460"
+        ])
+        pass(mut net, 5 * SECOND)
+        assert net.sync.peers.len() == 2 && other == 2 && net.sync.peers[1].id == 3
+        // What the old connection still brings is ignored.
+        net.sync.answered(1, 2, .Unknown, net.now, mut net.actions)
+        net.sync.left(1, net.now, mut net.actions)
+        let _ = news(mut net)
+        settle(mut net)
+        expect_news(mut net, [])
+        assert net.sync.peers.all { p => p.strikes == 0 }
+    }
+}

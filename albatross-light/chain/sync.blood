@@ -1,0 +1,68 @@
+/// Taking in macro blocks without the blocks in between. See `light-blockchain/src/sync.rs`.
+namespace albatross_light.chain
+
+/// Adds a macro block that comes after the macro head, up to the next election block. Any blocks in
+/// between are left out. This is how a client catches up: from one election block to the next, and
+/// then to the last checkpoint block.
+///
+/// The voters answer for the block, so nobody checks that its seed fits. If the seed is no proper
+/// seed at all, no block can come after this one but by another `push_macro`.
+pub fn Blockchain.push_macro(mut chain: Blockchain, move block: albatross_light.block.MacroBlock) -> Pushed
+    needs { std.sys.Clock }
+    fails { PushError }
+{
+    if chain.already_has(block) is .Some(result) { return unchanged(result) }
+    let hash = block.hash()
+    let new = without_body(.Macro(block))
+    new.verify(chain.network, chain.policy, latest_timestamp()) catch { e => fail .InvalidBlock(e) }
+    new.verify_macro_successor(chain.macro_head(), chain.policy) catch { e => fail .InvalidBlock(e) }
+    let elected = verify_votes(chain.verifier, mut chain.voters, new, .None) catch { e => fail .InvalidBlock(e) }
+
+    let mismatch = chain.checkpoint is .Some(trusted)
+        && trusted.block_number == new.block_number() && trusted.hash != hash
+    let events = chain.jump_to(new, elected)
+    if mismatch { events.push(.CheckpointMismatch(hash)) }
+    Pushed { result: .Extended, events }
+}
+
+/// Adds an election block that the caller trusts, however far ahead it is. Upstream calls this pico
+/// sync: the client asks several peers for their last election block and starts from there if they
+/// agree. The checks only make sure that the chain can go on from the block; nothing says that it is
+/// the right one, not even its votes, which are not checked.
+///
+/// Refuses other macro blocks as `InvalidBlockType`, where upstream panics.
+pub fn Blockchain.push_pico_election(mut chain: Blockchain, move block: albatross_light.block.MacroBlock) -> Pushed
+    needs { std.sys.Clock }
+    fails { PushError }
+{
+    if !block.is_election(chain.policy) { fail .InvalidBlock(.InvalidBlockType) }
+    if chain.already_has(block) is .Some(result) { return unchanged(result) }
+    let new = without_body(.Macro(block))
+    new.verify(chain.network, chain.policy, latest_timestamp()) catch { e => fail .InvalidBlock(e) }
+    let elected = elected_voters(new, chain.voters) catch { e => fail .InvalidBlock(e) }
+    if albatross_light.curve25519.seed_entropy(new.seed()).is_none() { fail .InvalidBlock(.InvalidSeed) }
+    Pushed { result: .Extended, events: chain.jump_to(new, elected) }
+}
+
+/// Whether a macro block brings nothing new, and what to say about it then.
+priv fn Blockchain.already_has(chain: Blockchain, block: albatross_light.block.MacroBlock) -> Option<PushResult> {
+    if chain.store.infos.contains(block.hash()) { return .Some(.Known) }
+    if block.header().block_number <= chain.macro_head().header().block_number { return .Some(.Ignored) }
+    .None
+}
+
+/// Makes a new macro block the head, whatever lies between it and the old one.
+priv fn Blockchain.jump_to(
+    mut chain: Blockchain, move block: albatross_light.block.Block, move elected: Option<Voters>,
+) -> Vec<Event> {
+    let hash = block.hash()
+    let upgrade = block.version() > chain.head().version()
+    put(mut chain.store, ChainInfo {
+        entropy: albatross_light.curve25519.seed_entropy(block.seed())
+        block, on_main_chain: true, main_chain_successor: .None
+    })
+    chain.head = hash
+    let events: Vec<Event> = [.Extended(hash)]
+    finish_batch(mut chain, elected, upgrade, mut events)
+    events
+}

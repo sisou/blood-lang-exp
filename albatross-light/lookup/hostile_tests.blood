@@ -1,0 +1,220 @@
+/// Questions among all kinds of nodes, while blocks come and are replaced.
+namespace albatross_light.lookup
+
+/// How a played node answers.
+@derive(Copy, Eq, Show)
+priv enum Manner {
+    /// It proves what is true for its last block, which can be a few blocks before or after ours.
+    Honest
+    /// It says something that isn't true.
+    Lies
+    /// It proves what was true a while ago.
+    Old
+    Silent
+    /// It takes longer than one waits.
+    Late
+    Fails(albatross_light.messages.Failure)
+    /// It doesn't offer what is needed.
+    Unfit
+}
+
+priv const MANNERS: [Manner; 9] = [
+    .Lies, .Old, .Silent, .Late, .Fails(.Ended), .Fails(.Refused), .Fails(.RateLimited), .Unfit, .Honest
+]
+
+/// What will happen.
+priv struct Truth {
+    /// The heads that the chain will have one after the other, with their state roots.
+    heads: Vec<(albatross_light.block.BlockHash, [u8; 32])>
+    /// The blocks that nothing will replace.
+    final_blocks: Vec<albatross_light.block.BlockHash>
+}
+
+priv fn truth_of(s: Scene) -> Truth fails { std.NotFound } {
+    let ahead = s.clone()
+    let truth = Truth { heads: [], final_blocks: [] }
+    loop {
+        let head = ahead.chain.head()
+        truth.heads.push((head.hash(), head.state_root()))
+        if head.is_macro() {
+            // All blocks from this one back.
+            let at = head.hash()
+            while !truth.final_blocks.contains(at) && ahead.chain.block(at) is .Some(block) {
+                truth.final_blocks.push(at)
+                at = block.parent_hash()
+            }
+        }
+        if ahead.steps.is_empty() { return truth }
+        let _ = play_step(mut ahead)?
+    }
+}
+
+/// What is true for a block about a key: something else for each block.
+priv fn value_of(block: albatross_light.block.BlockHash, key: albatross_light.trie.Key) -> Option<Vec<u8>> {
+    let seed = block.bytes
+    for n in 1u8..=5 {
+        let i = n.to_u64()
+        if key == albatross_light.trie.Key.account(person(n)) {
+            return if seed[i] < 200 { .Some(basic(seed[i].to_u64())) } else { .None }
+        }
+        if key == albatross_light.trie.Key.staker(person(n)) {
+            // The first one stakes with another validator every few blocks.
+            let with = if n == 1 { 3 + seed[31] % 3 } else { 5 }
+            let active = seed[i + 5].to_u64()
+            return if active < 200 { .Some(stake(person(n), active, .Some(person(with)))) } else { .None }
+        }
+        if key == albatross_light.trie.Key.validator(person(n)) {
+            return if n > 2 && seed[i + 10] < 200 { .Some(validator(person(n), seed[i + 10].to_u64())) } else { .None }
+        }
+    }
+    .None
+}
+
+/// What a finding has to say about an address, if it is true for this block.
+priv fn holdings_at(block: albatross_light.block.BlockHash, address: albatross_light.account.Address) -> Holdings
+    fails { albatross_light.block.DecodeError }
+{
+    let holdings = Holdings { address, account: .None, staker: .None, validator: .None, delegate: .None }
+    if value_of(block, albatross_light.trie.Key.account(address)) is .Some(bytes) {
+        holdings.account = .Some(albatross_light.account.Account.decode(bytes)?)
+    }
+    if value_of(block, albatross_light.trie.Key.staker(address)) is .Some(bytes) {
+        let staker = albatross_light.account.Staker.decode(bytes, address)?
+        if staker.delegation is .Some(with) {
+            holdings.delegate = read_validator(value_of(block, albatross_light.trie.Key.validator(with)), with)?
+        }
+        holdings.staker = .Some(staker)
+    }
+    holdings.validator = read_validator(value_of(block, albatross_light.trie.Key.validator(address)), address)?
+    holdings
+}
+
+/// What a node answers that has this head.
+priv fn true_answer(
+    head: (albatross_light.block.BlockHash, [u8; 32]), what: albatross_light.messages.Request,
+) -> albatross_light.messages.Response {
+    match what {
+        .Accounts(keys) => .Accounts { block: head.0, root: head.1, values: [value_of(head.0, key) for key in keys] },
+        _ => .Unknown,
+    }
+}
+
+/// Something that looks like a true answer. By chance it can be one.
+priv fn lie(mut rng: std.rand.Rng, truth: Truth, move answer: albatross_light.messages.Response)
+    -> albatross_light.messages.Response
+{
+    let .Accounts { block, root, values } = move answer else { return .Unknown }
+    let other = truth.heads[rng.below(truth.heads.len())]
+    match rng.below(6) {
+        0 => .Accounts { block: other.0, root, values },
+        1 => .Accounts { block, root: other.1, values },
+        2 => .Accounts { block: made_up_hash(rng.below(1000)), root, values },
+        3 => {
+            let _ = try values.pop()
+            .Accounts { block, root, values }
+        }
+        4 => {
+            values[0] = .Some([9])
+            .Accounts { block, root, values }
+        }
+        _ => .Unknown,
+    }
+}
+
+/// Has a node do what it does.
+priv fn react(mut s: Scene, mut rng: std.rand.Rng, truth: Truth, manners: Vec<Manner>, asked: Asked) {
+    let (peer, request) = (asked.peer, asked.request)
+    // Nodes are up to three blocks behind or two ahead.
+    let at = (truth.heads.len() - 1 - s.steps.len() + rng.below(6)).saturating_sub(3)
+    let head = truth.heads[std.num.min(at, truth.heads.len() - 1)]
+    let answer = true_answer(head, asked.what)
+    let quick = rng.below(2000) * MS
+    match manners[peer - 1] {
+        .Honest => send_later(mut s, quick, .Answer { peer, request, response: answer }),
+        .Lies => {
+            let response = lie(mut rng, truth, answer)
+            send_later(mut s, quick, .Answer { peer, request, response })
+        }
+        .Old => {
+            let old = truth.heads[at.saturating_sub(30)]
+            send_later(mut s, quick, .Answer { peer, request, response: true_answer(old, asked.what) })
+        }
+        .Late => send_later(mut s, 10 * SECOND + quick, .Answer { peer, request, response: answer }),
+        .Fails(failure) => send_later(mut s, quick, .Fail { peer, request, failure }),
+        .Silent | .Unfit => {}
+    }
+}
+
+/// Checks what was told since the last call: that it's true for its block, that the block is on the main chain, and
+/// that it can't be replaced if that is said. If the chain changes its mind all the time, there may be no answer.
+/// Returns the questions.
+priv fn check_findings(
+    mut s: Scene, truth: Truth, questions: Map<u64, Vec<albatross_light.account.Address>>, is_restless: bool,
+) -> Vec<u64> fails { std.NotFound, albatross_light.block.DecodeError } {
+    let told: Vec<u64> = []
+    for (question, finding) in move std.mem.take(mut s.findings) {
+        if finding == .Unanswered(.NoGoodAnswer) && is_restless {
+            told.push(question)
+            continue
+        }
+        // Something else follows.
+        if finding is .Revoked { .. } { continue }
+        let .Accounts { as_of, holdings } = finding else { fail std.NotFound {} }
+        assert s.chain.contains(as_of.hash, false) && truth.heads.any({ head => head.0 == as_of.hash })
+        assert !as_of.is_final || truth.final_blocks.contains(as_of.hash)
+        let .Some(addresses) = questions.get_cloned(question) else { fail std.NotFound {} }
+        assert holdings == [holdings_at(as_of.hash, address)? for address in addresses]
+        told.push(question)
+    }
+    told
+}
+
+test "among all kinds of nodes, only what is true is told, and in the end all of it is final" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let rng = std.rand.seeded(seed)
+        let (name, start) = [("forks", 201u32), ("accounts", 201), ("rebranch_to_macro", 205)][rng.below(3)]
+        let s = scene_at(name, start)?
+        // One of them starts all over again near its end.
+        if s.steps.find_index({ step => step.op == .Reset }) is .Some(i) { s.steps = s.steps[i + 1..].to_vec() }
+        let truth = truth_of(s)?
+        let manners: Vec<Manner> = []
+        for i in 0..2 + rng.below(8) {
+            // The first two nodes are honest and stay.
+            let manner = if i < 2 { Manner.Honest } else { MANNERS[rng.below(MANNERS.len())] }
+            manners.push(manner)
+            let _ = join(mut s, if manner == .Unfit { 0 } else { albatross_light.messages.ACCOUNTS_PROOF })
+        }
+        let questions: Map<u64, Vec<albatross_light.account.Address>> = Map.new()
+        let told: Set<u64> = Set.new()
+        // Sometimes the chain jumps to the next macro block.
+        let jump_at = 202 + rng.below(100).to_u32()
+        while !s.steps.is_empty() {
+            if rng.below(8) == 0 && s.chain.head().block_number() < 230 {
+                let addresses = [person(1 + rng.below(5).to_u8()) for _ in 0..1 + rng.below(3)]
+                questions.insert(ask_about(mut s, addresses), addresses)
+            }
+            if rng.below(30) == 0 && s.peers.len() > 2 {
+                let peer = s.peers[2 + rng.below(s.peers.len() - 2)].id
+                leave_scene(mut s, peer)
+                manners.push(MANNERS[rng.below(MANNERS.len())])
+                let _ = join(mut s, albatross_light.messages.ACCOUNTS_PROOF)
+            }
+            let time = rng.below(2000) * MS
+            pass_with(mut s, time) { mut s, asked => react(mut s, mut rng, truth, manners, asked) }
+            for question in check_findings(mut s, truth, questions, name == "forks")? { let _ = told.insert(question) }
+            // It has done all it wanted to do.
+            s.desk.look(s.chain, s.now, mut s.actions)
+            assert s.actions.is_empty()
+            if s.chain.head().block_number() == jump_at && jump_at < 230 { jump(mut s, 232)? } else { play(mut s)? }
+            for question in check_findings(mut s, truth, questions, name == "forks")? { let _ = told.insert(question) }
+        }
+        pass_with(mut s, 60 * SECOND) { mut s, asked => react(mut s, mut rng, truth, manners, asked) }
+        for question in check_findings(mut s, truth, questions, name == "forks")? { let _ = told.insert(question) }
+        assert told.len() == questions.len()
+        // Those that were told late can be true for the blocks after the last macro block.
+        for q in s.desk.questions {
+            let .Accounts(open) = q.topic else { fail std.NotFound {} }
+            assert open.told is .Some(told) && standing_of(s.chain, told.as_of.hash) != .Final
+        }
+    }
+}

@@ -1,0 +1,839 @@
+/// Payments in made-up chains. All chains begin with block 200. Blocks 232, 264 and so on are macro blocks, and 328 and
+/// 456 end an epoch.
+namespace albatross_light.lookup
+
+priv const FULL: u32 = albatross_light.messages.FULL_BLOCKS
+priv const ONLY_INDEX: u32 = albatross_light.messages.TRANSACTION_INDEX
+
+/// A client that has blocks up to number 205 when it is given a payment that no block after `last` can have. Peer 1 has
+/// blocks and takes transactions.
+priv fn paying_until(last: u32) -> (World, Scene, albatross_light.transaction.Signed)
+    fails { std.NotFound, albatross_light.chain.PushError, albatross_light.transaction.BadTransfer }
+{
+    let signed = sign_until(last)?
+    let (w, s) = new_world(signed.hash)?
+    let head = blocks_after(mut w, head_of(s), 5)?
+    arrive_all(w, mut s, head)?
+    let _ = join(mut s, FULL)
+    s.desk.takes(1, true)
+    let _ = s.desk.pay(signed.clone(), 205)
+    look(mut s)
+    assert told(mut s)? == "sent to 1" && s.asked.is_empty()
+    (w, s, signed)
+}
+
+/// Makes a block after the client's last one, has it come, and has all questions answered.
+priv fn go_on(mut w: World, mut s: Scene, make: Make) fails { std.NotFound, albatross_light.chain.PushError } {
+    let next = block_after(mut w, head_of(s), make)?
+    arrive_all(w, mut s, next)?
+    serve(w, mut s)?
+}
+
+/// The same with plain blocks up to this number.
+priv fn go_on_until(mut w: World, mut s: Scene, number: u32) fails { std.NotFound, albatross_light.chain.PushError } {
+    while s.chain.head().block_number() < number { go_on(mut w, mut s, .Plain)? }
+}
+
+/// Has a block come that takes the place of the one with this number, so that the chain ends there.
+priv fn replace(mut w: World, mut s: Scene, number: u32) fails { std.NotFound, albatross_light.chain.PushError } {
+    let parent = ancestor(w, head_of(s), number - 1)?
+    let skip = block_after(mut w, parent, .Skip)?
+    arrive_all(w, mut s, skip)?
+    assert head_of(s) == skip
+}
+
+test "a payment is searched for in each new block, and told to be in it, and again when that is final" {
+    let (w, s, signed) = paying_until(240)?
+    go_on_until(mut w, mut s, 207)?
+    assert told(mut s)? == ""
+    let paying = block_after(mut w, head_of(s), .Paying(executed(signed, true)?))?
+    arrive_all(w, mut s, paying)?
+    assert open_requests(w, s)? == "body 208" && told(mut s)? == ""
+    serve(w, mut s)?
+    assert told(mut s)? == "in 208 fine"
+    go_on_until(mut w, mut s, 231)?
+    assert told(mut s)? == ""
+    go_on(mut w, mut s, .Plain)?
+    assert told(mut s)? == "final in 208 fine" && s.ended == [1] && s.desk.next() is .None
+}
+
+test "a payment that failed is told to have failed" {
+    let (w, s, signed) = paying_until(240)?
+    go_on(mut w, mut s, .Paying(executed(signed, false)?))?
+    go_on_until(mut w, mut s, 232)?
+    assert told(mut s)? == "in 206 failed, final in 206 failed"
+}
+
+test "a payment is known by its hash, whatever is beside it, and only in the body that was asked for" {
+    let signed = sign_until(240)?
+    let payment = executed(signed, true)?
+    let more = executed(transfer_until(150_001, 240).sign([1; 32])?, false)?
+    let later = executed(sign_until(241)?, false)?
+    let (w, s) = new_world(signed.hash)?
+    let hash = block_after(mut w, head_of(s), .Plain)?
+    let cases: Vec<(Vec<albatross_light.transaction.Executed>, Content)> = [
+        ([more.clone(), payment.clone(), later.clone()], .With(true)), ([payment], .With(true))
+        ([more, later], .Without), ([], .Without)
+    ]
+    for (transactions, content) in cases {
+        let answer: albatross_light.messages.Response = .Body {
+            block: made(w, hash)?.block.clone()
+            body: albatross_light.transaction.MicroBody { transactions: transactions.clone() }
+        }
+        assert search_body(answer, hash, signed.hash) == .Some(content)
+        assert search_body(answer, made_up_hash(1), signed.hash) is .None
+    }
+    assert search_body(.Unknown, hash, signed.hash) is .None
+}
+
+test "a payment is found in the body of a recorded block" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("sending.json")?
+        let c = std.json.Cursor.new(raw).field("blocks")?.index(0)?
+        let hash = albatross_light.block.BlockHash {
+            bytes: albatross_light.testkit.unhex_32(c.field("hash")?.as_str()?)?
+        }
+        let bytes = std.enc.hex_decode_vec(c.field("response")?.as_str()?)?
+        let answer = albatross_light.messages.Response.decode(bytes, .Body(hash))?
+        let results: Vec<bool> = []
+        let rows = c.field("transactions")?
+        while rows.next_elem()? is .Some(row) {
+            let wanted = albatross_light.transaction.TransactionHash.parse(row.field("hash")?.as_str()?)?
+            results.push(row.field("ok")?.as_bool()?)
+            assert search_body(answer, hash, wanted) == .Some(.With(results[results.len() - 1]))
+        }
+        assert results.contains(true) && results.contains(false)
+        assert search_body(answer, hash, sign_until(240)?.hash) == .Some(.Without)
+    }
+}
+
+test "every node that takes transactions is handed the payment, and again as long as it isn't in the chain" {
+    let (_, s, signed) = paying_until(240)?
+    let _ = join(mut s, 0)
+    pass(mut s, 10 * SECOND)
+    s.desk.takes(2, true)
+    look(mut s)
+    assert told(mut s)? == "sent to 2" && s.handed.len() == 2
+    pass(mut s, 55 * SECOND - 1)
+    assert s.handed.len() == 2
+    pass(mut s, 1)
+    assert [h.peer for h in s.handed] == [1, 2, 1]
+    pass(mut s, 10 * SECOND)
+    assert [h.peer for h in s.handed] == [1, 2, 1, 2] && told(mut s)? == ""
+    for h in s.handed { assert h.bytes == signed.bytes && h.question == 1 }
+}
+
+test "a node that the payment can't be sent to doesn't count until it has got it" {
+    let signed = sign_until(240)?
+    let (_, s) = new_world(signed.hash)?
+    let _ = join(mut s, FULL)
+    s.desk.takes(1, true)
+    s.full = [1]
+    let _ = s.desk.pay(signed, 200)
+    look(mut s)
+    pass(mut s, 3 * SECOND)
+    assert told(mut s)? == "" && s.handed.is_empty()
+    s.full = []
+    pass(mut s, SECOND)
+    assert told(mut s)? == "sent to 1" && s.handed.len() == 1
+}
+
+test "a payment isn't handed out while it is in a block, but again if the block is replaced" {
+    let (w, s, signed) = paying_until(240)?
+    go_on(mut w, mut s, .Paying(executed(signed, true)?))?
+    assert told(mut s)? == "in 206 fine"
+    let _ = join(mut s, 0)
+    s.desk.takes(2, true)
+    look(mut s)
+    pass(mut s, 100 * SECOND)
+    assert s.handed.len() == 1 && told(mut s)? == ""
+    replace(mut w, mut s, 206)?
+    assert s.handed.len() == 3 && told(mut s)? == "no longer in 206, sent to 2"
+    go_on_until(mut w, mut s, 208)?
+    go_on(mut w, mut s, .Paying(executed(signed, true)?))?
+    assert told(mut s)? == "in 209 fine"
+    go_on_until(mut w, mut s, 232)?
+    assert told(mut s)? == "final in 209 fine"
+}
+
+test "a payment is only handed out if the next block can have it" {
+    let (w, s, _) = paying_until(208)?
+    go_on_until(mut w, mut s, 207)?
+    let _ = join(mut s, 0)
+    s.desk.takes(2, true)
+    look(mut s)
+    assert told(mut s)? == "sent to 2"
+    go_on(mut w, mut s, .Plain)?
+    let _ = join(mut s, 0)
+    s.desk.takes(3, true)
+    look(mut s)
+    pass(mut s, 100 * SECOND)
+    assert told(mut s)? == "" && s.handed.len() == 2
+
+    // This one can't be in a block before 210.
+    let early = transfer_until(1, 240)
+    early.validity_start = 242
+    let signed = early.sign([1; 32])?
+    let (v, t) = new_world(signed.hash)?
+    let _ = join(mut t, FULL)
+    t.desk.takes(1, true)
+    let _ = t.desk.pay(signed, 200)
+    look(mut t)
+    go_on_until(mut v, mut t, 208)?
+    assert told(mut t)? == ""
+    go_on(mut v, mut t, .Plain)?
+    assert told(mut t)? == "sent to 1"
+}
+
+test "if another block with the same number has the payment too, only that counts" {
+    let (w, s, signed) = paying_until(240)?
+    let start = head_of(s)
+    go_on(mut w, mut s, .Paying(executed(signed, true)?))?
+    let other = block_after(mut w, start, .Paying(executed(signed, false)?))?
+    let next = block_after(mut w, other, .Plain)?
+    arrive_all(w, mut s, next)?
+    assert head_of(s) == next && open_requests(w, s)? == "bodies 206 to 207"
+    assert told(mut s)? == "in 206 fine, no longer in 206"
+    serve(w, mut s)?
+    assert told(mut s)? == "in 206 failed"
+}
+
+test "a block that is on the main chain again isn't asked for again" {
+    let (w, s, signed) = paying_until(240)?
+    let start = head_of(s)
+    go_on(mut w, mut s, .Paying(executed(signed, true)?))?
+    let first = head_of(s)
+    let second = blocks_after(mut w, start, 2)?
+    arrive_all(w, mut s, second)?
+    serve(w, mut s)?
+    let _ = told(mut s)?
+    let third = blocks_after(mut w, first, 2)?
+    arrive_all(w, mut s, third)?
+    assert open_requests(w, s)? == "bodies 207 to 208" && told(mut s)? == "in 206 fine"
+    // The others aren't of interest any more.
+    replace(mut w, mut s, 207)?
+    assert open_requests(w, s)? == "" && told(mut s)? == ""
+}
+
+test "if the chain changes to a block that is known to have the payment, only the new place is told" {
+    let (w, s, signed) = paying_until(240)?
+    let start = head_of(s)
+    let paying = executed(signed, true)?
+    let failing = executed(signed, false)?
+    // Three branches: it's in 206, it has failed there, and it's in 207.
+    let first = block_after(mut w, start, .Paying(paying.clone()))?
+    let second = block_after(mut w, start, .Paying(failing))?
+    let before = block_after(mut w, start, .Plain)?
+    let third = block_after(mut w, before, .Paying(paying))?
+    let ends = [first, second, third]
+    for (i, words) in [
+        (0u64, "in 206 fine"), (1, "no longer in 206, in 206 failed"), (2, "no longer in 206, in 207 fine")
+        (0, "in 206 fine"), (1, "in 206 failed"), (2, "in 207 fine"), (1, "in 206 failed"), (0, "in 206 fine")
+    ] {
+        // Each time, the branch gets longer than the others.
+        let count = s.chain.head().block_number() + 1 - made(w, ends[i])?.block.block_number()
+        ends[i] = blocks_after(mut w, ends[i], count.to_u64())?
+        let missing: Vec<albatross_light.block.BlockHash> = []
+        let at = ends[i]
+        while !s.chain.contains(at, true) {
+            missing.push(at)
+            at = made(w, at)?.block.parent_hash()
+        }
+        missing.reverse()
+        for next in missing { arrive(w, mut s, next)? }
+        look(mut s)
+        serve(w, mut s)?
+        assert head_of(s) == ends[i] && told(mut s)? == words
+    }
+}
+
+test "a block that has the payment and is replaced is told so, even if blocks before it are missing" {
+    let (w, s, signed) = paying_until(300)?
+    let tip = blocks_after(mut w, head_of(s), 60)?
+    jump_to(w, mut s, tip, 264)?
+    let next = blocks_after(mut w, head_of(s), 1)?
+    arrive_all(w, mut s, block_after(mut w, next, .Paying(executed(signed, true)?))?)?
+    assert open_requests(w, s)? == "back from 263, bodies 265 to 266"
+    for _ in 0..2 {
+        let i = s.asked.find_index({ a => a.what is .Body(_) }) ?? 0
+        let a = s.asked[i].clone()
+        let answer = honest_answer(w, tip, a.what)?
+        deliver_mail(mut s, .Answer { peer: a.peer, request: a.request, response: answer })
+    }
+    assert told(mut s)? == "in 266 fine"
+    replace(mut w, mut s, 266)?
+    assert told(mut s)? == "no longer in 266" && open_requests(w, s)? == "back from 263"
+}
+
+test "blocks that were there when the payment was signed aren't searched, but those that take their place are" {
+    let (w, s, signed) = paying_until(240)?
+    replace(mut w, mut s, 204)?
+    assert s.asked.is_empty()
+    let next = block_after(mut w, head_of(s), .Paying(executed(signed, true)?))?
+    arrive_all(w, mut s, next)?
+    assert open_requests(w, s)? == "body 205"
+    serve(w, mut s)?
+    assert told(mut s)? == "in 205 fine"
+    go_on_until(mut w, mut s, 232)?
+    assert told(mut s)? == "final in 205 fine"
+}
+
+test "blocks that have come since the payment was signed are searched" {
+    let signed = sign_until(240)?
+    let (w, s) = new_world(signed.hash)?
+    let head = blocks_after(mut w, head_of(s), 5)?
+    let macro_block = blocks_after(mut w, head, 27)?
+    let _ = join(mut s, FULL)
+    let behind = s.clone()
+    arrive_all(w, mut s, head)?
+    let _ = s.desk.pay(signed.clone(), 203)
+    look(mut s)
+    assert open_requests(w, s)? == "bodies 204 to 205"
+    // In this case they are final already.
+    arrive_all(w, mut behind, macro_block)?
+    let _ = behind.desk.pay(signed, 226)
+    look(mut behind)
+    assert open_requests(w, behind)? == "bodies 227 to 231"
+}
+
+test "a payment has expired once the last block that can have it is final and all before it were searched" {
+    let (w, s, _) = paying_until(215)?
+    go_on_until(mut w, mut s, 215)?
+    // Later blocks aren't asked for.
+    let next = blocks_after(mut w, head_of(s), 16)?
+    arrive_all(w, mut s, next)?
+    assert s.asked.is_empty() && told(mut s)? == ""
+    let last = block_after(mut w, next, .Plain)?
+    arrive_all(w, mut s, last)?
+    assert told(mut s)? == "expired after 215" && s.ended == [1] && s.desk.next() is .None
+}
+
+test "the last block that can have the payment can be a macro block, or one that is there already" {
+    let (w, s, _) = paying_until(232)?
+    go_on_until(mut w, mut s, 231)?
+    assert told(mut s)? == ""
+    go_on(mut w, mut s, .Plain)?
+    assert told(mut s)? == "expired after 232"
+
+    let signed = sign_until(203)?
+    let (v, t) = new_world(signed.hash)?
+    let head = blocks_after(mut v, head_of(t), 5)?
+    arrive_all(v, mut t, head)?
+    let _ = join(mut t, FULL)
+    t.desk.takes(1, true)
+    let _ = t.desk.pay(signed, 205)
+    look(mut t)
+    go_on_until(mut v, mut t, 231)?
+    assert told(mut t)? == "" && t.handed.is_empty()
+    go_on(mut v, mut t, .Plain)?
+    assert told(mut t)? == "expired after 203"
+}
+
+test "the last block that can have the payment is searched too, even if it's the first of a batch" {
+    let (w, s, _) = paying_until(233)?
+    go_on_until(mut w, mut s, 232)?
+    let last = block_after(mut w, head_of(s), .Plain)?
+    let end = blocks_after(mut w, last, 31)?
+    arrive_all(w, mut s, end)?
+    assert open_requests(w, s)? == "body 233" && told(mut s)? == ""
+    serve(w, mut s)?
+    assert told(mut s)? == "expired after 233"
+}
+
+test "as long as the body of a block is missing, a payment hasn't expired" {
+    let (w, s, signed) = paying_until(215)?
+    let paying = block_after(mut w, head_of(s), .Paying(executed(signed, true)?))?
+    arrive_all(w, mut s, paying)?
+    let last = blocks_after(mut w, paying, 26)?
+    arrive_all(w, mut s, last)?
+    serve_but(w, mut s, 206)?
+    assert open_requests(w, s)? == "body 206" && told(mut s)? == ""
+    serve(w, mut s)?
+    assert told(mut s)? == "final in 206 fine"
+}
+
+test "blocks without transactions, skip blocks and macro blocks aren't asked for" {
+    let (w, s, _) = paying_until(240)?
+    for make in [Make.Empty, .Skip, .Empty] {
+        let next = block_after(mut w, head_of(s), make)?
+        arrive_all(w, mut s, next)?
+        assert s.asked.is_empty()
+    }
+    go_on_until(mut w, mut s, 231)?
+    let next = block_after(mut w, head_of(s), .Plain)?
+    arrive_all(w, mut s, next)?
+    assert s.asked.is_empty() && s.desk.questions[0].topic is .Payment(q) && q.trail.floor == 232
+}
+
+test "blocks that the chain has jumped over are fetched, a batch at a time, and searched" {
+    let (w, s, signed) = paying_until(270)?
+    let before = blocks_after(mut w, head_of(s), 3)?
+    let paying = block_after(mut w, before, .Paying(executed(signed, true)?))?
+    let tip = blocks_after(mut w, paying, 87)?
+    for (is_paid, end) in [(true, "final in 209 fine"), (false, "expired after 270")] {
+        let own = s.clone()
+        let last = if is_paid { tip } else { blocks_after(mut w, before, 88)? }
+        jump_to(w, mut own, last, 296)?
+        assert open_requests(w, own)? == "back from 295" && own.desk.lacks() == ONLY_INDEX
+        answer_one(w, mut own, 1)?
+        // Blocks after 270 don't matter. Block 264 is a macro block.
+        assert open_requests(w, own)? == "bodies 265 to 270, back from 263"
+        serve_but(w, mut own, 268)?
+        assert open_requests(w, own)? == (if is_paid { "" } else { "body 268" })
+        pass_served(w, mut own, 20 * SECOND)
+        assert told(mut own)? == end
+    }
+}
+
+test "blocks can be missing while others can still get the payment" {
+    let (w, s, signed) = paying_until(250)?
+    go_on_until(mut w, mut s, 208)?
+    let start = head_of(s)
+    go_on(mut w, mut s, .Paying(executed(signed, true)?))?
+    let _ = told(mut s)?
+    let same = blocks_after(mut w, head_of(s), 23)?
+    let other = blocks_after(mut w, start, 24)?
+    for (tip, end) in [(same, "final in 209 fine"), (other, "no longer in 209")] {
+        let own = s.clone()
+        jump_to(w, mut own, tip, 232)?
+        // Nobody knows yet, so nothing is told, and nobody is handed the payment.
+        assert open_requests(w, own)? == "back from 231" && told(mut own)? == ""
+        let _ = join(mut own, 0)
+        own.desk.takes(2, true)
+        look(mut own)
+        pass(mut own, 2 * SECOND)
+        assert own.handed.len() == 1
+        answer_one(w, mut own, 1)?
+        assert told(mut own)?.starts_with(end) && own.handed.len() == (if tip == same { 1 } else { 2 })
+        if tip == same { continue }
+        // Block 209 has been replaced along with all others after it.
+        assert open_requests(w, own)? == "bodies 209 to 224"
+        serve(w, mut own)?
+        go_on(mut w, mut own, .Paying(executed(signed, true)?))?
+        assert told(mut own)? == "in 233 fine"
+    }
+}
+
+test "if the block that has the payment may have been replaced by one that is missing, nothing is told yet" {
+    let (w, s, signed) = paying_until(250)?
+    go_on_until(mut w, mut s, 230)?
+    let start = head_of(s)
+    go_on(mut w, mut s, .Paying(executed(signed, true)?))?
+    assert told(mut s)? == "in 231 fine"
+    let tip = block_after(mut w, block_after(mut w, start, .Paying(executed(signed, true)?))?, .Plain)?
+    jump_to(w, mut s, tip, 232)?
+    assert open_requests(w, s)? == "back from 231" && told(mut s)? == ""
+    let _ = join(mut s, 0)
+    s.desk.takes(2, true)
+    look(mut s)
+    assert s.handed.len() == 1
+    answer_one(w, mut s, 1)?
+    assert told(mut s)? == "no longer in 231, sent to 2"
+    serve(w, mut s)?
+    assert told(mut s)? == "final in 231 fine"
+}
+
+test "of two gaps, the higher one is filled first, and what was replaced since is dropped" {
+    let (w, s, _) = paying_until(300)?
+    let tip = blocks_after(mut w, head_of(s), 59)?
+    jump_to(w, mut s, tip, 232)?
+    // While somebody is asked for that, the chain jumps once more.
+    jump_to(w, mut s, tip, 264)?
+    assert open_requests(w, s)? == "back from 263"
+    answer_one(w, mut s, 1)?
+    // Block 232 is known.
+    assert open_requests(w, s)? == "bodies 233 to 248, back from 231"
+    pass_served(w, mut s, 10 * SECOND)
+    assert s.asked.is_empty() && s.desk.questions[0].topic is .Payment(q) && q.trail.floor == 264
+}
+
+test "after a long interruption, the way back begins at the first macro block that was seen after the last block" {
+    let (w, s, _) = paying_until(300)?
+    let tip = blocks_after(mut w, head_of(s), 283)?
+    for number in [328u32, 456, 488] { jump_to(w, mut s, tip, number)? }
+    assert open_requests(w, s)? == "back from 327"
+    let requests: u64 = 0
+    while s.asked.find_index({ a => a.what is .MissingBlocks { .. } }) is .Some(i) {
+        let a = s.asked[i].clone()
+        let answer = honest_answer(w, tip, a.what)?
+        deliver_mail(mut s, .Answer { peer: 1, request: a.request, response: answer })
+        requests += 1
+    }
+    assert requests == 4
+    pass_served(w, mut s, 30 * SECOND)
+    assert told(mut s)? == "expired after 300"
+}
+
+test "if the desk hasn't seen all blocks before the chain forgets them, they are fetched like those of a gap" {
+    let (w, s, signed) = paying_until(240)?
+    let paying = block_after(mut w, head_of(s), .Paying(executed(signed, true)?))?
+    let tip = blocks_after(mut w, paying, 70)?
+    for number in 206u32..=276 { arrive(w, mut s, ancestor(w, tip, number)?)? }
+    look(mut s)
+    assert s.chain.block_at(231) is .None && open_requests(w, s)? == "bodies 233 to 240, back from 231"
+    serve(w, mut s)?
+    assert told(mut s)? == "final in 206 fine"
+}
+
+/// The block with another justification: it says that it's a skip block. Its hash is the same.
+priv fn posing_as_skip(w: World, block: albatross_light.block.Block) -> albatross_light.block.Block
+    fails { std.NotFound }
+{
+    let .Micro(b) = block else { fail std.NotFound {} }
+    let signers = w.genesis.header().next_batch_initial_punished_set.clone()
+    let votes = albatross_light.block.MultiSignature { signature: [0; 95], signers }
+    .Micro(albatross_light.block.MicroBlock.new(b.header().to_owned(), .Some(.Skip(votes))))
+}
+
+test "headers for a gap have to lead from its end to the last macro block before it, or to a block that is known" {
+    let (w, s) = new_world(sign_until(300)?.hash)?
+    let start = head_of(s)
+    let tip = blocks_after(mut w, start, 70)?
+    let blocks: Vec<albatross_light.block.Block> = []
+    for number in 232u32..=250 { blocks.push(made(w, ancestor(w, tip, number)?)?.block.clone()) }
+    let gap = Place { number: 250, hash: ancestor(w, tip, 250)? }
+    let policy = w.policy
+
+    let headers = read_headers(.MissingBlocks(blocks.clone()), gap, 200, policy) ?? []
+    assert [h.at.number for h in headers] == [250 - n for n in 0u32..=18]
+    assert [h.at.number for h in headers if h.is_empty] == [232]
+    // Nothing up to 240 is of interest.
+    assert (read_headers(.MissingBlocks(blocks.clone()), gap, 240, policy) ?? []).len() == 10
+    assert (read_headers(.MissingBlocks(blocks[9..].to_vec()), gap, 240, policy) ?? []).len() == 10
+    assert read_headers(.MissingBlocks(blocks[10..].to_vec()), gap, 240, policy) is .None
+    // A macro block at the end of the gap is an answer on its own.
+    let macro_gap = Place { number: 232, hash: ancestor(w, tip, 232)? }
+    assert (read_headers(.MissingBlocks(blocks[..1].to_vec()), macro_gap, 200, policy) ?? []).len() == 1
+
+    let other = blocks_after(mut w, start, 50)?
+    let swapped = blocks.clone()
+    swapped[7] = made(w, ancestor(w, other, 239)?)?.block.clone()
+    let upside_down = blocks.clone()
+    upside_down.reverse()
+    let extended = blocks.clone()
+    extended.push(made(w, ancestor(w, tip, 251)?)?.block.clone())
+    let without_one = blocks.clone()
+    let _ = without_one.try_remove(8)
+    for bad in [swapped, upside_down, extended, without_one, blocks[1..].to_vec(), blocks[..18].to_vec(), []] {
+        assert read_headers(.MissingBlocks(bad.clone()), gap, 200, policy) is .None
+    }
+    assert read_headers(.Unknown, gap, 200, policy) is .None
+    // The number has to be right too.
+    let odd = Place { number: 249, hash: gap.hash }
+    assert read_headers(.MissingBlocks(blocks.clone()), odd, 200, policy) is .None
+}
+
+test "nobody is believed that a block of a gap is a skip block" {
+    let (w, s, signed) = paying_until(240)?
+    let paying = block_after(mut w, head_of(s), .Paying(executed(signed, true)?))?
+    let tip = blocks_after(mut w, paying, 58)?
+    jump_to(w, mut s, tip, 264)?
+    let answers: u64 = 0
+    while s.asked.find_index({ a => a.what is .MissingBlocks { .. } }) is .Some(i) {
+        let a = s.asked[i].clone()
+        let .MissingBlocks(blocks) = honest_answer(w, tip, a.what)? else { fail std.NotFound {} }
+        for n in 0..blocks.len() {
+            if !blocks[n].is_macro() { blocks[n] = posing_as_skip(w, blocks[n])? }
+        }
+        deliver_mail(mut s, .Answer { peer: 1, request: a.request, response: .MissingBlocks(blocks) })
+        answers += 1
+    }
+    assert answers == 2
+    pass_served(w, mut s, 10 * SECOND)
+    assert told(mut s)? == "final in 206 fine"
+}
+
+test "after a wrong answer for a body or for headers, another node is asked" {
+    let (w, s, signed) = paying_until(240)?
+    let _ = join(mut s, FULL)
+    let start = head_of(s)
+    let next = block_after(mut w, start, .Plain)?
+    let other = block_after(mut w, start, .Paying(executed(signed, true)?))?
+    arrive_all(w, mut s, next)?
+    reply(mut s, asked_of(s, 1)?.peer, body_of(w, other)?)?
+    assert asked_of(s, 2)?.what == .Body(next) && s.asked.len() == 1
+    refuse(mut s, 2, .Garbled)?
+    pass(mut s, 2 * SECOND)
+    serve(w, mut s)?
+    assert s.asked.is_empty() && told(mut s)? == ""
+
+    jump_to(w, mut s, blocks_after(mut w, next, 26)?, 232)?
+    let first = s.asked[0].peer
+    reply(mut s, first, .MissingBlocks([]))?
+    assert open_requests(w, s)? == "back from 231" && s.asked[0].peer != first
+    serve(w, mut s)?
+    assert s.desk.questions[0].topic is .Payment(q) && q.trail.floor == 232
+}
+
+/// The peers that would be asked before others because their last answers were good.
+priv fn proven(s: Scene) -> Vec<u64> { [p.id for p in s.desk.courier.peers if p.is_proven] }
+
+test "nodes that have given good bodies, headers or proofs are asked before others" {
+    let (w, s, signed) = paying_until(215)?
+    let _ = join(mut s, FULL)
+    go_on(mut w, mut s, .Plain)?
+    assert proven(s) == [1]
+    leave_scene(mut s, 1)
+    go_on(mut w, mut s, .Paying(executed(signed, true)?))?
+    assert proven(s) == [2]
+    leave_scene(mut s, 2)
+    let _ = join(mut s, FULL)
+    let _ = join(mut s, ONLY_INDEX)
+    let tip = blocks_after(mut w, head_of(s), 57)?
+    jump_to(w, mut s, tip, 264)?
+    assert open_requests(w, s)? == "back from 263, proof" && proven(s).is_empty()
+    let unproven = s.clone()
+    answer_one(w, mut s, 3)?
+    assert proven(s) == [3]
+    answer_one(w, mut unproven, 4)?
+    assert proven(unproven) == [4] && told(mut unproven)?.ends_with("final in 207 fine")
+}
+
+test "no more than 16 bodies are asked for at once, but those that nobody has don't hold up the others" {
+    let (w, s, _) = paying_until(240)?
+    let tip = blocks_after(mut w, head_of(s), 27)?
+    // The other node never answers.
+    for number in 206u32..=231 { arrive(w, mut s, ancestor(w, tip, number)?)? }
+    look(mut s)
+    assert open_requests(w, s)? == "bodies 206 to 221"
+    pass(mut s, 10 * SECOND - 1)
+    assert open_requests(w, s)? == "bodies 206 to 221"
+    answer_one(w, mut s, 1)?
+    assert open_requests(w, s)? == "bodies 207 to 222"
+    pass(mut s, 1)
+    // The first ones have had ten seconds. In a moment, they are asked for again.
+    assert open_requests(w, s)?.ends_with("bodies 222 to 231")
+}
+
+test "the time of bodies that nobody has ends even if they aren't asked for at that moment" {
+    let (w, s, _) = paying_until(240)?
+    let tip = blocks_after(mut w, head_of(s), 27)?
+    for number in 206u32..=231 { arrive(w, mut s, ancestor(w, tip, number)?)? }
+    look(mut s)
+    // They are asked for after 0 and 5 seconds, and then after 12.
+    pass_with(mut s, 10 * SECOND - 1) { mut s, asked =>
+        send_later(mut s, 3 * SECOND - 1, .Fail { peer: asked.peer, request: asked.request, failure: .Garbled })
+    }
+    assert open_requests(w, s)? == ""
+    pass(mut s, 1)
+    assert open_requests(w, s)?.starts_with("bodies 222 to")
+}
+
+/// Lets time pass, while all peers say that they don't have what they are asked for.
+priv fn pass_unserved(mut s: Scene, time: u64) {
+    pass_with(mut s, time) { mut s, asked =>
+        send_later(mut s, SECOND, .Answer { peer: asked.peer, request: asked.request, response: .Unknown })
+    }
+}
+
+/// A client for which the last block that can have the payment, 215, has just become final. But no node has the body of
+/// block 210. Peer 2 is one that has proofs, and no blocks.
+priv fn without_a_body(is_paid: bool) -> (World, Scene)
+    fails {
+        std.NotFound, albatross_light.chain.PushError, albatross_light.transaction.BadTransfer
+        albatross_light.block.DecodeError
+    }
+{
+    let (w, s, signed) = paying_until(215)?
+    let _ = join(mut s, ONLY_INDEX)
+    let before = blocks_after(mut w, head_of(s), 4)?
+    let at = block_after(mut w, before, if is_paid { .Paying(executed(signed, true)?) } else { .Plain })?
+    let last = blocks_after(mut w, at, 22)?
+    arrive_all(w, mut s, last)?
+    serve_but(w, mut s, 210)?
+    s.log = []
+    (w, s)
+}
+
+test "if a block can't be had, a proof is asked for after a minute, and half a minute later nobody knows" {
+    let (_, s) = without_a_body(true)?
+    pass_unserved(mut s, 60 * SECOND - 1)
+    assert s.log.contains("ask 1: body") && !s.log.contains("ask 2: 1 proofs")
+    pass_unserved(mut s, 1)
+    assert s.log.contains("ask 2: 1 proofs")
+    pass_unserved(mut s, 30 * SECOND - 1)
+    assert told(mut s)? == ""
+    pass_unserved(mut s, 1)
+    assert told(mut s)? == "unknown up to 215 because of 210" && s.ended == [1] && s.asked.is_empty()
+}
+
+test "blocks that are older than the payment aren't said to be missing, unless others have taken their place" {
+    let (w, s, signed) = paying_until(240)?
+    go_on_until(mut w, mut s, 207)?
+    let tip = blocks_after(mut w, head_of(s), 60)?
+    jump_to(w, mut s, tip, 264)?
+    pass_unserved(mut s, 100 * SECOND)
+    assert told(mut s)? == "unknown up to 240 because of 206"
+
+    let q = new_payment_question(signed, 205)
+    // Blocks up to `floor` don't have it. No block is missing after `gap`, or only a body if that is 0.
+    for (floor, gap, missing) in [
+        (200u32, 239u32, 206u32), (204, 206, 206), (232, 239, 233), (200, 205, 201), (203, 0, 204)
+    ] {
+        q.trail.floor = floor
+        let way = Way { steps: [], gap: .None }
+        if gap > 0 { way.gap = .Some(Place { number: gap, hash: made_up_hash(1) }) }
+        assert first_missing(q, way) == missing
+    }
+}
+
+test "a proof that leads to a macro block of the chain does instead of a missing block" {
+    let (w, s) = without_a_body(true)?
+    pass_unserved(mut s, 59 * SECOND)
+    pass(mut s, SECOND)
+    let proof = asked_of(s, 2)?
+    assert proof.what is .Transactions { .. }
+    answer_one(w, mut s, 2)?
+    assert told(mut s)? == "final in 210 fine"
+}
+
+test "a proof says whether the payment has failed, and in which block it is" {
+    let (w, s, signed) = paying_until(270)?
+    let _ = join(mut s, ONLY_INDEX)
+    let at = block_after(mut w, blocks_after(mut w, head_of(s), 3)?, .Paying(executed(signed, false)?))?
+    let tip = blocks_after(mut w, at, 87)?
+    jump_to(w, mut s, tip, 296)?
+    // Headers are missing, so it is asked for at once.
+    assert open_requests(w, s)? == "back from 295, proof"
+    answer_one(w, mut s, 2)?
+    assert told(mut s)? == "final in 209 failed" && s.ended == [1] && s.asked.is_empty()
+}
+
+test "a proof can lead to any macro block that the chain has had as its last one" {
+    let (w, s, signed) = paying_until(300)?
+    let _ = join(mut s, ONLY_INDEX)
+    let at = block_after(mut w, head_of(s), .Paying(executed(signed, true)?))?
+    let tip = blocks_after(mut w, at, 290)?
+    for number in [328u32, 456, 488] { jump_to(w, mut s, tip, number)? }
+    let answer = honest_answer(w, tip, asked_of(s, 2)?.what)?
+    assert answer is .Transactions { block, .. } && block.block_number() == 328
+    reply(mut s, 2, answer)?
+    assert told(mut s)? == "final in 206 fine"
+}
+
+test "a proof doesn't count if it is about something else, or if its block isn't final" {
+    let (w, s) = without_a_body(true)?
+    let tip = head_of(s)
+    pass_unserved(mut s, 59 * SECOND)
+    pass(mut s, SECOND)
+    let ahead = blocks_after(mut w, tip, 32)?
+    let beside = blocks_after(mut w, ancestor(w, tip, 210)?, 22)?
+    let .Transactions { entries, .. } = proof_of(w, tip)? else { fail std.NotFound {} }
+    let another = entries[0].clone()
+    another.what = .Transaction(executed(sign_until(216)?, true)?)
+    let block = made(w, tip)?.block
+    // If the answer is no good, another node is asked at once.
+    let _ = join(mut s, ONLY_INDEX)
+    for answer in [
+        albatross_light.messages.Response.Unknown, .Transactions { block: block.clone(), entries: [] }
+        .Transactions { block: block.clone(), entries: [another] }
+        // This macro block isn't ours.
+        proof_of(w, beside)?
+        // These are ours, but nothing shows it any more.
+        proof_of(w, ancestor(w, tip, 211)?)?
+    ] {
+        let own = s.clone()
+        reply(mut own, 2, answer.clone())?
+        assert !own.asked.any({ a => a.peer == 2 }) && asked_of(own, 3)?.what is .Transactions { .. }
+        assert own.desk.questions[0].topic is .Payment(q) && q.proofs.is_empty() && told(mut own)? == ""
+    }
+    // The node can be ahead. Then the answer waits for the block.
+    let early = proof_of(w, ahead)?
+    reply(mut s, 2, early)?
+    assert told(mut s)? == "" && !s.asked.any({ a => a.peer == 3 })
+    pass(mut s, 9 * SECOND)
+    let late = s.clone()
+    arrive_all(w, mut s, ahead)?
+    assert told(mut s)? == "final in 210 fine"
+    // But not for longer than ten seconds.
+    pass(mut late, SECOND)
+    arrive_all(w, mut late, ahead)?
+    assert told(mut late)? == ""
+}
+
+test "the minute begins when the last block that can have the payment is final" {
+    let (w, s, _) = paying_until(215)?
+    let _ = join(mut s, ONLY_INDEX)
+    // In all this time, there is nothing to learn.
+    pass(mut s, 500 * SECOND)
+    let tip = blocks_after(mut w, head_of(s), 27)?
+    arrive_all(w, mut s, tip)?
+    pass_unserved(mut s, 60 * SECOND - 1)
+    assert !s.log.contains("ask 2: 1 proofs")
+    pass_unserved(mut s, 1)
+    assert s.log.contains("ask 2: 1 proofs") && told(mut s)? == ""
+}
+
+test "the time in which nobody is connected, or in which this computer sleeps, doesn't count" {
+    let (w, s) = without_a_body(false)?
+    // Of this, only the time until the desk wanted to be called counts, which is ten seconds at most.
+    s.now += 5000 * SECOND
+    look(mut s)
+    pass_unserved(mut s, 40 * SECOND)
+    leave_scene(mut s, 1)
+    leave_scene(mut s, 2)
+    pass(mut s, 5000 * SECOND)
+    assert told(mut s)? == ""
+    let _ = join(mut s, FULL | ONLY_INDEX)
+    pass_unserved(mut s, 9 * SECOND)
+    assert !s.log.contains("ask 2: 1 proofs") && !s.log.contains("ask 3: 1 proofs")
+    pass_unserved(mut s, 11 * SECOND)
+    assert s.log.contains("ask 3: 1 proofs")
+    // The body can still come.
+    pass_served(w, mut s, 10 * SECOND)
+    assert told(mut s)? == "expired after 215"
+}
+
+test "as long as new blocks come in, nobody gives up" {
+    let (w, s, _) = paying_until(240)?
+    let tip = blocks_after(mut w, head_of(s), 59)?
+    jump_to(w, mut s, tip, 264)?
+    // Two times headers, and then some bodies, each after 50 seconds.
+    let answers: u64 = 0
+    while answers < 8 {
+        pass_unserved(mut s, 50 * SECOND)
+        while s.asked.is_empty() { pass(mut s, SECOND) }
+        let next = s.asked.find_index({ a => a.what is .Body(_) == (answers >= 2) })
+        let .Some(i) = next else { fail std.NotFound {} }
+        let a = s.asked[i].clone()
+        let answer = honest_answer(w, tip, a.what)?
+        deliver_mail(mut s, .Answer { peer: a.peer, request: a.request, response: answer })
+        answers += 1
+        assert told(mut s)? == ""
+    }
+    pass_unserved(mut s, 60 * SECOND)
+    assert told(mut s)?.starts_with("unknown up to 240")
+}
+
+test "closing a payment ends all that is done for it" {
+    let (w, s, _) = paying_until(240)?
+    let tip = blocks_after(mut w, head_of(s), 60)?
+    jump_to(w, mut s, tip, 264)?
+    answer_one(w, mut s, 1)?
+    assert s.asked.len() > 1
+    assert s.desk.close(1, mut s.actions) && !s.desk.close(1, mut s.actions)
+    s.ended.push(1)
+    s.log = []
+    act(mut s)
+    assert s.asked.is_empty() && s.desk.courier.errands.is_empty() && s.desk.courier.publications.is_empty()
+    look(mut s)
+    pass(mut s, 100 * SECOND)
+    assert s.handed.len() == 1 && told(mut s)? == ""
+}
+
+test "two payments at the same time are told apart" {
+    let (w, s, signed) = paying_until(240)?
+    let other = transfer_until(1, 215).sign([1; 32])?
+    let _ = s.desk.pay(other.clone(), 205)
+    look(mut s)
+    assert [(h.question, h.bytes == other.bytes) for h in s.handed] == [(1, false), (2, true)]
+    s.log = []
+    go_on(mut w, mut s, .Paying(executed(signed, true)?))?
+    go_on_until(mut w, mut s, 232)?
+    let told_lines = [line.clone() for line in s.log if line.starts_with("tell")]
+    assert told_lines == [
+        "tell 1: PaymentState.Included { number: 206, succeeded: true }"
+        "tell 1: PaymentState.Final { number: 206, succeeded: true }", "tell 2: PaymentState.Expired { last: 215 }"
+    ]
+    assert s.ended == [1, 2] && s.desk.courier.errands.is_empty()
+}

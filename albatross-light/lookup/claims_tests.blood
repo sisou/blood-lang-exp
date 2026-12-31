@@ -1,0 +1,266 @@
+namespace albatross_light.lookup
+
+/// The hash that a JSON string holds.
+priv fn read_tx_hash(c: std.json.Cursor) -> albatross_light.transaction.TransactionHash
+    fails { std.json.Bad, std.Malformed }
+{
+    albatross_light.transaction.TransactionHash { bytes: albatross_light.testkit.unhex_32(c.as_str()?)? }
+}
+
+/// A courier with one peer that offers everything, and claims that it has made.
+priv struct Bench { c: Courier, cs: Claims }
+
+priv fn bench_with(claims: Vec<(albatross_light.transaction.TransactionHash, Option<u32>)>) -> Bench {
+    let b = Bench { c: new_courier(), cs: new_claims() }
+    enter(mut b.c, 1, std.u32.MAX)
+    advance(mut b.c, SECOND)
+    for (hash, number) in claims { b.cs.all.push(new_claim(hash, number, if number is .Some(_) { [1] } else { [] })) }
+    b
+}
+
+/// Looks once, and returns the requests that this leads to.
+priv fn look_once(mut b: Bench, chain: albatross_light.chain.Blockchain)
+    -> Vec<(u64, albatross_light.messages.Request)>
+{
+    b.c.alarm = .None
+    give_up_late(mut b.c)
+    look_at_claims(mut b.cs, mut b.c, chain)
+    pursue(mut b.cs, mut b.c, chain, [place for place in 0..b.cs.all.len()])
+    dispatch(mut b.c)
+    let requests: Vec<(u64, albatross_light.messages.Request)> = []
+    for action in move std.mem.take(mut b.c.actions) {
+        if action is .Ask { request, what, .. } { requests.push((request, what.clone())) }
+    }
+    requests
+}
+
+/// What is proven, in words: hash, number, and whether it's final.
+priv fn proven_of(cs: Claims) -> Vec<str> {
+    let found: Vec<str> = []
+    for claim in cs.all {
+        if claim.entry is .Some(entry) && !claim.is_double {
+            assert entry.hash() == claim.hash && claim.number == .Some(entry.block_number)
+            found.push("${entry.block_number} ${claim.hash.to_hex()}")
+        }
+    }
+    found.sort()
+    found
+}
+
+test "the same answers prove as much as they do to upstream's client" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("history.json")?
+        let recording = albatross_light.replay.Recording.read(albatross_light.testkit.load("chain_history.json")?)?
+        let lookups = std.json.Cursor.new(raw).field("lookups")?
+        let chain = recording.start()?
+        let steps: u64 = 0
+        // Lookups that found nothing. Here they do: the proof may lead to any block of the chain, whatever number was
+        // given.
+        let found_here: Vec<str> = [
+            "without its number: this batch", "against its own block instead of the last one"
+            "another block of the same epoch"
+        ]
+        let (count, extra) = (0u64, 0u64)
+        while lookups.next_elem()? is .Some(lookup) {
+            while steps < lookup.field("steps")?.as_u64()? {
+                let .Change(change) = recording.steps[steps] else { fail std.NotFound {} }
+                let _ = change.run(mut chain, recording.clock)
+                steps += 1
+            }
+            let claims: Vec<(albatross_light.transaction.TransactionHash, Option<u32>)> = []
+            let wanted = lookup.field("wanted")?
+            while wanted.next_elem()? is .Some(pair) {
+                claims.push((read_tx_hash(pair.index(0)?)?, pair.index(1)?.decode<Option<u32>>()?))
+            }
+            let answers: Vec<(Vec<u8>, Vec<u8>)> = []
+            let exchanges = lookup.field("exchanges")?
+            while exchanges.next_elem()? is .Some(c) {
+                let request = std.enc.hex_decode_vec(c.field("request")?.as_str()?)?
+                answers.push((request, std.enc.hex_decode_vec(c.field("response")?.as_str()?)?))
+            }
+            let b = bench_with(claims)
+            loop (turn: u64 = 0) {
+                if turn == 5 { break }
+                for (request, what) in look_once(mut b, chain) {
+                    // The recorded answer to such a request, whatever block that was about.
+                    let kind = if what is .Elections { .. } { 0xb1u8 } else { 0xab }
+                    let i = answers.find_index { answer => answer.0[0] == kind } ?? answers.len()
+                    let answer = if i < answers.len() { answers.remove(i)?.1 } else { [0u8, 1, 0].to_vec() }
+                    match move (try albatross_light.messages.Response.decode(answer, what)) {
+                        .Ok(response) => deliver(mut b.c, 1, request, response),
+                        .Err(failure) => give_back(mut b.c, 1, request, failure),
+                    }
+                }
+                advance(mut b.c, b.c.now + SECOND)
+                continue(turn + 1)
+            }
+            let expected: Vec<str> = []
+            let found = lookup.field("found")?
+            while found.next_elem()? is .Some(pair) {
+                expected.push("${pair.index(1)?.as_u64()?} ${pair.index(0)?.as_str()?}")
+            }
+            expected.sort()
+            if found_here.contains(lookup.field("note")?.as_str()?) {
+                assert expected.is_empty() && proven_of(b.cs).len() == 1
+                extra += 1
+            } else {
+                // An answer with more entries than were asked for isn't even read.
+                if lookup.field("note")?.as_str()? == "one that nobody asked for" { expected = [] }
+                assert proven_of(b.cs) == expected
+            }
+            count += 1
+        }
+        assert (count, extra) == (75, 3)
+    }
+}
+
+test "no more than 32 requests for proofs are open, however many nodes there are to ask" {
+    provide { std.sys.SystemFs } {
+        let (s, _) = quiet_scene(1167)?
+        let cs = new_claims()
+        for i in 0u8..60 {
+            let hash = albatross_light.transaction.TransactionHash { bytes: [i; 32] }
+            cs.all.push(new_claim(hash, .None, [i.to_u64()]))
+        }
+        let plans: Vec<Inquiry> = []
+        for place in 0u64..20 { plan(mut plans, cs, s.chain, place, Whom { only: [place], avoid: [] }, 0) }
+        assert plans.len() == 20
+        cs.inquiries = std.mem.take(mut plans)
+        for place in 20u64..60 { plan(mut plans, cs, s.chain, place, Whom { only: [place], avoid: [] }, 0) }
+        assert cs.inquiries.len() + plans.len() == 32
+    }
+}
+
+/// The first bytes of the hashes that are being asked for.
+priv fn hashes_in(requests: Vec<(u64, albatross_light.messages.Request)>) -> Vec<u8> {
+    let found: Vec<u8> = []
+    for (_, what) in requests {
+        if what is .Transactions { hashes, .. } { for hash in hashes { found.push(hash.bytes[0]) } }
+    }
+    found
+}
+
+test "what was asked for in vain waits until all else has had its turn" {
+    provide { std.sys.SystemFs } {
+        let (s, _) = quiet_scene(1167)?
+        let claims: Vec<(albatross_light.transaction.TransactionHash, Option<u32>)> = []
+        for i in 0u8..10 { claims.push((albatross_light.transaction.TransactionHash { bytes: [i; 32] }, .None)) }
+        let b = bench_with(claims)
+        // There are places for four requests about claims that nobody or the same nodes have made.
+        let first = look_once(mut b, s.chain)
+        assert hashes_in(first) == [0, 1, 2, 3]
+        for (request, _) in first { deliver(mut b.c, 1, request, .Unknown) }
+        let second = look_once(mut b, s.chain)
+        assert hashes_in(second) == [4, 5, 6, 7]
+        advance(mut b.c, b.c.now + 9 * SECOND)
+        for (request, _) in second { deliver(mut b.c, 1, request, .Unknown) }
+        // The first ones could be asked for again since seven seconds.
+        assert hashes_in(look_once(mut b, s.chain)) == [8, 9, 0, 1]
+    }
+}
+
+test "with each turn, a node has three seconds more before others don't wait for it any more" {
+    provide { std.sys.SystemFs } {
+        let (s, _) = quiet_scene(1167)?
+        for _ in 0..2 { let _ = join(mut s, INDEX) }
+        let _ = ask_history_of(mut s, 1)
+        let start = s.now
+        for peer in 1u64..=2 { reply(mut s, peer, receipts_for([entry_in(1165, transfer(77, 1, 2))]))? }
+        let asked_at: Vec<u64> = []
+        s.last_seen = 0
+        pass_with(mut s, 25 * SECOND) { mut s, asked =>
+            // The other one says nothing.
+            if asked.peer == 1 { asked_at.push((s.now - start) / SECOND) }
+            else { send_later(mut s, 0, .Answer { peer: 2, request: asked.request, response: .Unknown }) }
+        }
+        // Turns of three and six seconds, and after them two and four seconds in which nobody is asked.
+        assert asked_at == [0, 5, 15]
+    }
+}
+
+test "shortly before the end of an epoch, nothing counts against what a node can't prove" {
+    // It may be in the next epoch already. This one ends with block 328.
+    for (last, is_given_up) in [(300u64, true), (322, true), (323, false), (327, false), (328, true)] {
+        let (w, s) = new_world(albatross_light.transaction.TransactionHash { bytes: [0; 32] })?
+        let tip = blocks_after(mut w, head_of(s), last - 200)?
+        arrive_all(w, mut s, tip)?
+        assert s.chain.head().block_number().to_u64() == last
+        let b = bench_with([(albatross_light.transaction.TransactionHash { bytes: [7; 32] }, .Some(250))])
+        for _ in 0..2 {
+            let requests = look_once(mut b, s.chain)
+            assert requests.len() == 1
+            deliver(mut b.c, 1, requests[0].0, .Unknown)
+            assert look_once(mut b, s.chain).is_empty()
+            advance(mut b.c, b.c.now + 10 * SECOND)
+        }
+        assert is_hopeless(b.cs.all[0], b.c, s.chain.policy()) == is_given_up
+    }
+}
+
+test "ten seconds after the first request, others are asked even if those who have named it have a pause" {
+    // Shortly before the end of an epoch, failures don't count.
+    let (w, s) = new_world(albatross_light.transaction.TransactionHash { bytes: [0; 32] })?
+    let tip = blocks_after(mut w, head_of(s), 125)?
+    arrive_all(w, mut s, tip)?
+    let b = bench_with([(albatross_light.transaction.TransactionHash { bytes: [7; 32] }, .Some(250))])
+    enter(mut b.c, 2, INDEX)
+    let start = b.c.now
+    for time in [0u64, 3, 6, 9] {
+        advance(mut b.c, start + time * SECOND)
+        let requests = look_once(mut b, s.chain)
+        assert requests.len() == 1
+        deliver(mut b.c, 1, requests[0].0, .Unknown)
+        assert look_once(mut b, s.chain).is_empty()
+    }
+    assert b.c.alarm == .Some(start + 10 * SECOND)
+    advance(mut b.c, start + 10 * SECOND)
+    assert look_once(mut b, s.chain).len() == 1 && b.c.errands[0].attempts[0].peer == 2
+}
+
+test "a node that was asked too often isn't waited for if another one can be asked" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = quiet_scene(1167)?
+        let b = bench_with([(albatross_light.transaction.TransactionHash { bytes: [7; 32] }, .Some(1101))])
+        let first = look_once(mut b, s.chain)
+        assert first.len() == 1
+        give_back(mut b.c, 1, first[0].0, .RateLimited)
+        // Two things that a second node has named as well.
+        enter(mut b.c, 2, INDEX)
+        let real = old_entry(past, 1133)?
+        b.cs.all = [
+            new_claim(real.hash(), .Some(1133), [1, 2])
+            new_claim(albatross_light.transaction.TransactionHash { bytes: [8; 32] }, .Some(1133), [1, 2])
+        ]
+        let second = look_once(mut b, s.chain)
+        assert hashes_in(second).len() == 2 && b.c.errands[0].attempts[0].peer == 2
+        deliver(mut b.c, 2, second[0].0, proof_with(macro_at(past, 1160)?, [real]))
+        assert look_once(mut b, s.chain).is_empty() && b.cs.all[0].entry is .Some(_)
+        advance(mut b.c, b.c.now + 2 * SECOND)
+        // The first one still rests, so the second one has another turn.
+        assert hashes_in(look_once(mut b, s.chain)) == [8] && b.c.errands[0].attempts[0].peer == 2
+    }
+}
+
+test "while the first one has a pause, those that came later are asked, but none of them in its own pause" {
+    provide { std.sys.SystemFs } {
+        let (s, _) = quiet_scene(1167)?
+        let b = bench_with([(albatross_light.transaction.TransactionHash { bytes: [7; 32] }, .None)])
+        let start = b.c.now
+        assert look_once(mut b, s.chain).len() == 1
+        advance(mut b.c, start + SECOND)
+        for peer in 2u64..=4 { enter(mut b.c, peer, INDEX) }
+        let miss = Miss { peer: 1, turns: 1, fails: 1, not_before: b.c.now + 3 * SECOND, has_answered: true }
+        b.cs.all[0].misses = [
+            miss, Miss { peer: 2, not_before: b.c.now + SECOND, ..miss }
+            Miss { peer: 3, turns: 2, not_before: b.c.now, ..miss }
+            Miss { peer: 4, turns: 3, not_before: b.c.now, ..miss }
+        ]
+        for (time, avoid, turns) in [(1u64, "1 2", 2u64), (2, "1", 1), (4, "2 3 4", 1)] {
+            advance(mut b.c, start + time * SECOND)
+            let (whom, had, at) = whom_to_ask(b.cs.all[0], b.c, s.chain.policy())
+            // How much time they have depends on the one that had the fewest turns.
+            assert whom.only.is_empty() && std.text.join(["$peer" for peer in whom.avoid], " ") == avoid
+            assert had == turns && at <= b.c.now
+        }
+    }
+}

@@ -1,0 +1,442 @@
+namespace albatross_light.cli
+
+test "account tells what is proven at once, and later that it is final" {
+    // The address can be in as many words as the user likes.
+    for address in [ALICE.replace(" ", ""), ALICE] {
+        provide { Sandbox } {
+            found_accounts(3, 204, 100 * SECOND)?
+            let ran = run("$ACCOUNT ${known_nodes(3)} $address".split(" "))?
+            assert ran.status == 0 && ran.err == """
+                connecting to unit, catching up ...
+                synced: block 204 in epoch 1
+
+                """
+            assert ran.out == """
+                $ALICE
+                account           basic
+                balance           4050 NIM
+                active stake      1000 NIM
+                delegated to      NQ56 20UF RRBY DA16 BJSC B8XY C9UF 17UF SLMX
+                                  this validator is active
+
+                as of             block 204, 2027-01-05 08:00:04 UTC
+                                  not final yet, no other validator has built on it so far
+
+                final             block 204 can't be replaced any more
+
+                """
+            // Block 232 has made it final.
+            assert std.sys.Clock.now() > 25 * SECOND && std.sys.Clock.now() < 35 * SECOND
+        }
+    }
+}
+
+test "account tells of a final block only once" {
+    provide { Sandbox } {
+        found_accounts(1, 232, 100 * SECOND)?
+        let ran = run("$ACCOUNT $NODE_1 $ALICE $ALICE".split(" "))?
+        let one = """
+            $ALICE
+            account           basic
+            balance           4050 NIM
+            active stake      400 NIM
+            inactive stake    600 NIM, can be retired from block 457 on, about 2027-01-05 08:04 UTC
+            delegated to      NQ56 20UF RRBY DA16 BJSC B8XY C9UF 17UF SLMX
+                              this validator is active
+
+
+            """
+        assert ran.status == 0 && ran.out == """
+            $one${one}as of             block 232, 2027-01-05 08:00:36 UTC
+                              final
+
+            """
+    }
+}
+
+test "Ctrl-C ends account, which is a failure only if nothing was proven" {
+    for (end, status) in [(10 * SECOND, 0u8), (0, 1)] {
+        provide { Sandbox } {
+            found_accounts(2, 204, end)?
+            let ran = run("$ACCOUNT ${known_nodes(2)} $ALICE".split(" "))?
+            assert ran.status == status && std.sys.Clock.now() == end
+            assert ran.out.contains("not final yet") == (status == 0) && !ran.out.contains("can't be replaced")
+            assert ran.err.ends_with("albatross-light: stopped\n") == (status == 1)
+        }
+    }
+}
+
+test "account can't go on if nobody can read what it says" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Full, std.sys.MemFs, Offline } {
+        found_accounts(1, 204, 100 * SECOND)?
+        assert perform(cli.parse<Args>("$ACCOUNT $NODE_1 $ALICE".split(" "))?) == 1
+        assert std.sys.Clock.now() < SECOND
+    }
+}
+
+test "account looks up 1 to 20 addresses, but not the staking contract" {
+    provide { Sandbox } {
+        let stakes = albatross_light.account.STAKING_CONTRACT.to_text()
+        let cases: Vec<(Vec<str>, str)> = [
+            (["NQ20"], "\"NQ20\" is not an address: it has to have 36 characters, not counting spaces")
+            ([""], "there is no address")
+            ([ALICE, " "], "")
+            (["$ALICE" for _ in 0..20], "")
+            (["$ALICE" for _ in 0..21], "these are 21 addresses, but only 20 can be looked up at a time")
+            ([ALICE, stakes],
+                "the staking contract holds the stakes of everybody: look up the owner of a stake instead")
+        ]
+        for (addresses, complaint) in cases {
+            let args: Vec<str> = ["account", "unit"]
+            args.append_cloned(addresses)
+            let ran = run(args)?
+            // If all is well with the addresses, the next thing that is wrong is that there are no nodes.
+            let expected = if complaint == "" {
+                "no nodes of UnitAlbatross are known: name some with --node"
+            } else {
+                complaint
+            }
+            assert ran.status == 1 && ran.out == "" && ran.err == "albatross-light: $expected\n"
+        }
+        for args in ["account", "account unit", "account moon $ALICE", "account $ALICE"] {
+            assert run(args.split(" "))?.status == 2
+        }
+    }
+}
+
+/// Block 1000 of 2027, with the short epochs of the unit network: 128 blocks. It is in epoch 8.
+priv fn block_1000(is_final: bool, backers: u64) -> albatross_light.lookup.AsOf {
+    let hash = albatross_light.block.BlockHash { bytes: [1; 32] }
+    albatross_light.lookup.AsOf { number: 1000, hash, time: NOW, is_final, backers }
+}
+
+/// 2027-01-15 08:00:00.
+priv const NOW: u64 = 1_800_000_000_000
+priv const HOUR: u64 = 3_600_000
+
+/// An address made of the same byte, and how it is written.
+priv fn someone(byte: u8) -> albatross_light.account.Address { albatross_light.account.Address { bytes: [byte; 20] } }
+
+/// Somebody who has nothing at all.
+priv fn empty_handed() -> albatross_light.lookup.Holdings {
+    albatross_light.lookup.Holdings {
+        address: someone(1), account: .None, staker: .None, validator: .None, delegate: .None
+    }
+}
+
+/// What account says of this, without the address before it.
+priv fn facts(h: albatross_light.lookup.Holdings) -> str {
+    let page = ""
+    push_holdings(mut page, h, block_1000(true, 0), albatross_light.block.Policy.unit())
+    page.replace("${someone(1).to_text()}\n", "")
+}
+
+test "account says what an address has if it has nothing or only coins" {
+    assert facts(empty_handed()) == "account           none\nbalance           0 NIM\n"
+    let rich = albatross_light.lookup.Holdings { account: .Some(.Basic { balance: 1 }), ..empty_handed() }
+    assert facts(rich) == "account           basic\nbalance           0.00001 NIM\n"
+}
+
+test "account says what a vesting contract has released and when there will be more" {
+    let contract = albatross_light.account.VestingContract {
+        balance: 1000_00000, owner: someone(2), start_time: NOW - 5 * HOUR / 2, time_step: HOUR
+        step_amount: 300_00000, total_amount: 1000_00000
+    }
+    for (c, released, rest) in [
+        // Two steps are over. The fourth is the last one, and releases what is left.
+        (contract, "600 NIM", """
+            next release      300 NIM on 2027-01-15 08:30:00 UTC
+            all released      on 2027-01-15 09:30:00 UTC
+
+            """)
+        // The owner has taken some of it already, or more than was to be had.
+        (albatross_light.account.VestingContract { balance: 500_00000, ..contract }, "100 NIM", """
+            next release      300 NIM on 2027-01-15 08:30:00 UTC
+            all released      on 2027-01-15 09:30:00 UTC
+
+            """)
+        (albatross_light.account.VestingContract { balance: 50_00000, ..contract }, "0 NIM", """
+            all released      on 2027-01-15 09:30:00 UTC
+
+            """)
+        // Nothing before the first step.
+        (albatross_light.account.VestingContract { start_time: NOW + HOUR, ..contract }, "0 NIM", """
+            next release      300 NIM on 2027-01-15 10:00:00 UTC
+            all released      on 2027-01-15 13:00:00 UTC
+
+            """)
+        // The last step, and the time after it.
+        (albatross_light.account.VestingContract { start_time: NOW - 3 * HOUR, ..contract }, "900 NIM", """
+            next release      100 NIM on 2027-01-15 09:00:00 UTC
+            all released      on 2027-01-15 09:00:00 UTC
+
+            """)
+        (albatross_light.account.VestingContract { start_time: NOW - 4 * HOUR, ..contract }, "1000 NIM", "")
+        // Without steps, all of it is released from the start.
+        (albatross_light.account.VestingContract { time_step: 0, ..contract }, "1000 NIM", "")
+        (albatross_light.account.VestingContract { step_amount: 0, ..contract }, "1000 NIM", "")
+        // Anybody can make a contract with times like these.
+        (albatross_light.account.VestingContract { start_time: std.u64.MAX, ..contract }, "0 NIM", """
+            all released      on ${std.u64.MAX} ms after 1970
+
+            """)
+        (albatross_light.account.VestingContract { time_step: std.u64.MAX, step_amount: 1, start_time: 1, ..contract },
+            "0 NIM", """
+            all released      on ${std.u64.MAX} ms after 1970
+
+            """)
+    ] {
+        let h = albatross_light.lookup.Holdings { account: .Some(.Vesting(c)), ..empty_handed() }
+        assert facts(h) == """
+            account           vesting contract
+            balance           ${nim(c.balance)}
+            owner             ${someone(2).to_text()}
+            can be spent      $released
+            $rest
+            """
+    }
+}
+
+test "account says who can have the coins of a hashed time lock, and until when" {
+    let lock = albatross_light.account.HashedTimeLock {
+        balance: 1000_00000, sender: someone(2), recipient: someone(3), hash_algorithm: .Sha256
+        hash_root: [1 for _ in 0..32], hash_count: 1, timeout: NOW, total_amount: 1000_00000
+    }
+    let many = "\n                  the first of 4 secrets is good for 250 NIM, the last for all"
+    for (timeout, hash_count, first, last) in [
+        (NOW, 1u8, "can have it with the secret until 2027-01-15 08:00:00 UTC", "can have it back after that")
+        (NOW - 1, 1, "could have it with the secret until 2027-01-15 07:59:59 UTC", "can have it back")
+        (NOW + HOUR, 4, "can have it with the secret until 2027-01-15 09:00:00 UTC$many", "can have it back after that")
+        (std.u64.MAX, 0, "can have it with the secret until ${std.u64.MAX} ms after 1970",
+            "can have it back after that")
+    ] {
+        let c = albatross_light.account.HashedTimeLock { timeout, hash_count, ..lock.clone() }
+        let h = albatross_light.lookup.Holdings { account: .Some(.Htlc(c)), ..empty_handed() }
+        assert facts(h) == """
+            account           hashed time lock
+            balance           1000 NIM
+            recipient         ${someone(3).to_text()}
+                              $first
+            sender            ${someone(2).to_text()}
+                              $last
+
+            """
+    }
+}
+
+test "account says what is staked, when it can be taken out, and how the validator is" {
+    let validator = albatross_light.account.Validator {
+        address: someone(4), reward_address: someone(5), total_stake: 300_00000, deposit: 100_00000, stakers: 3
+        inactive_from: .None, jailed_from: .None, retired: false
+    }
+    let staker = albatross_light.account.Staker {
+        address: someone(1), active: 100_00000, inactive: 0, inactive_from: .None, retired: 0
+        delegation: .Some(someone(4))
+    }
+    // An epoch has 128 blocks. Stake is released in the block after the epoch that follows, and a validator is free
+    // eight epochs after it went to jail.
+    let waiting = albatross_light.account.Staker { inactive: 20_00000, ..staker }
+    let cases: Vec<(
+        albatross_light.account.Staker, Option<albatross_light.account.Validator>, str, str,
+    )> = [
+        (staker, .Some(validator), "", "active")
+        (staker, .None, "", "gone")
+        (albatross_light.account.Staker { retired: 5_00000, ..staker }, .None,
+            "retired stake     5 NIM, can be paid out\n", "gone")
+        (albatross_light.account.Staker { inactive_from: .Some(872), ..waiting }, .Some(validator),
+            "inactive stake    20 NIM, can be retired from block 1001 on, about 2027-01-15 08:00 UTC\n", "active")
+        (albatross_light.account.Staker { inactive_from: .Some(871), ..waiting }, .Some(validator),
+            "inactive stake    20 NIM, can be retired\n", "active")
+        (albatross_light.account.Staker { inactive_from: .Some(1032), ..waiting }, .Some(validator),
+            "inactive stake    20 NIM, can be retired from block 1161 on, about 2027-01-15 08:02 UTC\n", "active")
+        // It stays as long as its validator is in jail.
+        (albatross_light.account.Staker { inactive_from: .Some(776), ..waiting },
+            .Some(albatross_light.account.Validator {
+                jailed_from: .Some(900), inactive_from: .Some(904), ..validator
+            }),
+            "inactive stake    20 NIM, can be retired from block 1925 on, about 2027-01-15 08:15 UTC\n",
+            "in jail until block 1925, about 2027-01-15 08:15 UTC")
+        (staker, .Some(albatross_light.account.Validator { inactive_from: .Some(904), ..validator }), "",
+            "inactive since block 904")
+        (staker, .Some(albatross_light.account.Validator { inactive_from: .Some(1032), ..validator }), "",
+            "active until block 1032, about 2027-01-15 08:00 UTC")
+        (staker, .Some(albatross_light.account.Validator { inactive_from: .Some(904), retired: true, ..validator }), "",
+            "retired")
+    ]
+    for (staker, delegate, more, state) in cases {
+        let h = albatross_light.lookup.Holdings { staker: .Some(staker), delegate, ..empty_handed() }
+        assert facts(h) == """
+            account           none
+            balance           0 NIM
+            active stake      100 NIM
+            ${more}delegated to      ${someone(4).to_text()}
+                              this validator is $state
+
+            """
+        // The validator itself is described in the same way.
+        if delegate is .Some(validator) {
+            let h = albatross_light.lookup.Holdings { validator: .Some(validator), ..empty_handed() }
+            assert facts(h) == """
+                account           none
+                balance           0 NIM
+                validator         $state
+                its stake         300 NIM, with its deposit of 100 NIM
+                stakers           3
+                rewards go to     ${someone(5).to_text()}
+
+                """
+        }
+    }
+    // What is told about a block is so in that block.
+    let jailed = albatross_light.account.Validator { jailed_from: .Some(900), inactive_from: .Some(904), ..validator }
+    let leaving = albatross_light.account.Validator { inactive_from: .Some(904), ..validator }
+    for (v, number, state) in [
+        (jailed, 1924u32, "in jail until block 1925, about 2027-01-15 08:00 UTC")
+        (jailed, 1925, "inactive since block 904")
+        (leaving, 903, "active until block 904, about 2027-01-15 08:00 UTC"), (leaving, 904, "inactive since block 904")
+    ] {
+        let as_of = albatross_light.lookup.AsOf { number, ..block_1000(true, 0) }
+        assert validator_state(v, as_of, albatross_light.block.Policy.unit()) == state
+    }
+    // Stake that is for nobody doesn't have to wait.
+    let free = albatross_light.account.Staker { inactive_from: .Some(1032), delegation: .None, active: 0, ..waiting }
+    let h = albatross_light.lookup.Holdings { staker: .Some(free), ..empty_handed() }
+    assert facts(h).ends_with("""
+        active stake      0 NIM
+        inactive stake    20 NIM, can be retired
+        delegated to      nobody
+
+        """)
+}
+
+test "if a block is replaced or was missed, account says so, and what is true or proven now" {
+    let poor = empty_handed()
+    let rich = albatross_light.lookup.Holdings { account: .Some(.Basic { balance: 5_00000 }), ..empty_handed() }
+    let as_of = block_1000(false, 2)
+    let later = albatross_light.lookup.AsOf {
+        hash: albatross_light.block.BlockHash { bytes: [2; 32] }, number: 1001, time: NOW + 1000, backers: 1, ..as_of
+    }
+    let in_the_end = albatross_light.lookup.AsOf { is_final: true, ..later }
+    let first: albatross_light.lookup.Finding = .Accounts { as_of, holdings: [poor.clone()] }
+    let start = """
+        ${someone(1).to_text()}
+        account           none
+        balance           0 NIM
+
+        as of             block 1000, 2027-01-15 08:00:00 UTC
+                          not final yet, 2 validators have built on it
+
+        """
+    let replaced: albatross_light.lookup.Finding = .Revoked { number: 1000, is_replaced: true }
+    let missed: albatross_light.lookup.Finding = .Revoked { number: 1000, is_replaced: false }
+    let lost = "this program has missed some blocks and can't tell whether block 1000 is still in the chain"
+    let cases: Vec<(Vec<albatross_light.lookup.Finding>, u8, str, str)> = [
+        ([
+            first.clone(), replaced.clone(), .Accounts { as_of: later, holdings: [poor.clone()] },
+            .Accounts { as_of: in_the_end, holdings: [poor.clone()] },
+        ], 0, """
+            $start
+            block 1000 was replaced, but all is as before
+
+            as of             block 1001, 2027-01-15 08:00:01 UTC
+                              not final yet, 1 validator has built on it
+
+            final             block 1001 can't be replaced any more
+
+            """, ""),
+        ([first.clone(), missed.clone(), .Accounts { as_of: in_the_end, holdings: [poor] }], 0, """
+            $start
+            $lost, but all is as before
+
+            as of             block 1001, 2027-01-15 08:00:01 UTC
+                              final
+
+            """, ""),
+        ([first.clone(), missed.clone(), .Accounts { as_of: in_the_end, holdings: [rich.clone()] }], 0, """
+            $start
+            $lost. This is proven now:
+
+            ${someone(1).to_text()}
+            account           basic
+            balance           5 NIM
+
+            as of             block 1001, 2027-01-15 08:00:01 UTC
+                              final
+
+            """, ""),
+        ([first.clone(), replaced.clone(), .Accounts { as_of: in_the_end, holdings: [rich] }], 0, """
+            $start
+            block 1000 was replaced, and now this is true
+
+            ${someone(1).to_text()}
+            account           basic
+            balance           5 NIM
+
+            as of             block 1001, 2027-01-15 08:00:01 UTC
+                              final
+
+            """, ""),
+        // What is replaced can come back before anybody was told.
+        ([
+            first.clone(), replaced.clone(), first.clone(),
+            .Accounts { as_of: albatross_light.lookup.AsOf { is_final: true, ..as_of }, holdings: [empty_handed()] },
+        ], 0, """
+            $start
+            final             block 1000 can't be replaced any more
+
+            """, ""),
+        // If nobody can tell what is true now, nothing is.
+        ([first.clone(), replaced.clone(), .Unanswered(.NoGoodAnswer)], 1, start.clone(), """
+            albatross-light: block 1000 was replaced, so what was shown for it may be wrong
+            albatross-light: no answer: the nodes didn't answer, or didn't prove what they said
+
+            """),
+        ([first.clone(), missed, .Unanswered(.NoFitNode)], 1, start, """
+            albatross-light: $lost, so what was shown for it may be wrong
+            albatross-light: no answer: none of the connected nodes can prove this
+
+            """),
+        ([.Unanswered(.NoFitNode)], 1, "", """
+            albatross-light: no answer: none of the connected nodes can prove this
+
+            """),
+    ]
+    for (findings, status, out, complaint) in cases {
+        provide { Sandbox } {
+            found_accounts(1, 204, 100 * SECOND)?
+            let s = session_among(1)?
+            defer s.client.close()
+            // The first question of a client has this number.
+            s.found = [(1, finding.clone()) for finding in findings]
+            assert tell_accounts(mut s, [someone(1)], true)? == status
+            assert std.sys.Stdio.Capture.stdout_text()? == out
+            let synced = "synced: block 204 in epoch 1\n"
+            assert std.sys.Stdio.Capture.stderr_text()? == "$synced$complaint"
+        }
+    }
+}
+
+test "Ctrl-C ends account with a failure if what was shown doesn't count any more" {
+    let first: albatross_light.lookup.Finding = .Accounts { as_of: block_1000(false, 2), holdings: [empty_handed()] }
+    for (is_replaced, fate) in [
+        (true, "block 1000 was replaced")
+        (false, "this program has missed some blocks and can't tell whether block 1000 is still in the chain")
+    ] {
+        provide { Sandbox } {
+            found_accounts(1, 204, 5 * SECOND)?
+            // Nothing else is proven until then.
+            albatross_light.testkit.Town.change { mut w => w.hosts[0].replies = [] }
+            let s = session_among(1)?
+            defer s.client.close()
+            // The first question of a client has this number.
+            s.found = [(1, first.clone()), (1, .Revoked { number: 1000, is_replaced })]
+            let status = tell_accounts(mut s, [someone(1)], true) catch { Stop.Interrupted => 1, _ => ? }
+            assert status == 1
+            assert std.sys.Stdio.Capture.stderr_text()? == """
+                synced: block 204 in epoch 1
+                albatross-light: $fate, so what was shown for it may be wrong
+
+                """
+        }
+    }
+}

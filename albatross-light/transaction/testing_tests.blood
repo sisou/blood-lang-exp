@@ -1,0 +1,82 @@
+/// Helpers for the tests in this folder.
+namespace albatross_light.transaction
+
+/// The bytes that a JSON field holds in hex.
+priv fn bytes_of(c: std.json.Cursor, key: str) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    std.enc.hex_decode_vec(c.field(key)?.as_str()?)?
+}
+
+priv fn hash_of(c: std.json.Cursor, key: str) -> TransactionHash fails { std.json.Bad, BadHash } {
+    TransactionHash.parse(c.field(key)?.as_str()?)?
+}
+
+priv fn address_of(c: std.json.Cursor, key: str) -> albatross_light.account.Address
+    fails { std.json.Bad, std.Malformed }
+{
+    let address = albatross_light.account.Address { bytes: [0; 20] }
+    albatross_light.testkit.unhex_into(c.field(key)?.as_str()?, mut address.bytes)?
+    address
+}
+
+priv fn account_type_of(c: std.json.Cursor, key: str) -> albatross_light.account.AccountType fails { std.json.Bad } {
+    let kind = albatross_light.account.AccountType.of(c.field(key)?.as_u64()?.to_u8())
+    assert kind is .Some(_)
+    kind ?? .Basic
+}
+
+/// The transaction that upstream described. `transactions.json` and `history.json` have other names for its data and
+/// its validity start.
+priv fn described(c: std.json.Cursor, data: str, start: str) -> Transaction fails { std.json.Bad, std.Malformed } {
+    let network = albatross_light.block.NetworkId.from_u8(c.field("network")?.as_u64()?.to_u8())
+    assert network is .Some(_)
+    Transaction {
+        sender: address_of(c, "sender")?
+        sender_type: account_type_of(c, "sender_type")?
+        sender_data: bytes_of(c, "sender_data")?
+        recipient: address_of(c, "recipient")?
+        recipient_type: account_type_of(c, "recipient_type")?
+        recipient_data: bytes_of(c, data)?
+        value: c.field("value")?.as_u64()?
+        fee: c.field("fee")?.as_u64()?
+        validity_start: c.field(start)?.as_u64()?.to_u32()
+        network: network ?? .Dummy
+        flags: c.field("flags")?.as_u64()?.to_u8()
+    }
+}
+
+/// Reads one transaction, and tells how many bytes it took.
+priv fn parse(bytes: [u8]) -> Result<(Transaction, u64), albatross_light.block.DecodeError> {
+    let r = std.bytes.Reader.new(bytes)
+    match move (try Transaction.decode(mut r)) {
+        .Ok(t) => .Ok((t, r.pos())),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// The bytes of all transactions that upstream has written and can read again.
+priv fn sample_transactions() -> Vec<Vec<u8>>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed }
+{
+    let raw = albatross_light.testkit.load("transactions.json")?
+    let cases = std.json.Cursor.new(raw).field("transactions")?
+    let samples: Vec<Vec<u8>> = []
+    while cases.next_elem()? is .Some(c) {
+        if c.field("decodes")?.as_bool()? { samples.push(bytes_of(c, "bytes")?) }
+    }
+    samples
+}
+
+/// The seed of the example's key, and its transfer of 1.5 NIM.
+priv const SEED: [u8; 32] = [1; 32]
+
+priv fn plain() -> Transfer {
+    Transfer {
+        sender: albatross_light.account.Address.of_key(std.crypto.ed25519_public(SEED))
+        recipient: albatross_light.account.Address { bytes: [0xaa; 20] }
+        value: 150_000
+        fee: 139
+        message: []
+        validity_start: 713
+        network: .UnitAlbatross
+    }
+}

@@ -1,0 +1,53 @@
+namespace albatross_light.curve25519
+
+test "signatures of std verify at every message length" {
+    let secret: [u8; 32] = [9; 32]
+    let key = std.crypto.ed25519_public(secret)
+    let message: [u8; 200] = [0; 200]
+    for i in 0..200 { message[i] = i.to_u8() }
+    for len in 0..200 {
+        let signature = std.crypto.ed25519_sign_bytes(secret, message[0..len])
+        assert ed25519_verify(key, signature, message[0..len])
+        assert !ed25519_verify(key, signature, message[0..len + 1])
+    }
+}
+
+test "the all-zero key signs nothing but other keys of low order sign anything" {
+    // With R = A = (sqrt(-1), 0) and s = 0, eight times both sides of the equation are 0.
+    assert !ed25519_verify([0; 32], [0; 64], b"any message")
+    let sign_bit: [u8; 32] = [0; 32]
+    sign_bit[31] = 0x80
+    assert ed25519_verify(sign_bit, [0; 64], b"any message")
+    // y = p is 0 again.
+    assert ed25519_verify(limb_bytes(PRIME), [0; 64], b"any message")
+}
+
+test "s must be canonical" {
+    let signature: [u8; 64] = [0; 64]
+    let key: [u8; 32] = [0; 32]
+    key[0] = 1
+    let order = limb_bytes(ORDER)
+    signature[0] = 1
+    assert ed25519_verify(key, signature, b"")
+    for i in 0..32 { signature[32 + i] = order[i] }
+    assert !ed25519_verify(key, signature, b"")
+}
+
+test "R is hashed as given and not in its canonical encoding" {
+    let secret: u64 = 5
+    let key = compress(multiply_with_base(Scalar { limbs: [0; 4] }, BASE, Scalar { limbs: [secret, 0, 0, 0] }))
+    // Two encodings of the identity and one of a point of order 4. With such an R, s = k * secret
+    // satisfies the equation.
+    for r in [encoding_of_y([1, 0, 0, 0], true), encoding_of_y(wrapped_y(1), false), encoding_of_y(wrapped_y(0), true)] {
+        let hash = std.crypto.Sha512.new()
+        hash.update(r)
+        hash.update(key)
+        let s = limb_bytes(small_multiple(scalar_from_digest(hash.finish()), secret))
+        let signature: [u8; 64] = [0; 64]
+        for i in 0..32 {
+            signature[i] = r[i]
+            signature[32 + i] = s[i]
+        }
+        assert ed25519_verify(key, signature, b"")
+    }
+}

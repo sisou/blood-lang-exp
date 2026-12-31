@@ -1,0 +1,168 @@
+namespace albatross_light.lookup
+
+test "several questions are answered at the same time, by the same peers" {
+    provide { std.sys.SystemFs } {
+        let s = scene_at("accounts", 206)?
+        for _ in 0..2 { let _ = join(mut s, albatross_light.messages.ACCOUNTS_PROOF) }
+        let first = s.desk.ask_accounts([person(1)])
+        let second = s.desk.ask_accounts([person(2), person(3)])
+        assert first != second && s.actions.is_empty()
+        look(mut s)
+        expect_log(mut s, ["ask 1: 3 keys", "ask 2: 6 keys"])
+        let answer = proof_for(s, hash_at(s, 206)?, [.None, .None, .None, .Some(basic(3)), .None, .None])?
+        reply(mut s, 2, answer)?
+        expect_log(mut s, ["tell $second: accounts as of 206"])
+        play(mut s)?
+        let answer = proof_for(s, hash_at(s, 207)?, only(1))?
+        reply(mut s, 1, answer)?
+        expect_log(mut s, ["tell $first: accounts as of 207"])
+        while s.chain.head().block_number() < 232 { play(mut s)? }
+        expect_log(mut s, ["tell $first: accounts as of 207, final", "tell $second: accounts as of 206, final"])
+    }
+}
+
+test "a node that has answered well is asked first the next time" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 3)?
+        let first = ask_about(mut s, [person(1)])
+        reply(mut s, 1, .Unknown)?
+        let answer = proof_for(s, hash_at(s, 205)?, only(1))?
+        reply(mut s, 2, answer)?
+        // Nobody has asked the third one so far.
+        let second = ask_about(mut s, [person(1)])
+        expect_log(mut s, ["ask 1: 3 keys", "ask 2: 3 keys", "tell $first: accounts as of 205", "ask 2: 3 keys"])
+        assert second > first
+    }
+}
+
+test "a question that is closed is over, and its answer isn't waited for" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 2)?
+        let first = ask_about(mut s, [person(1)])
+        let second = ask_about(mut s, [person(2)])
+        assert !s.desk.close(first, mut s.actions)
+        act(mut s)
+        expect_log(mut s, ["ask 1: 3 keys", "ask 2: 3 keys", "forget 1"])
+        s.desk.close(first, mut s.actions)
+        s.desk.close(99, mut s.actions)
+        assert s.actions.is_empty() && s.desk.questions.len() == 1 && s.desk.questions[0].number == second
+        let answer = proof_for(s, hash_at(s, 205)?, only(1))?
+        reply(mut s, 2, answer)?
+        assert told_balances(mut s)?.0 == [1]
+        // One that has its answer already can be closed as well.
+        s.desk.close(second, mut s.actions)
+        assert s.actions.is_empty() && s.desk.questions.is_empty() && s.desk.next() is .None
+    }
+}
+
+test "an answer that nobody waits for changes nothing" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 2)?
+        let _ = ask_about(mut s, [person(1)])
+        let asked = asked_of(s, 1)?
+        let answer = proof_for(s, hash_at(s, 205)?, only(1))?
+        for (peer, request) in [(2u64, asked.request), (1, asked.request + 1), (1, 1), (9, asked.request)] {
+            s.desk.answered(peer, request, answer.clone(), s.chain, s.now, mut s.actions)
+            s.desk.failed(peer, request, .Refused, s.chain, s.now, mut s.actions)
+        }
+        assert s.actions.is_empty()
+        reply(mut s, 1, answer.clone())?
+        assert told_balances(mut s)?.0 == [1]
+        s.desk.answered(1, asked.request, answer, s.chain, s.now, mut s.actions)
+        assert s.actions.is_empty()
+    }
+}
+
+test "requests have numbers that the synchronisation never uses" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 1)?
+        let _ = ask_about(mut s, [person(1)])
+        let request = asked_of(s, 1)?.request
+        assert request > 1 << 63 && is_ours(request) && !is_ours(1) && !is_ours((1 << 63) - 1)
+    }
+}
+
+test "after everything that only takes note, the desk wants to be called at once" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 1)?
+        assert s.desk.next() is .None
+        let _ = s.desk.ask_accounts([person(1)])
+        for i in 0..5 {
+            assert s.desk.next() == .Some(s.now)
+            s.desk.look(s.chain, s.now, mut s.actions)
+            assert s.desk.next() is .None || s.desk.next() is .Some(at) && at > s.now
+            if i == 0 { s.desk.takes(1, true) }
+            if i == 1 { s.desk.published(1, 1, true) }
+            if i == 2 { s.desk.joined(2, 0) }
+            if i == 3 { s.desk.left(2) }
+        }
+    }
+}
+
+test "a clock that goes back counts as standing still" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 2)?
+        let _ = ask_about(mut s, [person(1)])
+        let start = s.now
+        s.desk.look(s.chain, start - 500 * SECOND, mut s.actions)
+        s.desk.look(s.chain, 0, mut s.actions)
+        assert s.actions.is_empty() && s.desk.next() == .Some(start + 3 * SECOND)
+        pass(mut s, 3 * SECOND)
+        expect_log(mut s, ["ask 1: 3 keys", "ask 2: 3 keys"])
+        // A clock at its end is no problem either.
+        s.desk.look(s.chain, std.u64.MAX, mut s.actions)
+        let _ = s.desk.ask_accounts([person(1)])
+        s.desk.look(s.chain, std.u64.MAX, mut s.actions)
+        s.desk.look(s.chain, std.u64.MAX, mut s.actions)
+    }
+}
+
+test "transactions go to peers that take them, for the question that wants it" {
+    provide { std.sys.SystemFs } {
+        let s = scene_with(205, 3)?
+        let question = ask_about(mut s, [person(1)])
+        s.desk.takes(2, true)
+        s.desk.takes(3, true)
+        s.desk.takes(3, false)
+        s.desk.courier.question = question
+        publish(mut s.desk.courier, "abc")
+        s.desk.close(question + 1, mut s.actions)
+        assert s.actions.len() == 1 && s.actions[0] is .Publish { peer: 2, question: of, bytes } && of == question
+            && std.bytes.eq(bytes, "abc")
+        s.desk.published(question, 2, true)
+        s.desk.published(question, 3, false)
+        assert nodes_reached(s.desk.courier) == 1
+        s.desk.close(question, mut s.actions)
+        s.desk.published(question, 2, true)
+        assert s.desk.courier.publications.is_empty()
+    }
+}
+
+test "a question ends with the finding that says so" {
+    let as_of = AsOf { number: 1, hash: made_up_hash(1), time: 1, is_final: false, backers: 1 }
+    let entry = albatross_light.history.Entry {
+        network: .UnitAlbatross, block_number: 1, block_time: 1
+        what: .Reward { validator: person(1), recipient: person(1), value: 1 }
+    }
+    let shown = Shown { entry, is_final: true }
+    let history = Finding.History {
+        address: person(1), entries: [shown.clone()], nodes: 1, unproven: 0, lost: 0, has_more: false
+        is_growing: false, is_last: false
+    }
+    let cases: Vec<(Finding, bool)> = [
+        (history, false)
+        (.History {
+            address: person(1), entries: [], nodes: 1, unproven: 0, lost: 0, has_more: true
+            is_growing: false, is_last: true
+        }, true)
+        (.Transaction(shown.clone()), true), (.Transaction(Shown { is_final: false, ..shown }), false)
+        (.Accounts { as_of, holdings: [] }, false)
+        (.Accounts { as_of: AsOf { is_final: true, ..as_of }, holdings: [] }, true)
+        (.Revoked { number: 1, is_replaced: true }, false), (.NotFound { nodes: 3 }, true)
+        (.Unanswered(.NoFitNode), true), (.Unanswered(.NoGoodAnswer), true)
+        (.Payment(.Sent { nodes: 1 }), false), (.Payment(.Included { number: 1, succeeded: true }), false)
+        (.Payment(.Reverted { number: 1 }), false), (.Payment(.Final { number: 1, succeeded: false }), true)
+        (.Payment(.Expired { last: 1 }), true), (.Payment(.Unknown { last: 1, missing: 1 }), true)
+    ]
+    for (finding, is_last) in cases { assert finding.is_last() == is_last }
+}

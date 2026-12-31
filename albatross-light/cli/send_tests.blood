@@ -1,0 +1,446 @@
+namespace albatross_light.cli
+
+/// The start of a call that pays with the key in the file `key`.
+priv const SEND: str = "send unit --genesis genesis.dat --key key"
+
+/// The arguments for the payment in `fixtures/payments.json` if there are so many nodes, but with this amount. `more`
+/// are further ones.
+priv fn sending(nodes: u8, amount: str, more: [str]) -> Vec<str> {
+    let args = "$SEND ${known_nodes(nodes)} --amount $amount --fee 0.00138".split(" ")
+    args.append_cloned(["--to", PAID, "--message", "Thank you!"])
+    args.append_cloned(more.to_vec())
+    args
+}
+
+/// What the user is shown before the payment is sent. `known` is what comes after the recipient's address.
+priv fn shown_plan(amount: str, known: str, balance: str, left: str) -> str {
+    """
+        network           unit: its coins are worth nothing
+        from              $KEY_ADDRESS
+        to                $PAID
+        ${known}amount            $amount NIM
+        fee               0.00138 NIM
+        message           "Thank you!"
+                          everybody can read it, and it stays for ever
+        balance           $balance NIM, and $left NIM after that
+        time limit        it gets into one of the next 40 blocks, or never
+
+        """
+}
+
+priv const NOTHING_THERE: str = "                  nothing is at this address so far\n"
+
+/// The plan for the payment in the recording.
+priv fn first_plan() -> str {
+    shown_plan("12.50000", NOTHING_THERE, "5000001.50000", "4999988.99862")
+}
+
+test "send pays, and tells when the payment has arrived" {
+    provide { Sandbox } {
+        found_payments(3, 462, 100 * SECOND)?
+        let ran = run(sending(3, "12.5", ["--yes"]))?
+        assert ran.status == 0 && ran.err == """
+            ${beginning(462)}${first_plan()}handed to nodes over 3 connections
+
+            """
+        assert ran.out == """
+            hash              $SENT
+            last block        502, about 2026-12-30 19:44 UTC or later
+                              if this program stops early, look up the hash once that block is final,
+                              and don't send it again before that
+            in the chain      block 463, not final yet
+            final             it has arrived in block 463
+
+            """
+        assert handed_out(.Some(SENT))? == 3 && handed_out(.None)? == 3
+        assert std.sys.Clock.now() > 25 * SECOND && std.sys.Clock.now() < 28 * SECOND
+    }
+}
+
+test "send asks before it sends anything, and only a yes counts" {
+    for (typed, is_yes) in [
+        ("yes\n", true), ("yes\r\n", true), ("y\n", false), ("Yes\n", false), ("yes please\n", false), ("no\n", false)
+        ("\n", false),
+    ] {
+        provide { Sandbox, Keyboard(SECOND / 2) } {
+            found_payments(3, 462, 100 * SECOND)?
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text(typed)
+            let ran = run(sending(3, "12.5", []))?
+            let end = if is_yes {
+                "handed to nodes over 3 connections\n"
+            } else {
+                "albatross-light: the answer wasn't yes\nalbatross-light: nothing was sent\n"
+            }
+            assert ran.err == "${beginning(462)}${first_plan()}Send it? Type yes: $end"
+            assert ran.status == (if is_yes { 0 } else { 1 }) && (ran.out == "") == !is_yes
+            assert handed_out(.None)? == if is_yes { 3 } else { 0 }
+        }
+    }
+}
+
+/// The complaint of `send` with these arguments. It has to come before any node was called.
+priv fn refusal(args: [str]) -> str
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl, System, std.test.Asserts }
+    fails { std.Malformed, NotFound }
+{
+    let ran = run(args)?
+    assert ran.status == 1 && ran.out == ""
+    ran.err.strip_prefix("albatross-light: ")?.strip_suffix("\nalbatross-light: nothing was sent\n")?.clone()
+}
+
+test "send refuses what can't be right before it calls anybody" {
+    provide { Sandbox } {
+        std.sys.write_text("key", "$KEY\n")?
+        let good: Vec<str> = ["send", "unit", "--yes", "--key", "key", "--to", PAID, "--amount", "1"]
+        // If all is well, the next thing that is wrong is that no nodes are known.
+        assert run(good)?.err == "albatross-light: no nodes of UnitAlbatross are known: name some with --node\n"
+        let bad_amount = "is not an amount in NIM, like 12 or 0.5, with five decimal places at most"
+        let nothing = "the amount has to be more than 0"
+        let longest = "é".repeat(32)
+        // One digit is wrong.
+        let wrong = PAID.replace("NQ24 8", "NQ24 7")
+        let cases: Vec<(str, str, str)> = [
+            ("--amount", "0", nothing.clone()), ("--amount", "0.00000", nothing)
+            ("--amount", "0.000001", "\"0.000001\" $bad_amount"), ("--amount", "1,5", "\"1,5\" $bad_amount")
+            ("--amount", "1.500000", "\"1.500000\" $bad_amount"), ("--amount", "1e3", "\"1e3\" $bad_amount")
+            ("--amount", "1 000", "\"1 000\" $bad_amount"), ("--amount", "", "\"\" $bad_amount")
+            ("--amount", ".5", "\".5\" $bad_amount"), ("--amount", "5.", "\"5.\" $bad_amount")
+            ("--amount", "99999999999999999999", "\"99999999999999999999\" $bad_amount")
+            ("--amount", "21000000000.00001", "there aren't that many coins")
+            ("--fee", "x", "\"x\" $bad_amount")
+            ("--fee", "10.00001", "a fee of 10.00001 NIM must be a mistake, as 10 NIM is a lot"), ("--fee", "10", "")
+            ("--to", wrong.clone(),
+                "\"$wrong\" is not an address: its check digits don't fit, so something in it is wrong")
+            ("--to", "NQ24 8AAM", "\"NQ24 8AAM\" is not an address: it has to have 36 characters, not counting spaces")
+            ("--to", KEY_ADDRESS, "the key belongs to the address that is to be paid, and nobody can pay himself")
+            ("--to", albatross_light.account.STAKING_CONTRACT.to_text(),
+                "the staking contract doesn't take payments like this: it would fail and cost the fee")
+            ("--to", NOBODY.to_text(),
+                "nobody has the key of ${NOBODY.to_text()}, so coins that are sent there are lost")
+            ("--message", longest.clone(), ""), ("--message", "${longest}x", "the message has more than 64 bytes")
+            ("--key", "none", "none: No such file or directory"), ("--key", "-", "a key is only read from a file")
+        ]
+        for (name, value, complaint) in cases {
+            let args = good.clone()
+            if args.view_of().find_index({ arg => arg == name }) is .Some(at) {
+                args[at + 1] = value.clone()
+            } else {
+                args.append_cloned([name.clone(), value.clone()])
+            }
+            if complaint == "" { assert run(args)?.err.contains("no nodes of UnitAlbatross are known") }
+            else { assert refusal(args)? == complaint }
+        }
+        // Mainnet needs a word more, and that isn't of use for a question.
+        let real = "coins of mainnet are real money, and nobody has audited this program"
+        assert refusal(["send", "mainnet", "--yes", "--key", "key", "--to", PAID, "--amount", "1"])?
+            == "$real: to send them nevertheless, add --real-money"
+        let args: Vec<str> = ["send", "mainnet", "--key", "key", "--to", PAID, "--amount", "1", "--real-money"]
+        assert refusal(args)? == "nobody can be asked, as this isn't a terminal: use --yes to send without a question"
+        std.sys.Stdio.Capture.set_tty(true)
+        args.append_cloned(["--node", "x"])
+        assert run(args)?.err == "albatross-light: x: not an address like /dns4/seed.example.com/tcp/443/wss\n"
+        for args in [
+            "send unit", "send unit --key key --to $PAID", "send --amount 1 --key key --to x", "$SEND --amount 1"
+        ] {
+            assert run(args.split(" "))?.status == 2
+        }
+    }
+    provide { Sandbox, Permitting(0x1a4) } {
+        std.sys.write_text("key", KEY)?
+        assert refusal(["send", "unit", "--yes", "--key", "key", "--to", PAID, "--amount", "1"])?
+            == "key: others than its owner have access to it, so it isn't used: see chmod 600"
+    }
+}
+
+test "send refuses a payment that would fail" {
+    let contract = "NQ46 3DK6 EENG SN67 DUNU S4B5 7JJC PY4X 9602"
+    for (amount, to, complaint) in [
+        ("5000001.49863", PAID,
+            "$KEY_ADDRESS has only 5000001.50000 NIM, and this takes 5000001.50001 NIM with the fee")
+        ("1", contract, "the recipient is a vesting contract, which takes no payments: it would fail and cost the fee")
+        // The nodes can't prove anything about this one.
+        ("1", ALICE, "no answer: the nodes didn't answer, or didn't prove what they said")
+    ] {
+        provide { Sandbox } {
+            found_payments(1, 462, 100 * SECOND)?
+            let args = sending(1, amount, ["--yes"])
+            let at = args.view_of().find_index({ arg => arg == "--to" }) ?? 0
+            args[at + 1] = to.clone()
+            let ran = run(args)?
+            assert ran.status == 1 && ran.out == ""
+            assert ran.err == "${beginning(462)}albatross-light: $complaint\nalbatross-light: nothing was sent\n"
+            assert handed_out(.None)? == 0
+        }
+    }
+    // All that somebody has can be spent.
+    provide { Sandbox } {
+        found_payments(1, 462, SECOND / 2)?
+        let ran = run(sending(1, "5000001.49862", ["--yes"]))?
+        assert ran.err.contains("balance           5000001.50000 NIM, and 0 NIM after that\n")
+        assert handed_out(.None)? == 1
+    }
+}
+
+/// Answers in this block's time, for a sender with this account and such a recipient.
+priv fn checked(
+    sender: Option<albatross_light.account.Account>, recipient: Option<albatross_light.account.Account>, value: u64,
+) -> str fails { albatross_light.account.BadAddress } {
+    let plan = Plan { fee: 0, ..plan_for(value, PAID)? }
+    let one = albatross_light.lookup.Holdings { account: sender.clone(), ..empty_handed() }
+    let two = albatross_light.lookup.Holdings { account: recipient.clone(), ..empty_handed() }
+    let parties = check_parties(plan, block_1000(false, 0), one, two) catch { Unusable { reason } => return reason }
+    "${parties.number} ${parties.balance} ${parties.is_known}"
+}
+
+test "send looks at the kinds of both accounts" {
+    let basic: Option<albatross_light.account.Account> = .Some(.Basic { balance: 100 })
+    let vesting: Option<albatross_light.account.Account> = .Some(.Vesting(albatross_light.account.VestingContract {
+        balance: 1000, owner: someone(2), start_time: 0, time_step: 0, step_amount: 0, total_amount: 1000
+    }))
+    let lock: Option<albatross_light.account.Account> = .Some(.Htlc(albatross_light.account.HashedTimeLock {
+        balance: 1000, sender: someone(2), recipient: someone(3), hash_algorithm: .Sha256
+        hash_root: [1 for _ in 0..32], hash_count: 1, timeout: NOW, total_amount: 1000
+    }))
+    assert checked(basic, .None, 100)? == "1000 100 false" && checked(basic, basic, 100)? == "1000 100 true"
+    assert checked(basic, basic, 101)? == "$KEY_ADDRESS has only 0.00100 NIM, and this takes 0.00101 NIM"
+    assert checked(.None, basic, 1)? == "$KEY_ADDRESS has only 0 NIM, and this takes 0.00001 NIM"
+    let refusal = "which takes no payments: it would fail and cost the fee"
+    assert checked(basic, vesting, 1)? == "the recipient is a vesting contract, $refusal"
+    assert checked(basic, lock, 1)? == "the recipient is a hashed time lock, $refusal"
+    assert checked(vesting, basic, 1)? == "the key belongs to a contract, which can't pay like this"
+}
+
+test "if the user takes long to answer, send looks at both accounts again" {
+    // Meanwhile, 12.5 NIM and another fee were paid.
+    for (amount, left, is_enough) in [("12.5", "4999988.99862", true), ("4999990", "11.49862", false)] {
+        provide { Sandbox, Keyboard(14 * SECOND) } {
+            found_payments(3, 462, 28 * SECOND)?
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text("yes\n")
+            let ran = run(sending(3, amount, []))?
+            assert handed_out(.None)? == if is_enough { 3 } else { 0 }
+            if is_enough {
+                // This is another payment than the one in the recording, as it was signed later.
+                assert ran.status == UNSURE && handed_out(.Some(SENT))? == 0
+                assert ran.out.contains("last block        516, ")
+            } else {
+                let plan = shown_plan("4999990", NOTHING_THERE, "5000001.50000", left)
+                let has = "$KEY_ADDRESS has only 4999988.99362 NIM, and this takes 4999990.00138 NIM with the fee"
+                assert ran.status == 1 && ran.out == "" && ran.err == """
+                    ${beginning(462)}${plan}Send it? Type yes: albatross-light: $has
+                    albatross-light: nothing was sent
+
+                    """
+            }
+        }
+    }
+}
+
+test "if the program was stopped at the question, the payment is signed for the chain as it is now" {
+    for is_waiting in [true, false] {
+        // The answer is there at once after that. If the question has to be asked again, there is a second one.
+        let steps: Vec<(u64, Step)> = [(2 * SECOND, .Type("yes\n")), (14 * SECOND + 4 * GLANCE, .Type("yes\n"))]
+        provide { Sandbox, ConsoleInput, Script(steps), Stopped(SECOND, 14 * SECOND, is_waiting) } {
+            found_payments(3, 462, 20 * SECOND)?
+            std.sys.Stdio.Capture.set_tty(true)
+            let ran = run(sending(3, "12.5", []))?
+            assert ran.err.contains("Send it? Type yes: Send it? Type yes: handed to nodes") == is_waiting
+            assert ran.status == UNSURE && ran.out.contains("last block        516, ")
+        }
+    }
+}
+
+test "Ctrl-C ends send at any time, and says whether something was sent" {
+    // Before there is a connection, at the question, right after the answer, and once the payment is in a block.
+    for (end, answer_at, line) in [
+        (0u64, SECOND, "nothing was sent"), (2 * SECOND, 4 * SECOND, "nothing was sent")
+        (4 * SECOND, 4 * SECOND, "nothing was sent"), (SECOND / 2, SECOND / 5, "the payment can still arrive")
+        (3 * SECOND, SECOND / 5, "is in block 463, which isn't final yet")
+    ] {
+        provide { Sandbox, Keyboard(answer_at) } {
+            found_payments(1, 462, end)?
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text("yes\n")
+            let ran = run(sending(1, "12.5", []))?
+            let is_open = line != "nothing was sent"
+            assert std.sys.Clock.now() == end && ran.status == if is_open { UNSURE } else { 1 }
+            assert ran.err.contains(line) && ran.err.contains("\nalbatross-light: stopped\n")
+            // Whatever was handed out has been announced before.
+            assert handed_out(.None)? == if is_open { 1 } else { 0 }
+            assert ran.out.starts_with("hash              $SENT\n") == is_open
+        }
+    }
+}
+
+/// Has the first node come back at this time.
+priv layer Comeback(at: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock, albatross_light.testkit.Town } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64
+        fails { std.sys.IoError }
+    {
+        if std.sys.Clock.now() >= at {
+            albatross_light.testkit.Town.change { mut w => w.hosts[0].until = std.u64.MAX }
+        }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "an answer counts for a minute if there is no connection" {
+    for (back_at, is_sent) in [(10 * SECOND, true), (200 * SECOND, false)] {
+        // The only node is gone when the user answers.
+        provide { Sandbox, Keyboard(5 * SECOND), Comeback(back_at) } {
+            found_payments(1, 462, if is_sent { 24 * SECOND } else { 100 * SECOND })?
+            albatross_light.testkit.Town.change { mut w => w.hosts[0].until = 3 * SECOND }
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text("yes\n")
+            let ran = run(sending(1, "12.5", []))?
+            assert handed_out(.None)? == if is_sent { 1 } else { 0 }
+            if is_sent {
+                assert ran.status == UNSURE && !ran.err.contains("nothing was sent")
+            } else {
+                assert ran.status == 1 && ran.out == "" && ran.err.ends_with("""
+                    albatross-light: it took more than a minute to get up to date again
+                    albatross-light: nothing was sent
+
+                    """)
+                // The user is told right away.
+                let now = std.sys.Clock.now()
+                assert now >= 65 * SECOND && now < 66 * SECOND
+            }
+        }
+    }
+    // The clock stands still while the computer sleeps, but the chain doesn't.
+    provide { Sandbox } {
+        found_payments(1, 462, 100 * SECOND)?
+        let s = session_among(1)?
+        defer s.client.close()
+        while std.sys.Clock.now() < 61 * SECOND { go_on(mut s, .Some(61 * SECOND))? }
+        let (now, head) = (std.sys.Clock.now(), head_number(s))
+        for (time, blocks, counts) in [
+            (0u64, 0u32, true), (PROMPT - 1, 0, true), (PROMPT, 0, false), (0, 60, true), (0, 61, false)
+        ] {
+            assert still_counts(now - time, head - blocks, s) == counts
+        }
+    }
+}
+
+/// Has the first node know nothing any more from this time on.
+priv layer Speechless(from: u64): std.sys.Poll needs { std.sys.Poll, std.sys.Clock, albatross_light.testkit.Town } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64
+        fails { std.sys.IoError }
+    {
+        if std.sys.Clock.now() >= from { albatross_light.testkit.Town.change { mut w => w.hosts[0].replies = [] } }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "an answer counts for a minute if the last node says nothing about the balance and leaves" {
+    provide { Sandbox, Keyboard(5 * SECOND), Speechless(3 * SECOND) } {
+        found_payments(1, 462, 100 * SECOND)?
+        albatross_light.testkit.Town.change { mut w => w.hosts[0].until = 7 * SECOND }
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        let ran = run(sending(1, "12.5", []))?
+        assert ran.status == 1 && ran.out == "" && ran.err.ends_with("""
+            albatross-light: it took more than a minute to get up to date again
+            albatross-light: nothing was sent
+
+            """)
+        let now = std.sys.Clock.now()
+        assert handed_out(.None)? == 0 && now >= 65 * SECOND && now < 66 * SECOND
+    }
+}
+
+test "if the hash can't be shown, nothing is sent" {
+    for (out_until, err_until) in [(0u64, std.u64.MAX), (0, 0)] {
+        provide { Sandbox, Attentive, Unread(out_until, err_until) } {
+            found_payments(1, 462, 100 * SECOND)?
+            let ran = run(sending(1, "12.5", ["--yes"]))?
+            assert ran.status == 1 && handed_out(.None)? == 0 && ran.out == ""
+            let end = "albatross-light: cannot go on: Broken pipe\nalbatross-light: nothing was sent\n"
+            assert ran.err.ends_with(end) == (err_until > 0)
+        }
+    }
+}
+
+test "the key is read again before the payment is signed" {
+    provide { Sandbox } {
+        let plan = plan_for(12_50000, PAID)?
+        let policy = albatross_light.block.Policy.unit()
+        for (text, complaint) in [
+            ("$KEY\n", ""), ("${"ab".repeat(32)}\n", "the file has another key than before")
+            ("ab", "key: not a key file: that has 64 hex digits and nothing else")
+        ] {
+            std.sys.write_text("key", text)?
+            let signed = try sign_payment(plan, 462, policy)
+            assert if signed is .Err(why) { why.reason == complaint } else { complaint == "" }
+        }
+        std.sys.Fs.remove("key")?
+        assert (try sign_payment(plan, 462, policy)) is .Err(why) && why.reason == "key: No such file or directory"
+    }
+}
+
+test "a payment is for one network only" {
+    for (network, id) in [
+        (Network.Mainnet, albatross_light.block.NetworkId.MainAlbatross), (.Testnet, .TestAlbatross)
+        (.Unit, .UnitAlbatross)
+    ] {
+        assert transfer_of(Plan { network, ..plan_for(1, PAID)? }, 0).network == id
+    }
+}
+
+test "a payment can only get into the next blocks" {
+    let (unit, main) = (albatross_light.block.Policy.unit(), albatross_light.block.Policy.for_network(.MainAlbatross))
+    for (head, policy, last) in [
+        (462u32, unit, 502u32), (3_032_010, main, 3_032_610), (10_000, main, 10_600)
+        // At the start of a chain, no time is early enough for less than the whole window.
+        (0, main, 7199), (6_600, main, 7_200), (std.u32.MAX, main, std.u32.MAX - 1)
+    ] {
+        assert last_after(head, policy) == last
+    }
+    provide { Sandbox } {
+        std.sys.write_text("key", KEY)?
+        let signed = sign_payment(plan_for(1, PAID)?, 462, unit)?
+        assert albatross_light.transaction.last_block(signed.transfer.validity_start, unit) == 502
+    }
+}
+
+test "what has to be known before a payment is agreed to is shown" {
+    let parties = Parties { number: 10_000, time: NOW, balance: 20_00000, is_known: true }
+    let main = albatross_light.block.Policy.for_network(.MainAlbatross)
+    let plan = Plan { network: .Mainnet, fee: 0, message: [], ..plan_for(5_00000, PAID)? }
+    assert plan_text(plan, parties, main) == """
+        network           mainnet: this is real money
+        from              $KEY_ADDRESS
+        to                $PAID
+        amount            5 NIM
+        fee               none
+        balance           20 NIM, and 15 NIM after that
+        time limit        it gets into one of the next 600 blocks, or never
+
+        """
+    let test_plan = Plan { network: .Testnet, message: std.bytes.of_str("\u{1b}[2J\""), ..plan_for(5_00000, PAID)? }
+    let text = plan_text(test_plan, parties, main)
+    assert text.starts_with("network           testnet: its coins are worth nothing\n")
+    assert text.contains("message           \"\\x1b[2J\\\"\"\n") && !text.contains("nothing is at")
+}
+
+test "send says at the question that it is about real money" {
+    for (network, question) in [
+        (Network.Mainnet, "This is real money. Send it? Type yes: ")
+        (.Testnet, "blocks, or never\nSend it? Type yes: ")
+    ] {
+        provide { Sandbox, Keyboard(SECOND) } {
+            found_payments(1, 462, 100 * SECOND)?
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text("no\n")
+            let s = session_among(1)?
+            defer s.client.close()
+            assert make_payment(mut s, Plan { network, is_agreed: false, ..plan_for(12_50000, PAID)? })? == 1
+            let told = std.sys.Stdio.Capture.stderr_text()?
+            assert told.contains(question)
+        }
+    }
+}

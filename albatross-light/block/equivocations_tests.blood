@@ -1,0 +1,81 @@
+namespace albatross_light.block
+
+/// The proofs in the bodies of `bodies.json`, each with its kind.
+priv fn sample_proofs() -> Vec<(str, Vec<u8>)>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed }
+{
+    let raw = albatross_light.testkit.load("bodies.json")?
+    let bodies = std.json.Cursor.new(raw).field("bodies")?
+    let found: Vec<(str, Vec<u8>)> = []
+    while bodies.next_elem()? is .Some(body) {
+        if body.opt_field("proofs")? is .Some(listed) {
+            let proofs = listed
+            while proofs.next_elem()? is .Some(c) { found.push((c.field("kind")?.as_str()?, bytes_of(c, "bytes")?)) }
+        }
+    }
+    found
+}
+
+/// How many bytes the proof at the start takes.
+priv fn proof_size(bytes: [u8]) -> Result<u64, DecodeError> {
+    let r = std.bytes.Reader.new(bytes)
+    match try skip_equivocation_proof(mut r) {
+        .Ok(_) => .Ok(r.pos()),
+        .Err(e) => .Err(e),
+    }
+}
+
+test "proofs of broken rules are read up to their end" {
+    provide { std.sys.SystemFs } {
+        let kinds: Vec<str> = []
+        for (kind, bytes) in sample_proofs()? {
+            assert proof_size(bytes) == .Ok(bytes.len())
+            let longer = bytes.clone()
+            longer.push_bytes([0, 1, 2])
+            assert proof_size(longer) == .Ok(bytes.len())
+            for len in 0..bytes.len() { assert proof_size(bytes[..len]) == .Err(.UnexpectedEnd) }
+            kinds.push(kind.clone())
+        }
+        assert kinds == ["fork", "double proposal", "double vote", "fork", "double proposal", "double vote"]
+    }
+}
+
+test "proofs with values out of range are refused" {
+    provide { std.sys.SystemFs } {
+        let samples = sample_proofs()?
+        for i in 0u64..3 {
+            let bytes = samples[i].1.clone()
+            assert bytes[0] == i
+            bytes[0] = 3
+            assert proof_size(bytes) == .Err(.BadVariant)
+        }
+        // The kind, the address, the network, the number 232 in two bytes, the round, the step.
+        let vote = samples[2].1.clone()
+        for step in 0u64..256 {
+            vote[25] = step.to_u8()
+            assert proof_size(vote) == (if step >= 2 && step <= 4 { .Ok(vote.len()) } else { .Err(.BadVariant) })
+        }
+        vote[25] = 3
+        vote[21] = 8
+        assert proof_size(vote) == .Err(.UnknownNetwork)
+        vote[21] = 7
+        assert vote[26] == 0
+        vote[26] = 2
+        assert proof_size(vote) == .Err(.BadOption)
+    }
+}
+
+test "a proof with any byte changed is read or refused, and nothing else happens" {
+    provide { std.sys.SystemFs } {
+        for (_, bytes) in sample_proofs()? {
+            let damaged = bytes.clone()
+            for at in 0..bytes.len() {
+                for value in [0u8, 1, 0x7f, 0x80, 0xff, bytes[at] ^ 1, bytes[at] ^ 0x10] {
+                    damaged[at] = value
+                    assert proof_size(damaged) is .Err(_) | .Ok(_)
+                }
+                damaged[at] = bytes[at]
+            }
+        }
+    }
+}

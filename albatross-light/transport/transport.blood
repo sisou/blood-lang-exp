@@ -1,0 +1,526 @@
+/// The event loop: sockets, name lookups, time limits and signals.
+namespace albatross_light.transport
+
+/// The services of the operating system that connections need.
+pub bundle Services = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, Names }
+
+/// How far a connection came.
+@derive(Copy, Eq, Show)
+pub enum Stage { Lookup, Connect, Tls, Upgrade, Open }
+
+/// Why a connection ended or never came to be.
+@derive(Eq, Show)
+pub enum Why {
+    /// This side closed it.
+    Local
+    /// The name has no address, or the resolver didn't find out.
+    NoAddress
+    /// No address could be reached. This is one of the failures.
+    Unreachable { kind: std.sys.IoKind }
+    /// It took too long.
+    TimedOut { stage: Stage }
+    Tls { error: tls.Error }
+    WebSocket { fault: WsFault }
+    /// The server closed the WebSocket, with the status in its Close frame if there was one.
+    Goodbye { code: Option<u16> }
+    /// The server closed the connection without saying goodbye.
+    Ended
+    /// The connection broke.
+    Broken { kind: std.sys.IoKind }
+    /// The server didn't take any bytes for a long time.
+    Stalled
+}
+
+/// What happened. A connection's events are `Opened`, any number of `Data` and `Drained`, and
+/// `Closed`, which is always its last; one that never opened only has `Closed`.
+@derive(Eq, Show)
+pub enum Event {
+    Opened { id: u64 }
+    /// The server sent these bytes. How they are cut says nothing.
+    Data { id: u64, bytes: Vec<u8> }
+    /// There is room again after `send` refused.
+    Drained { id: u64 }
+    Closed { id: u64, why: Why }
+    /// The user pressed Ctrl-C, which is `Int`, or the program was asked to end.
+    Interrupted(std.sys.Signal)
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// How long a name lookup may take.
+priv const LOOKUP_TIME: u64 = 10 * SECOND
+/// How long to try each address of a host.
+priv const CONNECT_TIME: u64 = 5 * SECOND
+/// For TLS and the upgrade together.
+priv const HANDSHAKE_TIME: u64 = 10 * SECOND
+/// How long a server may take no bytes while there are some for it.
+priv const STALL_TIME: u64 = 30 * SECOND
+/// How long to wait for the server's side of a goodbye.
+priv const LINGER_TIME: u64 = 2 * SECOND
+/// `send` refuses while more bytes than this wait to be written.
+priv const MAX_UNSENT: u64 = 1024 * 1024
+
+/// How much is read from a connection before the others get their turn.
+priv const MAX_READ: u64 = 65536
+
+/// The token that signals wake the loop with. Those of connections are their ids.
+priv const SIGNALS: std.sys.Token = std.sys.Token { raw: 0 }
+
+/// How often the loop looks after the threads that look names up. There is mostly none.
+priv const LOOKUP_TICK: u64 = SECOND / 50
+
+/// One connection, from the call of `dial` to its `Closed` event.
+priv struct Conn {
+    priv id: u64
+    priv address: Address
+    priv stage: Stage
+    /// Whether `close` was called.
+    priv closing: bool
+    /// The addresses that weren't tried yet, the next one last.
+    priv targets: Vec<std.sys.SocketAddr>
+    priv fd: Option<std.os.Fd>
+    /// The state machines, once there is a connection: none or one.
+    priv pipe: Vec<Pipe>
+    /// When to give up.
+    priv deadline: u64
+    /// Whether the socket is watched for room to write.
+    priv watches_room: bool
+    /// Whether `send` refused since there was room.
+    priv refused: bool
+}
+
+/// A name lookup that another thread does for a connection.
+priv struct Lookup {
+    priv id: u64
+    priv thread: std.sys.Thread<Vec<str>>
+}
+
+/// All connections.
+pub struct Transport {
+    priv roots: std.sync.Shared<tls.TrustStore>
+    priv poller: std.sys.Poller
+    priv ready: Vec<std.sys.PollEvent>
+    priv inbox: std.bytes.Bytes
+    priv signals: std.sys.SignalWatcher
+    priv next_id: u64
+    priv conns: Vec<Conn>
+    priv lookups: Vec<Lookup>
+    /// Events that happened outside of `poll`.
+    priv early: Vec<Event>
+}
+
+/// An event loop without connections. TLS trusts these roots. From now on, Ctrl-C is an event.
+/// Open it before the program starts threads: they'd take the signals otherwise.
+pub fn Transport.open(move roots: tls.TrustStore) -> Transport needs { Services } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    let t = Transport {
+        roots: std.sync.Shared.new(move roots)
+        poller
+        ready: Vec.with_capacity(64)
+        inbox: std.bytes.Bytes.new()
+        signals
+        next_id: 1
+        conns: Vec.new_linear()
+        lookups: Vec.new_linear()
+        early: []
+    }
+    errdefer t.shutdown()
+    if std.sys.Signals.poll_fd(t.signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut t.poller, fd, SIGNALS, .of(.Readable))?
+    }
+    t
+}
+
+/// Starts to connect. Whatever comes of it, `poll` tells under the returned id.
+pub fn Transport.dial(mut t: Transport, address: Address) -> u64 needs { Services } {
+    let id = t.next_id
+    t.next_id += 1
+    let now = std.sys.Clock.now()
+    t.conns.push_linear(Conn {
+        id
+        address: address.clone()
+        stage: .Lookup
+        closing: false
+        targets: []
+        fd: .None
+        pipe: Vec.new_linear()
+        deadline: now + LOOKUP_TIME
+        watches_room: false
+        refused: false
+    })
+    let i = t.conns.len() - 1
+    if (try std.sys.IpAddr.parse(address.host)) is .Ok(ip) {
+        t.conns[i].targets.push(.from_ip(ip, address.port))
+        t.connect_next(i, .NoAddress)
+    } else {
+        match move Names.look_up(address.host) {
+            .Now { addresses } => t.end_lookup(id, addresses)
+            .Later { thread } => t.lookups.push_linear(Lookup { id, thread })
+        }
+    }
+    id
+}
+
+/// Queues bytes for a server, as one frame. Returns false if it took nothing because too much is
+/// waiting already, in which case a `Drained` event follows, or because the connection isn't open.
+pub fn Transport.send(mut t: Transport, id: u64, bytes: [u8]) -> bool needs { Services } fails { std.sys.IoError } {
+    let .Some(i) = t.find(id) else { return false }
+    if !(t.conns[i].stage is .Open) || t.conns[i].closing { return false }
+    if t.conns[i].pipe[0].unsent() > MAX_UNSENT {
+        t.conns[i].refused = true
+        return false
+    }
+    t.queue_frame(i, OP_BINARY, bytes)?
+    true
+}
+
+/// Says goodbye after what was sent. The `Closed` event comes once the server answered, or without
+/// an answer after a while. Until then the connection has no other events.
+pub fn Transport.close(mut t: Transport, id: u64) needs { Services } fails { std.sys.IoError } {
+    let .Some(i) = t.find(id) else { return }
+    if t.conns[i].closing { return }
+    if !(t.conns[i].stage is .Open) {
+        t.end(i, .Local)
+        return
+    }
+    t.queue_frame(i, OP_CLOSE, CLOSE_NORMAL)?
+    t.conns[i].closing = true
+    t.conns[i].deadline = std.sys.Clock.now() + LINGER_TIME
+}
+
+/// The status 1000 of a Close frame.
+priv const CLOSE_NORMAL: [u8; 2] = b"\x03\xe8"
+
+/// Writes what was queued, waits for something to happen, and puts it into `events`, which is
+/// emptied before. Returns without events once the clock reaches `until`, and also now and then
+/// without a reason. It only fails if the system can't poll at all.
+pub fn Transport.poll(mut t: Transport, mut events: Vec<Event>, until: Option<u64>)
+    needs { Services }
+    fails { std.sys.IoError }
+{
+    events.clear()
+    let i: u64 = 0
+    while i < t.conns.len() {
+        // A connection that fails is replaced with the last one.
+        if t.flush(i) { i += 1 }
+    }
+    let now = std.sys.Clock.now()
+    let next = until.unwrap_or(std.u64.MAX)
+    if !t.lookups.is_empty() { next = std.num.min(next, now + LOOKUP_TICK) }
+    for conn in t.conns { next = std.num.min(next, conn.deadline) }
+    let wait: Option<u64> = if !t.early.is_empty() || next <= now {
+        .Some(0)
+    } else if next == std.u64.MAX {
+        .None
+    } else {
+        .Some(next - now)
+    }
+    let ready = std.mem.take(mut t.ready)
+    let _ = std.sys.Poll.wait(mut t.poller, mut ready, wait)?
+    for event in ready {
+        if t.find(event.token.raw) is .Some(i) { t.on_ready(i, event) }
+    }
+    t.ready = move ready
+    while std.sys.Signals.try_recv(t.signals)? is .Some(signal) { t.early.push(.Interrupted(signal)) }
+    t.end_lookups()
+    t.expire()
+    events.append_move(std.mem.take(mut t.early))
+}
+
+/// Says goodbye to all servers and waits a little for their answers. Returns whether lookups still run.
+/// They can't be stopped, and may take half a minute.
+pub fn Transport.disconnect(mut t: Transport) -> bool needs { Services } {
+    // Those that aren't open yet are gone at once, which moves the others.
+    for id in [conn.id for conn in t.conns] { t.close(id) ?? () }
+    let events: Vec<Event> = []
+    while !t.conns.is_empty() {
+        t.poll(mut events, .None) catch { std.sys.IoError { .. } => break }
+    }
+    t.end_lookups()
+    !t.lookups.is_empty()
+}
+
+/// Says goodbye to all servers and gives everything back. Then Ctrl-C ends the program again, because the
+/// lookups that still run have to be waited for.
+pub fn Transport.shutdown(move t: Transport) needs { Services } {
+    let _ = t.disconnect()
+    let Transport { roots, poller, signals, conns, lookups, .. } = move t
+    Vec.drain_with(move conns) { move conn => conn.discard() }
+    std.sys.Signals.close(move signals) ?? ()
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sync.Shared.release(move roots)
+    Vec.drain_with(move lookups) { move lookup => { let _ = lookup.thread.join() } }
+}
+
+/// The place of a connection.
+priv fn Transport.find(t: Transport, id: u64) -> Option<u64> {
+    for i in 0..t.conns.len() {
+        if t.conns[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes the results of the lookups that are done.
+priv fn Transport.end_lookups(mut t: Transport) needs { Services } {
+    let k: u64 = 0
+    while k < t.lookups.len() {
+        if !t.lookups[k].thread.is_finished() {
+            k += 1
+            continue
+        }
+        let Lookup { id, thread } = t.lookups.swap_remove(k) catch { NotFound {} => return }
+        t.end_lookup(id, thread.join())
+    }
+}
+
+/// Connects to a host whose addresses were found.
+priv fn Transport.end_lookup(mut t: Transport, id: u64, found: Vec<str>) needs { Services } {
+    // Nobody waits for them if the connection was closed or timed out.
+    let .Some(i) = t.find(id) else { return }
+    let port = t.conns[i].address.port
+    // Tried from the back: IPv4 first, because many machines have no route for IPv6.
+    for family in [std.sys.IpFamily.V6, .V4] {
+        for text in found {
+            if (try std.sys.IpAddr.parse(text)) is .Ok(ip) && ip.family() == family {
+                t.conns[i].targets.push(.from_ip(ip, port))
+            }
+        }
+    }
+    t.connect_next(i, .NoAddress)
+}
+
+/// Tries the next address of a connection. If there is none, it ends for the given reason.
+priv fn Transport.connect_next(mut t: Transport, i: u64, move why: Why) needs { Services } {
+    t.conns[i].stage = .Connect
+    while (try t.conns[i].targets.pop()).ok() is .Some(target) {
+        match move (try t.start_socket(i, target)) {
+            .Ok(_) => return,
+            // That there is no way for IPv6 says less than why the IPv4 address before it failed.
+            .Err(error) => if why is .NoAddress { why = .Unreachable { kind: error.kind } }
+        }
+    }
+    t.end(i, why)
+}
+
+/// Starts to connect to an address.
+priv fn Transport.start_socket(mut t: Transport, i: u64, target: std.sys.SocketAddr)
+    needs { Services }
+    fails { std.sys.IoError }
+{
+    let fd = match move std.sys.Net.connect_start(target)? {
+        // Also for this one, the poller reports soon that there is room to write.
+        .Connected { fd } => fd,
+        .InProgress { fd } => fd,
+    }
+    let watched = try std.sys.Poll.register_fd(mut t.poller, fd.borrow(), .{ raw: t.conns[i].id }, .of(.Writable))
+    if watched is .Err(error) {
+        std.sys.Net.close_quiet(move fd)
+        fail error.clone()
+    }
+    match move std.mem.replace(mut t.conns[i].fd, .Some(fd)) {
+        .Some(old) => std.sys.Net.close_quiet(move old),
+        .None => {}
+    }
+    t.conns[i].watches_room = true
+    t.conns[i].deadline = std.sys.Clock.now() + CONNECT_TIME
+}
+
+/// Closes the socket of a connection, if it has one.
+priv fn Transport.close_socket(mut t: Transport, i: u64) needs { Services } {
+    match move std.mem.take(mut t.conns[i].fd) {
+        .Some(fd) => {
+            std.sys.Poll.deregister_fd(mut t.poller, fd.borrow()) ?? ()
+            std.sys.Net.close_quiet(move fd)
+        }
+        .None => {}
+    }
+}
+
+/// Acts on what the poller says about a socket. Room to write needs nothing: `poll` writes anyway.
+priv fn Transport.on_ready(mut t: Transport, i: u64, event: std.sys.PollEvent) needs { Services } {
+    if t.conns[i].stage is .Connect {
+        t.on_connected(i)
+    } else if event.readable || event.hangup || event.error {
+        t.read(i)
+    }
+}
+
+/// Goes on once the attempt to connect came to a result.
+priv fn Transport.on_connected(mut t: Transport, i: u64) needs { Services } {
+    let result = try t.begin_pipe(i)
+    match move result {
+        .Ok(_) => {}
+        .Err(error) => {
+            t.close_socket(i)
+            t.connect_next(i, .Unreachable { kind: error.kind })
+        }
+    }
+}
+
+/// Checks that the socket is connected and starts TLS or the WebSocket on it.
+priv fn Transport.begin_pipe(mut t: Transport, i: u64) needs { Services } fails { std.sys.IoError } {
+    let .Some(fd) = t.conns[i].fd else { return }
+    std.sys.Net.connect_finish(fd)?
+    let address = t.conns[i].address.clone()
+    let random = random_bytes(48)?
+    let nonce: [u8; 16] = [0; 16]
+    for k in 0..16 { nonce[k] = random[k] }
+    let handshake = if address.secure { t.start_tls(address.host, random[16..48])? } else { Vec.new_linear() }
+    t.conns[i].pipe.push_linear(Pipe.open(address, nonce, move handshake))
+    t.conns[i].stage = t.conns[i].pipe[0].stage()
+    t.conns[i].deadline = std.sys.Clock.now() + HANDSHAKE_TIME
+}
+
+/// TLS that wants to see a certificate for the host.
+priv fn Transport.start_tls(t: Transport, host: str, random: [u8]) -> Vec<tls.TlsHandshake>
+    needs { Services }
+    fails { std.sys.IoError }
+{
+    let name = tls.ServerName.parse(host) catch { _ => fail std.sys.io(.Invalid, host) }
+    let seed: [u8; 32] = [0; 32]
+    for k in 0..32 { seed[k] = random[k] }
+    let client = tls.Client.from_shared(name, t.roots.share(), [], [])
+    let handshake: Vec<tls.TlsHandshake> = Vec.new_linear()
+    handshake.push_linear(client.handshake(seed, std.sys.Clock.wall()))
+    client.close()
+    handshake
+}
+
+/// Reads what a server sent, once.
+priv fn Transport.read(mut t: Transport, i: u64) needs { Services } {
+    let .Some(fd) = t.conns[i].fd else { return }
+    t.inbox.clear()
+    let result = try std.sys.Net.recv_upto(fd, mut t.inbox, MAX_READ)
+    if result is .Err(error) {
+        if !(error.kind is .WouldBlock) { t.end(i, .Broken { kind: error.kind }) }
+        return
+    }
+    if t.inbox.is_empty() {
+        t.end(i, .Ended)
+        return
+    }
+    let id = t.conns[i].id
+    let data: Vec<u8> = []
+    let received = try t.conns[i].pipe[0].receive(t.inbox.view_of(), mut data)
+    if !t.conns[i].closing {
+        let was_open = t.conns[i].stage is .Open
+        // The server may have opened, sent and closed at once.
+        if !was_open && t.conns[i].pipe[0].was_open() {
+            t.conns[i].stage = .Open
+            t.conns[i].deadline = std.u64.MAX
+            t.early.push(.Opened { id })
+        } else if !was_open {
+            t.conns[i].stage = t.conns[i].pipe[0].stage()
+        }
+        if !data.is_empty() { t.early.push(.Data { id, bytes: data }) }
+    }
+    if received is .Err(why) {
+        t.end(i, why.clone())
+    } else if t.conns[i].pipe[0].is_closed() {
+        let code = t.conns[i].pipe[0].close_code()
+        if !t.conns[i].closing { t.queue_frame(i, OP_CLOSE, CLOSE_NORMAL) ?? () }
+        t.end(i, .Goodbye { code })
+    } else if t.conns[i].pipe[0].unsent() <= MAX_UNSENT && t.conns[i].pipe[0].take_ping() is .Some(payload) {
+        t.queue_frame(i, OP_PONG, payload) ?? ()
+    }
+}
+
+/// Queues a frame with a new mask.
+priv fn Transport.queue_frame(mut t: Transport, i: u64, opcode: u8, payload: [u8])
+    needs { Services }
+    fails { std.sys.IoError }
+{
+    let random = random_bytes(4)?
+    t.conns[i].pipe[0].send(opcode, payload, [random[0], random[1], random[2], random[3]])
+}
+
+/// Writes what the socket takes. Returns whether the connection is still there.
+priv fn Transport.flush(mut t: Transport, i: u64) -> bool needs { Services } {
+    if t.conns[i].pipe.is_empty() { return true }
+    let result = try t.write_some(i)
+    if result is .Err(error) {
+        t.end(i, .Broken { kind: error.kind })
+        return false
+    }
+    true
+}
+
+/// Writes what the socket takes, and has it watched for room if that wasn't all.
+priv fn Transport.write_some(mut t: Transport, i: u64) needs { Services } fails { std.sys.IoError } {
+    let .Some(fd) = t.conns[i].fd else { return }
+    let progress = false
+    while t.conns[i].pipe[0].unsent() > 0 {
+        let n = std.sys.Net.send_from(fd, t.conns[i].pipe[0].out, t.conns[i].pipe[0].sent) catch {
+            error => if error.kind is .WouldBlock { break } else { fail error }
+        }
+        t.conns[i].pipe[0].sent += n
+        progress = true
+    }
+    let unsent = t.conns[i].pipe[0].unsent()
+    if t.conns[i].watches_room != (unsent > 0) {
+        let interest = std.sys.Interest.of(.Readable)
+        if unsent > 0 { interest = interest.with(.Writable) }
+        std.sys.Poll.modify_fd(mut t.poller, fd.borrow(), .{ raw: t.conns[i].id }, interest)?
+        t.conns[i].watches_room = unsent > 0
+    }
+    if t.conns[i].stage is .Open && !t.conns[i].closing {
+        if unsent == 0 {
+            t.conns[i].deadline = std.u64.MAX
+        } else if progress || t.conns[i].deadline == std.u64.MAX {
+            t.conns[i].deadline = std.sys.Clock.now() + STALL_TIME
+        }
+        if t.conns[i].refused && unsent <= MAX_UNSENT / 2 {
+            t.conns[i].refused = false
+            t.early.push(.Drained { id: t.conns[i].id })
+        }
+    }
+}
+
+/// Acts on the time limits that have passed.
+priv fn Transport.expire(mut t: Transport) needs { Services } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < t.conns.len() {
+        if t.conns[i].deadline > now {
+            i += 1
+            continue
+        }
+        match t.conns[i].stage {
+            .Connect => {
+                t.close_socket(i)
+                t.connect_next(i, .TimedOut { stage: .Connect })
+            }
+            .Open => t.end(i, .Stalled)
+            stage => t.end(i, .TimedOut { stage })
+        }
+    }
+}
+
+/// Forgets a connection. What is left to write, like TLS's last message, gets one chance.
+priv fn Transport.end(mut t: Transport, i: u64, move why: Why) needs { Services } {
+    if !t.conns[i].pipe.is_empty() {
+        t.conns[i].pipe[0].close_tls()
+        // The connection ends in any case.
+        t.write_some(i) ?? ()
+    }
+    t.close_socket(i)
+    let conn = t.conns.swap_remove(i) catch { NotFound {} => return }
+    t.early.push(.Closed { id: conn.id, why: if conn.closing { .Local } else { why } })
+    conn.discard()
+}
+
+/// Gives back what a connection holds.
+priv fn Conn.discard(move conn: Conn) needs { std.sys.Net } {
+    let Conn { fd, pipe, .. } = move conn
+    Vec.drain_with(move pipe) { move pipe => pipe.abort() }
+    match move fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => {}
+    }
+}
+
+/// Bytes nobody can predict.
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Random.bytes(n) catch { error => fail std.sys.io_of(error.code, "random") }
+}

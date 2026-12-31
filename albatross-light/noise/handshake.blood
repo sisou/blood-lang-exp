@@ -1,0 +1,247 @@
+/// The Noise handshake `XX` from the side that dials, and the payloads that tie it to the nodes' identities.
+/// See revision 34 of the Noise specification, and `src/io/handshake.rs` and `src/protocol.rs` of the crate
+/// `libp2p-noise`.
+namespace albatross_light.noise
+
+/// The name is exactly as long as a hash, so the handshake starts with it as it is.
+priv const PROTOCOL: str = "Noise_XX_25519_ChaChaPoly_SHA256"
+
+/// What a node signs together with its static key.
+priv const SIGNED_PREFIX: str = "noise-libp2p-static-key:"
+
+/// How much longer a text gets when it is encrypted.
+priv const TAG_LEN: u64 = 16
+
+/// The length of the node's message with an empty payload: two keys, the second encrypted, and a tag.
+priv const MIN_ANSWER: u64 = 32 + 32 + TAG_LEN + TAG_LEN
+
+/// A key of ChaCha20-Poly1305 and how often it was used. That count goes into each message, so messages can
+/// only be opened in the order in which they were sealed.
+pub struct Cipher {
+    /// In a box, so that moving the cipher leaves no copy of the key behind.
+    priv key: Box<[u8; 32]>
+    priv used: u64
+}
+
+/// A cipher that has no key yet.
+priv fn Cipher.blank() -> Cipher { Cipher { key: Box.new([0; 32]), used: 0 } }
+
+/// The nonce for the next message. There is none once the key is used up: the count never starts again, and
+/// Noise reserves its last value.
+priv fn Cipher.next_nonce(mut c: Cipher) -> Option<[u8; 12]> {
+    if c.used == std.u64.MAX { return .None }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..8u64 { nonce[4 + i] = (c.used >> (8 * i)).to_u8() }
+    c.used += 1
+    .Some(nonce)
+}
+
+/// Appends `plain`, encrypted, and a tag, which also covers `context`. Returns false if that isn't possible
+/// because the key is used up.
+pub fn Cipher.seal(mut c: Cipher, context: [u8], plain: [u8], mut out: Vec<u8>) -> bool {
+    let .Some(nonce) = c.next_nonce() else { return false }
+    let start = out.len()
+    let end = start + plain.len() + TAG_LEN
+    out.resize_u8(end, 0)
+    let place = out.slice_mut(start, end)
+    (try std.crypto.chacha20_poly1305_seal_into(c.key.view(), nonce, context, plain, mut place)).is_ok()
+}
+
+/// Appends what was sealed. Returns false and appends nothing if this isn't the next message that the other
+/// side sealed for this context.
+pub fn Cipher.open(mut c: Cipher, context: [u8], sealed: [u8], mut plain: std.bytes.Bytes) -> bool {
+    let .Some(nonce) = c.next_nonce() else { return false }
+    (try std.crypto.chacha20_poly1305_open(c.key.view(), nonce, context, sealed, mut plain)).is_ok()
+}
+
+/// Overwrites the key.
+pub fn Cipher.wipe(mut c: Cipher) {
+    let key = c.key.view_of_mut()
+    std.mem.volatile_zero(mut key[0])
+}
+
+/// What both sides know at some point of the handshake. = `SymmetricState` in `src/symmetricstate.rs` of the
+/// crate `snow`
+pub struct Symmetric {
+    /// The hash of everything that was sent.
+    priv hash: [u8; 32]
+    /// Depends on all shared secrets so far. The next keys are derived from it.
+    priv chain: [u8; 32]
+    priv cipher: Cipher
+}
+
+/// The state before the first message, with an empty prologue. There is no key yet.
+pub fn Symmetric.new() -> Symmetric {
+    let s = Symmetric { hash: [0; 32], chain: [0; 32], cipher: Cipher.blank() }
+    let _ = std.slice.copy_bytes(mut s.hash, PROTOCOL)
+    let _ = std.slice.copy_bytes(mut s.chain, PROTOCOL)
+    s.mix_hash("")
+    s
+}
+
+/// Takes note of something that was sent.
+pub fn Symmetric.mix_hash(mut s: Symmetric, sent: [u8]) {
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(s.hash)
+    hasher.update(sent)
+    hasher.finish_into_wipe(mut s.hash)
+}
+
+/// Changes to a new key that also depends on what a secret of one side and a public key of the other share.
+pub fn Symmetric.mix_key(mut s: Symmetric, secret: [u8; 32], public: [u8; 32]) fails { ChannelError } {
+    let shared: [u8; 32] = [0; 32]
+    // It fails if the result is zero. This takes a public key that was made for it.
+    std.crypto.x25519_shared_into(secret, public, mut shared) catch { _ => fail .BadHandshake }
+    let extracted: [u8; 32] = [0; 32]
+    std.crypto.hmac_sha256_into(s.chain, shared, mut extracted)
+    std.mem.volatile_zero(mut shared)
+    s.cipher.used = 0
+    let key = s.cipher.key.view_of_mut()
+    expand(mut extracted, mut s.chain, mut key[0])
+}
+
+/// The second half of the specification's HKDF: two secrets from one, which is overwritten.
+priv fn expand(mut extracted: [u8; 32], mut first: [u8; 32], mut second: [u8; 32]) {
+    std.crypto.hmac_sha256_into(extracted, [1], mut first)
+    let mac = std.crypto.HmacSha256.new(extracted)
+    mac.update(first)
+    mac.update([2])
+    mac.finish_into_wipe(mut second)
+    std.mem.volatile_zero(mut extracted)
+}
+
+/// Appends a part of a message, encrypted.
+pub fn Symmetric.seal(mut s: Symmetric, plain: [u8], mut out: Vec<u8>) fails { ChannelError } {
+    let start = out.len()
+    if !s.cipher.seal(s.hash, plain, mut out) { fail .BadHandshake }
+    s.mix_hash(out.view_of()[start..])
+}
+
+/// Appends an encrypted part of a message to `plain`.
+pub fn Symmetric.open(mut s: Symmetric, sealed: [u8], mut plain: std.bytes.Bytes) fails { ChannelError } {
+    if !s.cipher.open(s.hash, sealed, mut plain) { fail .BadHandshake }
+    s.mix_hash(sealed)
+}
+
+/// The keys for what follows the handshake: that of the side which dialed, then the other's.
+pub fn Symmetric.split(s: Symmetric) -> (Cipher, Cipher) {
+    let extracted: [u8; 32] = [0; 32]
+    std.crypto.hmac_sha256_into(s.chain, "", mut extracted)
+    let dialer = Cipher.blank()
+    let listener = Cipher.blank()
+    let first = dialer.key.view_of_mut()
+    let second = listener.key.view_of_mut()
+    expand(mut extracted, mut first[0], mut second[0])
+    (dialer, listener)
+}
+
+/// Overwrites the secrets.
+pub fn Symmetric.wipe(mut s: Symmetric) {
+    std.mem.volatile_zero(mut s.chain)
+    s.cipher.wipe()
+}
+
+/// The bytes that prove a static key to belong to a node, once the node has signed them.
+priv fn signed_bytes(static_public: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str(SIGNED_PREFIX)
+    out.push_bytes(static_public)
+    out
+}
+
+/// The payload that proves the static key to be ours. = `NoiseHandshakePayload` in
+/// `src/generated/payload.proto`
+priv fn write_payload(identity: Identity, static_public: [u8; 32]) -> Vec<u8> {
+    let key: Vec<u8> = []
+    push_public_key(mut key, identity.id())
+    let out: Vec<u8> = []
+    albatross_light.protobuf.push_field(mut out, KEY, key)
+    albatross_light.protobuf.push_field(mut out, SIGNATURE, identity.sign(signed_bytes(static_public)))
+    out
+}
+
+/// The keys of the payload's fields.
+priv const KEY: u64 = 0x0a
+priv const SIGNATURE: u64 = 0x12
+
+/// Checks the payload that the node sent with its static key, and returns who the node is.
+priv fn read_payload(payload: [u8], static_public: [u8]) -> PeerId fails { ChannelError } {
+    let key: [u8] = ""
+    let proof: [u8] = ""
+    let r = std.bytes.Reader.new(payload)
+    while (albatross_light.protobuf.next_field(mut r) catch { _ => fail .BadIdentity }) is .Some(field) {
+        // A field that comes twice counts as the later one says.
+        match field.key {
+            KEY => key = field.bytes,
+            SIGNATURE => proof = field.bytes,
+            _ => {}
+        }
+    }
+    let .Some(id) = read_public_key(key) else { fail .BadIdentity }
+    if proof.len() != 64 { fail .BadIdentity }
+    let signature: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut signature, proof)
+    if !id.verifies(signed_bytes(static_public), signature) { fail .BadIdentity }
+    id
+}
+
+/// The handshake of one connection.
+pub struct Handshake {
+    priv ephemeral_secret: [u8; 32]
+    priv static_secret: [u8; 32]
+    priv static_public: [u8; 32]
+    /// Goes with the static key.
+    priv payload: Vec<u8>
+    priv symmetric: Symmetric
+    /// The ephemeral key of the node, once it has answered.
+    priv remote_ephemeral: [u8; 32]
+}
+
+/// A handshake whose first message, with the length before it, was appended to `out`. The secrets have to be
+/// random, and the ephemeral one must never be used again.
+pub fn Handshake.start(
+    identity: Identity, static_secret: [u8; 32], ephemeral_secret: [u8; 32], mut out: Vec<u8>,
+) -> Handshake {
+    let ephemeral_public = std.crypto.x25519_public(ephemeral_secret)
+    out.push_u16_be(32)
+    out.push_bytes(ephemeral_public)
+    let symmetric = Symmetric.new()
+    symmetric.mix_hash(ephemeral_public)
+    // The payload is empty, which counts as well. There is no key for a tag yet.
+    symmetric.mix_hash("")
+    let static_public = std.crypto.x25519_public(static_secret)
+    let payload = write_payload(identity, static_public)
+    Handshake { ephemeral_secret, static_secret, static_public, payload, symmetric, remote_ephemeral: [0; 32] }
+}
+
+/// Reads the node's answer and returns who the node is.
+pub fn Handshake.read_answer(mut h: Handshake, message: [u8]) -> PeerId fails { ChannelError } {
+    if message.len() < MIN_ANSWER { fail .BadHandshake }
+    let _ = std.slice.copy_bytes(mut h.remote_ephemeral, message[..32])
+    h.symmetric.mix_hash(h.remote_ephemeral)
+    h.symmetric.mix_key(h.ephemeral_secret, h.remote_ephemeral)?
+    let plain = std.bytes.Bytes.new()
+    h.symmetric.open(message[32..80], mut plain)?
+    let remote_static: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut remote_static, plain)
+    h.symmetric.mix_key(h.ephemeral_secret, remote_static)?
+    plain.clear()
+    h.symmetric.open(message[80..], mut plain)?
+    read_payload(plain, remote_static)?
+}
+
+/// Appends the last message, with the length before it, which tells the node who we are. Returns the keys for
+/// what we send and for what the node sends.
+pub fn Handshake.finish(mut h: Handshake, mut out: Vec<u8>) -> (Cipher, Cipher) fails { ChannelError } {
+    out.push_u16_be((32 + TAG_LEN + h.payload.len() + TAG_LEN).to_u16())
+    h.symmetric.seal(h.static_public, mut out)?
+    h.symmetric.mix_key(h.static_secret, h.remote_ephemeral)?
+    h.symmetric.seal(h.payload, mut out)?
+    h.symmetric.split()
+}
+
+/// Overwrites the secrets.
+pub fn Handshake.wipe(mut h: Handshake) {
+    std.mem.volatile_zero(mut h.ephemeral_secret)
+    std.mem.volatile_zero(mut h.static_secret)
+    h.symmetric.wipe()
+}

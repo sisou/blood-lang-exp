@@ -1,0 +1,242 @@
+namespace albatross_light.cli
+
+/// A payment of 5 NIM and a fee, from an address of ones to one of twos.
+priv fn payment(message: [u8]) -> albatross_light.transaction.Transaction {
+    albatross_light.transaction.Transaction {
+        sender: someone(1), sender_type: .Basic, sender_data: [], recipient: someone(2), recipient_type: .Basic
+        recipient_data: message.to_vec(), value: 5_00000, fee: 138, validity_start: 200, network: .UnitAlbatross
+        flags: 0
+    }
+}
+
+/// What the sender sees of it first.
+priv const SENT_5: str = "sent              5 NIM, and a fee of 0.00138 NIM\n"
+
+/// What has happened in block 1000 of 2027.
+priv fn happened(move what: albatross_light.history.What, is_final: bool) -> albatross_light.lookup.Shown {
+    albatross_light.lookup.Shown {
+        entry: albatross_light.history.Entry { network: .UnitAlbatross, block_number: 1000, block_time: NOW, what }
+        is_final
+    }
+}
+
+priv fn paid(move transaction: albatross_light.transaction.Transaction, succeeded: bool)
+    -> albatross_light.lookup.Shown
+{
+    happened(.Transaction(albatross_light.transaction.Executed { succeeded, transaction }), true)
+}
+
+/// What the owner of this address sees, without the lines about time and place.
+priv fn seen_by(byte: u8, shown: albatross_light.lookup.Shown) -> str fails { NotFound } {
+    let page = ""
+    push_entry(mut page, shown, someone(byte))
+    page[..page.find("time  ")?].clone()
+}
+
+/// The same for somebody who has asked for the hash.
+priv fn seen_by_all(shown: albatross_light.lookup.Shown) -> str fails { NotFound } {
+    let page = ""
+    push_transaction(mut page, shown)
+    page[..page.find("time  ")?].clone()
+}
+
+test "a payment is shown as the sender and the recipient see it" {
+    let (one, two) = (someone(1).to_text(), someone(2).to_text())
+    let with_text = payment("Hello!")
+    let free = albatross_light.transaction.Transaction { fee: 0, ..payment([]) }
+    for (t, succeeded, sent, received) in [
+        (payment([]), true, """
+            sent              5 NIM, and a fee of 0.00138 NIM
+            to                $two
+
+            """, """
+            received          5 NIM
+            from              $one
+
+            """)
+        (free.clone(), true, "sent              5 NIM\nto                $two\n",
+            "received          5 NIM\nfrom              $one\n")
+        (with_text, true, """
+            sent              5 NIM, and a fee of 0.00138 NIM
+            to                $two
+            message           "Hello!"
+
+            """, """
+            received          5 NIM
+            from              $one
+            message           "Hello!"
+
+            """)
+        // What has failed must not look as if it had arrived.
+        (payment([]), false, """
+            failed to send    5 NIM, and only the fee of 0.00138 NIM was paid
+            to                $two
+
+            """, "not received      5 NIM: the transaction failed\nfrom              $one\n")
+        (free, false, "failed to send    5 NIM, and nothing was paid\nto                $two\n",
+            "not received      5 NIM: the transaction failed\nfrom              $one\n")
+    ] {
+        let shown = paid(t.clone(), succeeded)
+        assert seen_by(1, shown)? == sent && seen_by(2, shown)? == received
+    }
+}
+
+test "a transaction is shown with both sides, and whether it succeeded" {
+    let (one, two) = (someone(1).to_text(), someone(2).to_text())
+    for (succeeded, result) in [
+        (true, "succeeded"), (false, "failed, and only the fee of 0.00138 NIM was paid")
+    ] {
+        assert seen_by_all(paid(payment("Hello!"), succeeded))? == """
+            from              $one
+            to                $two
+            amount            5 NIM
+            fee               0.00138 NIM
+            message           "Hello!"
+            result            $result
+
+            """
+    }
+    let free = albatross_light.transaction.Transaction { fee: 0, ..payment([]) }
+    assert seen_by_all(paid(free, true))?.contains("amount            5 NIM\nfee               none\nresult ")
+}
+
+test "an entry says when it happened and whether that is final" {
+    for (is_final, state) in [(true, "final"), (false, "not final yet")] {
+        let shown = albatross_light.lookup.Shown { is_final, ..paid(payment([]), true) }
+        let (page, other) = ("", "")
+        push_entry(mut page, shown, someone(1))
+        push_transaction(mut other, shown)
+        let end = """
+            time              2027-01-15 08:00:00 UTC
+            block             1000, $state
+            hash              ${payment([]).hash().to_hex()}
+
+            """
+        assert page.ends_with(end) && other.ends_with(end)
+    }
+    // Numbers were counted in the same way before, but by other rules.
+    let old = paid(payment([]), true)
+    old.entry.network = .Test
+    let page = ""
+    push_when(mut page, old)
+    assert page.contains("block             1000 of the chain before this protocol, final\n")
+}
+
+test "a message can't change the terminal or pretend to be another line" {
+    let evil = "hi\n\u{1b}[2Jblock  \"7\" \u{202e}\\"
+    let shown = paid(payment(evil), true)
+    let line = "message           \"hi\\n\\x1b[2Jblock  \\\"7\\\" \\u{202e}\\\\\"\n"
+    assert seen_by(1, shown)?.ends_with(line) && seen_by(2, shown)?.ends_with(line)
+    assert seen_by_all(shown)?.contains(line)
+    // Bytes that are no text are no message for people, but they are part of the payment.
+    assert seen_by(1, paid(payment([0xff, 0]), true))?.ends_with("message           0xff00\n")
+}
+
+test "an entry says what kind of contract is involved, and what it was told" {
+    let two = someone(2).to_text()
+    let stakes = albatross_light.account.STAKING_CONTRACT
+    let old = payment([7, 7, 7])
+    let new = albatross_light.transaction.Transaction { flags: 1, ..payment([7, 7, 7]) }
+    let cases: Vec<(albatross_light.transaction.Transaction, str)> = [
+        (albatross_light.transaction.Transaction { recipient_type: .Vesting, ..new.clone() },
+            "$two, a new vesting contract")
+        (albatross_light.transaction.Transaction { recipient_type: .Htlc, ..new.clone() },
+            "$two, a new hashed time lock")
+        (albatross_light.transaction.Transaction { recipient_type: .Vesting, ..old.clone() },
+            "$two, a vesting contract")
+        (albatross_light.transaction.Transaction { recipient_type: .Htlc, ..old.clone() }, "$two, a hashed time lock")
+        // This program doesn't know all orders that there will ever be.
+        (albatross_light.transaction.Transaction {
+            recipient: stakes, recipient_type: .Staking, recipient_data: [11], ..old.clone()
+        }, "the staking contract")
+        (albatross_light.transaction.Transaction {
+            recipient: stakes, recipient_type: .Staking, recipient_data: [], ..old.clone()
+        }, "the staking contract")
+    ]
+    for (t, party) in move cases {
+        // What a contract is told isn't a message.
+        assert seen_by(1, paid(t, true))? == "${SENT_5}to                $party\n"
+    }
+    let one = someone(1).to_text()
+    for (sender_type, data, party) in [
+        (albatross_light.account.AccountType.Vesting, 0u8, "$one, a vesting contract")
+        (.Htlc, 0, "$one, a hashed time lock")
+        (.Staking, 0, "the staking contract, which paid out a validator's deposit")
+        (.Staking, 1, "the staking contract, which paid out a stake")
+        (.Staking, 2, "the staking contract")
+    ] {
+        let t = albatross_light.transaction.Transaction { sender_type, sender_data: [data], ..payment([]) }
+        assert seen_by(2, paid(t, true))? == "received          5 NIM\nfrom              $party\n"
+    }
+}
+
+test "an order for the staking contract is told in words" {
+    // In the order in which upstream numbers them.
+    let words = [
+        "make a validator", "change a validator", "deactivate a validator", "activate a validator again"
+        "retire a validator", "begin to stake", "add to a stake", "choose another validator for a stake"
+        "change how much of a stake is active", "retire a stake", "change what a validator signals"
+    ]
+    for i in 0..words.len() {
+        let t = albatross_light.transaction.Transaction {
+            recipient_type: .Staking, recipient_data: [i.to_u8(), 0, 1], ..payment([])
+        }
+        let party = "the staking contract, to ${words[i]}"
+        assert seen_by(1, paid(t, true))? == "${SENT_5}to                $party\n"
+    }
+}
+
+test "rewards are shown to the one who gets them" {
+    let reward: albatross_light.history.What = .Reward { validator: someone(3), recipient: someone(2), value: 7_00000 }
+    assert seen_by(2, happened(reward, true))? == """
+        received          7 NIM as a reward
+        of the validator  ${someone(3).to_text()}
+
+        """
+}
+
+test "whatever has a hash can be shown" {
+    let (two, three) = (someone(2).to_text(), someone(3).to_text())
+    let slots = albatross_light.history.Slots { first: 0, end: 3 }
+    let cases: Vec<(albatross_light.history.What, str)> = [
+        (.Reward { validator: someone(3), recipient: someone(2), value: 7_00000 }, """
+            reward            7 NIM
+            to                $two
+            of the validator  $three
+
+            """)
+        (.Reward { validator: NOBODY, recipient: NOBODY, value: 7_00000 }, """
+            reward            7 NIM
+            to                nobody: these coins were burned
+
+            """)
+        (.Penalty { validator: someone(3), slot: 4, offense_block: 990 }, """
+            punished          a validator that missed its turn to make block 990
+            validator         $three
+
+            """)
+        (.Jail { validator: someone(3), slots, offense_block: 990, new_epoch_slots: .None }, """
+            punished          a validator with jail, for what it did for block 990
+            validator         $three
+
+            """)
+        (.Equivocation { validator: someone(3), offense_block: 990, offense: .Fork }, """
+            proven            a validator made two blocks with number 990
+            validator         $three
+
+            """)
+        (.Equivocation { validator: someone(3), offense_block: 992, offense: .DoubleProposal(1) }, """
+            proven            a validator proposed two blocks with number 992
+            validator         $three
+
+            """)
+        (.Equivocation {
+            validator: someone(3), offense_block: 992, offense: .DoubleVote { round: 1, step: .Prevote }
+        }, """
+            proven            a validator voted twice for block 992
+            validator         $three
+
+            """)
+    ]
+    for (what, text) in move cases { assert seen_by_all(happened(what, true))? == text }
+}

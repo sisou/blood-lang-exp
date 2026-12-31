@@ -1,0 +1,101 @@
+/// What calls on a chain answer. See `blockchain-interface/src/error.rs`.
+namespace albatross_light.chain
+
+/// What became of a block that was not refused.
+@derive(Copy, Eq, Show)
+pub enum PushResult {
+    /// The chain has the block already.
+    Known
+    /// The block is the new head, on top of the old one.
+    Extended
+    /// The block is the new head, on another branch than the old one.
+    Rebranched
+    /// The block is stored, on a branch that is as good as the main chain.
+    Forked
+    /// The block makes no difference. Either it is stored, on a branch that is worse than the main
+    /// chain, or it is no higher than the last macro block, which nothing can replace.
+    Ignored
+}
+
+/// The variant's name, which is the same upstream.
+pub fn PushResult.name(result: PushResult) -> str {
+    match result {
+        .Known => "Known",
+        .Extended => "Extended",
+        .Rebranched => "Rebranched",
+        .Forked => "Forked",
+        .Ignored => "Ignored",
+    }
+}
+
+/// Why a block was refused.
+///
+/// Upstream's other variants can't occur in a light client. Most are about accounts and transactions.
+/// `InvalidFork` is for a branch that leaves the main chain before its last macro block, but a block
+/// on such a branch is already ignored for its number, or refused for not following its parent.
+@derive(Copy, Eq, Show)
+pub enum PushError {
+    /// The chain does not have the block's parent.
+    Orphan
+    /// The first check that the block failed.
+    InvalidBlock(albatross_light.block.BlockError)
+}
+
+/// The error in upstream's notation, such as `InvalidBlock(InvalidSeed)`.
+pub fn PushError.name(e: PushError) -> str {
+    match e {
+        .Orphan => "Orphan",
+        .InvalidBlock(reason) => "InvalidBlock(${reason.name()})",
+    }
+}
+
+/// Why a chain can't answer a question.
+@derive(Copy, Eq, Show)
+pub enum BlockchainError {
+    /// The main chain has no block with this number, or not any more.
+    BlockNotFound(u32)
+    /// No block with this hash is stored, or not any more.
+    BlockNotFoundByHash(albatross_light.block.BlockHash)
+    /// The search for macro blocks has to start from one.
+    BlockIsNotMacro
+    /// Epoch 0 has no validators, and neither has one that would start past the last block number.
+    InvalidEpoch
+    /// The seed that the proposer is drawn from does not hold a point. Only a macro block from
+    /// `push_macro` can have such a seed.
+    NoProposer
+}
+
+/// Something that a pushed block changed. Blocks are named by their hashes and can be looked up in
+/// the chain. See `BlockchainEvent` and `ForkEvent`.
+pub enum Event {
+    /// The proposer of the pushed block has signed another block for the same slot.
+    Fork(albatross_light.block.ForkProof)
+    /// The block is the new head, on top of the old one.
+    Extended(albatross_light.block.BlockHash)
+    /// The head is on another branch now. Both lists start with the lowest block, and the last
+    /// adopted block is the new head.
+    Rebranched {
+        reverted: Vec<albatross_light.block.BlockHash>
+        adopted: Vec<albatross_light.block.BlockHash>
+    }
+    /// The block is stored, but did not become the head.
+    Stored(albatross_light.block.BlockHash)
+    /// The new head is a checkpoint block.
+    Finalized(albatross_light.block.BlockHash)
+    /// The new head is an election block.
+    EpochFinalized(albatross_light.block.BlockHash)
+    /// The new head is an election block that raises the protocol version to `version`. Like upstream,
+    /// `push` leaves this out if the head came with `Rebranched`.
+    ProtocolUpgrade { hash: albatross_light.block.BlockHash, version: u16 }
+    /// `push_macro` took this election block, but the client was released with another one for the
+    /// same height, see `election_checkpoint`. This is another chain, or the release is wrong.
+    /// Upstream logs an error and sets a metric.
+    CheckpointMismatch(albatross_light.block.BlockHash)
+}
+
+/// What pushing a block did. No event ever comes with an error, so nothing is lost if `push` fails.
+pub struct Pushed {
+    pub result: PushResult
+    /// In the order in which things happened: up to four, and none if the block is not stored.
+    pub events: Vec<Event>
+}

@@ -1,0 +1,24 @@
+/// Readers for the parts of accounts and stakes that `block` has none for.
+namespace albatross_light.account
+
+pub fn read_address(mut r: std.bytes.Reader) -> Address fails { albatross_light.block.DecodeError } {
+    let address = Address { bytes: [0; 20] }
+    albatross_light.block.read_bytes(mut r, mut address.bytes)?
+    address
+}
+
+/// A time in a contract. It always takes eight bytes, as amounts do.
+priv fn read_time(mut r: std.bytes.Reader) -> u64 fails { albatross_light.block.DecodeError } {
+    let .Some(time) = r.u64_be() else { fail .UnexpectedEnd }
+    time
+}
+
+/// A block number that can be missing.
+priv fn read_optional_block(mut r: std.bytes.Reader) -> Option<u32> fails { albatross_light.block.DecodeError } {
+    if albatross_light.block.read_option(mut r)? { .Some(albatross_light.block.read_u32(mut r)?) } else { .None }
+}
+
+/// Refuses bytes after a value.
+priv fn check_end(r: std.bytes.Reader) fails { albatross_light.block.DecodeError } {
+    if !r.is_empty() { fail .TrailingBytes }
+}

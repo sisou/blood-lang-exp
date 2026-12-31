@@ -1,0 +1,38 @@
+/// The history and a chain together.
+namespace albatross_light.history
+
+@timeout(ms: 120_000)
+test "a client can check a proof for any block of the last two finished epochs without another question" {
+    provide { std.sys.SystemFs } {
+        let recording = albatross_light.replay.Recording.read(albatross_light.testkit.load("chain_history.json")?)?
+        let chain = recording.start()?
+        let policy = chain.policy()
+        // The election blocks that the chain has had, by number.
+        let elections: Map<u32, albatross_light.block.BlockHash> = Map.new()
+        let stored: u64 = 0
+        let named: u64 = 0
+        for step in recording.steps {
+            if step is .Change(change) { let _ = change.run(mut chain, recording.clock) }
+            let head = chain.head().block_number()
+            let election = chain.election_head()
+            let last = election.header().block_number
+            elections.insert(last, election.hash())
+            let links = Links.of(election)
+            for number in 0..=head {
+                let .Some(asked) = proving_block(number, head, policy) else { fail std.NotFound {} }
+                if asked == policy.genesis_block_number() {
+                    // The first block is built in.
+                    assert chain.genesis().header().block_number == asked
+                } else if asked >= last {
+                    assert chain.block_at(asked) is .Some(_)
+                    stored += 1
+                } else if policy.epoch_at(asked) + 1 == policy.epoch_at(last) {
+                    assert links.contains(elections.get(asked)?)
+                    named += 1
+                }
+            }
+        }
+        assert chain.head().block_number() == 1258 && elections.len() == 8
+        assert stored > 10_000 && named > 5000
+    }
+}

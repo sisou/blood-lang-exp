@@ -1,0 +1,53 @@
+namespace albatross_light.cli
+
+test "the end of a connection has a reason that people understand" {
+    let cases: Vec<(albatross_light.client.End, str)> = [
+        (.Broken(.Local), "closed")
+        (.Broken(.NoAddress), "its address can't be found")
+        (.Broken(.Unreachable { kind: .Denied }), "Permission denied")
+        (.Broken(.TimedOut { stage: .Connect }), "it took too long")
+        (.Broken(.WebSocket { fault: .Refused { status: 404 } }), "the server answered with HTTP status 404")
+        (.Broken(.WebSocket { fault: .BadReply }), "the server doesn't speak WebSocket correctly")
+        (.Broken(.Goodbye { code: .Some(1000) }), "the node ended the connection")
+        (.Broken(.Ended), "the node ended the connection")
+        (.Broken(.Broken { kind: .BrokenPipe }), "Broken pipe")
+        (.Broken(.Stalled), "it doesn't take any data")
+        (.Broken(.Tls { error: .Cert { fault: .Expired, depth: 0 } }),
+            "TLS failed: the certificate has expired")
+        (.Broken(.Tls { error: .Cert { fault: .BadSignature, depth: 1 } }), "TLS failed: the certificate isn't valid")
+        (.Broken(.Tls { error: .Alert { code: 40, at: .Connected } }), "TLS failed: the server sent alert 40")
+        (.Broken(.Tls { error: .Truncated { at: .Connected } }), "TLS failed: the server hung up")
+        (.Unfit(.Discovery(.WrongNetwork)), "it belongs to another network")
+        (.Unfit(.Channel(.OwnPeer)), "it is this program itself")
+        (.Unfit(.SetupTooSlow), "it took too long to introduce itself")
+        (.Unfit(.Silent), "nothing comes from it any more")
+        (.Unfit(.Streams(.GoAway(0))), "the node ended the connection")
+        (.Unfit(.NoDiscovery), "it doesn't speak the protocols of Nimiq's nodes")
+        (.Unfit(.Channel(.BadIdentity)), "it didn't prove who it is")
+        (.Unfit(.Channel(.BadFrame)), "it sent something that can't be decrypted")
+        (.Unfit(.Streams(.BadHeader)), "it broke a rule of the protocol")
+        (.Dropped(.TimedOut), "it answers too slowly")
+        (.Dropped(.Failed(.RateLimited)), "it doesn't want to be asked that often")
+        (.Dropped(.Failed(.Ended)), "it doesn't answer requests")
+        (.Dropped(.EmptyPromise), "it doesn't have the blocks that it said it had")
+        (.Dropped(.LooseBlocks), "its blocks don't follow any known one")
+        (.Dropped(.WrongAnswer), "it sent something other than what it was asked for")
+        (.Dropped(.OtherChain), "it follows another chain")
+        (.Dropped(.Behind), "it is far behind the others")
+        (.Dropped(.Refused(.InvalidSeed)), "its block is invalid (InvalidSeed)")
+        (.Dropped(.Refused(.InvalidTimestamp)), "the time of its block can't be right, or the clock of this computer isn't")
+        (.Banned, "it sent false blocks a while ago")
+        (.Duplicate, "it is connected under another address")
+    ]
+    for (why, text) in cases { assert end_text(why) == text }
+}
+
+test "a doubt says what the user can do" {
+    let cases: Vec<(albatross_light.sync.Doubt, str)> = [
+        (.Clock, "the blocks of several nodes seem to be from the future: is the clock of this computer right?")
+        (.Version, "the blocks of several nodes have a version that this program doesn't know: it may be too old")
+        (.Rules(.InvalidSeed), "the blocks of several nodes are invalid (InvalidSeed): is this the right network?")
+        (.Start, "the nodes don't have the block that this client starts from: is this the right network?")
+    ]
+    for (doubt, text) in cases { assert doubt_text(doubt) == text }
+}

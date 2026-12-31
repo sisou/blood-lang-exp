@@ -1,0 +1,301 @@
+/// The streams of a connection: which protocol each one speaks, and what is done with its bytes.
+namespace albatross_light.peer
+
+/// How long the node may take to say what it wants on a stream, and to end a stream that has no more use. The
+/// node gives us as long.
+priv const STREAM_TIME: u64 = 10 * SECOND
+
+priv const PING: str = "/ipfs/ping/1.0.0"
+/// How many bytes of pings may wait to go back. Nodes send 32, and no more until they are back.
+priv const MAX_ECHO: u64 = 1024
+
+/// How many streams for gossip we open. The node ignores all gossip of a connection after the next one.
+priv const MAX_GOSSIP_STREAMS: u64 = 4
+/// How many bytes of gossip may wait because the node doesn't take them. No more are added then.
+priv const MAX_GOSSIP_UNSENT: u64 = 65536
+
+/// What the node may want on a stream that it opens. After the first three come the versions of gossip.
+priv const SERVED: [str; 7] = [
+    PING
+    albatross_light.messages.DISCOVERY
+    albatross_light.messages.REQRES
+    albatross_light.gossipsub.PROTOCOLS[0]
+    albatross_light.gossipsub.PROTOCOLS[1]
+    albatross_light.gossipsub.PROTOCOLS[2]
+    albatross_light.gossipsub.PROTOCOLS[3]
+]
+
+/// What a stream of the node is for.
+@derive(Copy, Eq)
+priv enum Use {
+    /// The node hasn't said it yet.
+    Unknown
+    Ping
+    Discovery
+    Request
+    Gossip
+}
+
+/// A stream that the node opened.
+priv struct Inbound {
+    stream: u32
+    use_of: Use
+    listener: albatross_light.multistream.Listener
+    /// The start of a proposal.
+    proposal: std.bytes.Bytes
+    /// Reads the node's request, if the stream is for one.
+    question: albatross_light.messages.FrameReader
+    /// When to give the stream up.
+    until: u64
+}
+
+/// What a stream of ours is for.
+priv enum Purpose {
+    Discovery
+    Gossip
+    /// The caller's request, with its number.
+    Request { number: u64, what: albatross_light.messages.Request }
+}
+
+/// A stream that we opened.
+priv struct Outbound {
+    stream: u32
+    purpose: Purpose
+    dialer: albatross_light.multistream.Dialer
+    /// What came from the node and wasn't read yet: the start of its answer to our proposal.
+    input: std.bytes.Bytes
+    /// Reads the answer, if the stream is for a request.
+    answer: albatross_light.messages.FrameReader
+}
+
+/// A stream that has no more use, but that the node hasn't ended yet.
+@derive(Copy)
+priv struct Closing {
+    stream: u32
+    /// When not to wait for that any longer.
+    until: u64
+}
+
+/// Opens a stream, proposes the protocol, and sends the first bytes without waiting for the node to agree. If
+/// the stream is for a request, `max_answer` is how long the answer can be.
+priv fn dial(mut p: Peer, move purpose: Purpose, protocol: str, first: [u8], max_answer: u64) -> u32 {
+    // There is room for the node's answer to the proposal and the length of a message.
+    let stream = p.session.open((max_answer + 256).to_u32())
+    p.session.send(stream, albatross_light.multistream.opening(protocol))
+    p.session.send(stream, first)
+    p.outbound.push(Outbound {
+        stream
+        purpose
+        dialer: albatross_light.multistream.Dialer.new(protocol)
+        input: std.bytes.Bytes.new()
+        answer: albatross_light.messages.FrameReader.new(max_answer)
+    })
+    stream
+}
+
+/// Starts the discovery handshake.
+priv fn begin_discovery(mut p: Peer, id: albatross_light.noise.PeerId) {
+    let discovery = albatross_light.messages.Discovery.new(p.identity, id, p.genesis, p.nonce, p.address)
+    let greeting = discovery.greeting()
+    p.discovery.push(discovery)
+    p.discovery_stream = dial(mut p, .Discovery, albatross_light.messages.DISCOVERY, greeting, 0)
+}
+
+/// Opens our stream for gossip, if there is none and it can be of use. This waits for the node's own stream, which
+/// tells the version to speak: after a refused proposal, one more stream would count.
+priv fn subscribe(mut p: Peer) {
+    let .Some(protocol) = p.gossip_protocol.clone() else { return }
+    if !is_joined(p) || p.gossip_stream != 0 || p.gossip_streams == MAX_GOSSIP_STREAMS { return }
+    p.gossip_streams += 1
+    let greeting = p.subscription.greeting(p.heard_at)
+    p.gossip_stream = dial(mut p, .Gossip, protocol, greeting, 0)
+}
+
+/// Sends RPCs, which have to be complete, on our stream for gossip.
+priv fn send_gossip(mut p: Peer, rpcs: [u8]) {
+    if p.session.unsent(p.gossip_stream) <= MAX_GOSSIP_UNSENT { p.session.send(p.gossip_stream, rpcs) }
+}
+
+/// Notes a stream that the node opened.
+priv fn accept(mut p: Peer, stream: u32) {
+    p.inbound.push(Inbound {
+        stream
+        use_of: .Unknown
+        listener: albatross_light.multistream.Listener.new(SERVED)
+        proposal: std.bytes.Bytes.new()
+        question: albatross_light.messages.FrameReader.new(albatross_light.messages.MAX_REQUEST)
+        until: p.heard_at + STREAM_TIME
+    })
+}
+
+/// Acts on bytes that came on a stream.
+priv fn read_stream(
+    mut p: Peer, stream: u32, bytes: [u8], heads: albatross_light.messages.Heads, mut events: Vec<Event>,
+) fails { Why } {
+    if find_inbound(p, stream) is .Some(i) {
+        p.session.consumed(stream, bytes.len())
+        if p.inbound[i].use_of is .Unknown {
+            read_proposal(mut p, i, bytes, heads, mut events)?
+        } else {
+            serve(mut p, i, bytes, heads, mut events)?
+        }
+    } else if find_outbound(p, stream) is .Some(i) {
+        read_reply(mut p, i, bytes, mut events)?
+    }
+}
+
+priv fn find_inbound(p: Peer, stream: u32) -> Option<u64> { p.inbound.find_index({ s => s.stream == stream }) }
+
+priv fn find_outbound(p: Peer, stream: u32) -> Option<u64> { p.outbound.find_index({ s => s.stream == stream }) }
+
+/// Agrees with the node on what one of its streams is for.
+priv fn read_proposal(
+    mut p: Peer, i: u64, bytes: [u8], heads: albatross_light.messages.Heads, mut events: Vec<Event>,
+) fails { Why } {
+    let stream = p.inbound[i].stream
+    p.inbound[i].proposal.push_bytes(bytes)
+    let reply: Vec<u8> = []
+    let read = try p.inbound[i].listener.receive(mut p.inbound[i].proposal, mut reply)
+    let .Ok(agreed) = read else { return refuse(mut p, i) }
+    p.session.send(stream, reply)
+    let .Some(index) = agreed else { return }
+    let use_of: Use = match index { 0 => .Ping, 1 => .Discovery, 2 => .Request, _ => .Gossip }
+    let rest = std.mem.take(mut p.inbound[i].proposal)
+    if use_of != .Request {
+        p.inbound[i].until = std.u64.MAX
+        // One stream is enough for each of the others. A new one takes the place of the old one.
+        if p.inbound.find_index({ s => s.use_of == use_of }) is .Some(old) { refuse(mut p, old) }
+    }
+    if use_of == .Gossip {
+        p.subscription.restart()
+        p.gossip_protocol = .Some(SERVED[index].clone())
+        subscribe(mut p)
+    }
+    let .Some(place) = find_inbound(p, stream) else { return }
+    p.inbound[place].use_of = use_of
+    serve(mut p, place, rest, heads, mut events)?
+}
+
+/// Acts on bytes on a stream of the node whose purpose is known.
+priv fn serve(
+    mut p: Peer, i: u64, bytes: [u8], heads: albatross_light.messages.Heads, mut events: Vec<Event>,
+) fails { Why } {
+    let stream = p.inbound[i].stream
+    match p.inbound[i].use_of {
+        .Unknown => {}
+        .Ping => {
+            p.session.send(stream, bytes)
+            if p.session.unsent(stream) > MAX_ECHO { refuse(mut p, i) }
+        }
+        .Discovery => read_discovery(mut p, bytes, mut events)?
+        .Request => {
+            let read = try p.inbound[i].question.receive(bytes)
+            let .Ok(complete) = read else { return refuse(mut p, i) }
+            if !complete { return }
+            p.session.send(stream, albatross_light.messages.answer(p.inbound[i].question.body(), heads))
+            p.session.finish(stream)
+            let _ = p.inbound.try_remove(i)
+            p.closing.push(Closing { stream, until: p.heard_at + STREAM_TIME })
+        }
+        .Gossip => read_gossip(mut p, i, bytes, mut events)
+    }
+}
+
+/// Goes on with the discovery handshake, or takes the contacts that come later.
+priv fn read_discovery(mut p: Peer, bytes: [u8], mut events: Vec<Event>) fails { Why } {
+    let was_joined = is_joined(p)
+    let reply: Vec<u8> = []
+    let contacts = p.discovery[0].receive(bytes, p.heard_at, mut reply) catch { error => fail .Discovery(error) }
+    p.session.send(p.discovery_stream, reply)
+    let has_joined = !was_joined && is_joined(p)
+    if has_joined && p.id() is .Some(id) { events.push(.Joined { id, services: p.discovery[0].services() }) }
+    if !contacts.is_empty() { events.push(.Contacts(contacts)) }
+    if has_joined { subscribe(mut p) }
+}
+
+/// Takes the messages out of the node's gossip. Bad ones are left out: they need not be the node's own fault.
+priv fn read_gossip(mut p: Peer, i: u64, bytes: [u8], mut events: Vec<Event>) {
+    let messages: Vec<Vec<u8>> = []
+    let reply: Vec<u8> = []
+    let read = try p.subscription.receive(bytes, p.heard_at, mut messages, mut reply)
+    // Until then we haven't asked for any.
+    if is_joined(p) {
+        for message in messages {
+            let decoded = try albatross_light.block.Block.decode_announcement(message)
+            if move decoded is .Ok(block) { events.push(.Announced(block)) }
+        }
+    }
+    send_gossip(mut p, reply)
+    // The node opens a new stream if it has more to say.
+    if read is .Err(_) { refuse(mut p, i) }
+}
+
+/// Gives a stream of the node up.
+priv fn refuse(mut p: Peer, i: u64) {
+    p.session.reset(p.inbound[i].stream)
+    let _ = p.inbound.try_remove(i)
+}
+
+/// Acts on bytes that the node sent on a stream of ours.
+priv fn read_reply(mut p: Peer, i: u64, bytes: [u8], mut events: Vec<Event>) fails { Why } {
+    p.outbound[i].input.push_bytes(bytes)
+    let agreed = p.outbound[i].dialer.receive(mut p.outbound[i].input) catch {
+        albatross_light.multistream.Failure.NotAvailable => return give_up(mut p, i, .NoProtocol, mut events)?
+        albatross_light.multistream.Failure.Broken => return give_up(mut p, i, .Garbled, mut events)?
+    }
+    if !agreed { return }
+    if p.outbound[i].purpose is .Gossip { p.is_gossip_agreed = true }
+    let input = std.mem.take(mut p.outbound[i].input)
+    // On the other streams the node has nothing to say.
+    if !(p.outbound[i].purpose is .Request { .. }) { return }
+    let complete = p.outbound[i].answer.receive(input) catch {
+        failure => return give_up(mut p, i, failure, mut events)?
+    }
+    if !complete { return }
+    let asked = p.outbound.try_remove(i)
+    let .Some(Outbound { stream, purpose: .Request { number, what }, answer, .. }) = asked else { return }
+    events.push(match move (try albatross_light.messages.Response.decode(answer.body(), what)) {
+        .Ok(response) => .Answered { request: number, response }
+        .Err(failure) => .Failed { request: number, failure }
+    })
+    p.session.finish(stream)
+    p.closing.push(Closing { stream, until: p.heard_at + STREAM_TIME })
+}
+
+/// Deals with a stream that the node ended or reset.
+priv fn end_stream(mut p: Peer, stream: u32, mut events: Vec<Event>) fails { Why } {
+    p.closing.retain { s => s.stream != stream }
+    if find_outbound(p, stream) is .Some(i) {
+        give_up(mut p, i, .Ended, mut events)?
+    } else if find_inbound(p, stream) is .Some(i) {
+        let was_discovery = p.inbound[i].use_of == .Discovery
+        p.session.finish(stream)
+        let _ = p.inbound.try_remove(i)
+        if was_discovery && !is_joined(p) { fail .NoDiscovery }
+    }
+}
+
+/// Gives a stream of ours up because the node didn't do its part, for this reason.
+priv fn give_up(
+    mut p: Peer, i: u64, failure: albatross_light.messages.Failure, mut events: Vec<Event>,
+) fails { Why } {
+    let .Some(lost) = p.outbound.try_remove(i) else { return }
+    p.session.reset(lost.stream)
+    match lost.purpose {
+        .Discovery => if !is_joined(p) { fail .NoDiscovery }
+        .Gossip => {
+            p.gossip_stream = 0
+            p.is_gossip_agreed = false
+            subscribe(mut p)
+        }
+        .Request { number, .. } => events.push(.Failed { request: number, failure })
+    }
+}
+
+/// Gives the streams up whose time is over.
+priv fn end_late_streams(mut p: Peer, now: u64) {
+    for s in p.inbound { if s.until <= now { p.session.reset(s.stream) } }
+    p.inbound.retain { s => s.until > now }
+    for s in p.closing { if s.until <= now { p.session.reset(s.stream) } }
+    p.closing.retain { s => s.until > now }
+}

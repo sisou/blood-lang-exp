@@ -1,0 +1,29 @@
+/// Finds the addresses of hosts.
+namespace albatross_light.transport
+
+/// Looks up the addresses of a host, each as text. There are none if the lookup fails.
+pub shareable service Names { fn look_up(host: str) -> Found }
+
+/// What came of asking for a host's addresses.
+pub enum Found {
+    Now { addresses: Vec<str> }
+    /// A thread is on it.
+    Later { thread: std.sys.Thread<Vec<str>> }
+}
+
+/// Asks the system's resolver in a thread of its own, because it blocks for as long as a name server
+/// is silent, and there is no way to stop it.
+pub layer Names.Threaded: Names needs { std.sys.Dns, std.sys.Threads } {
+    fn look_up(host: str) -> Found {
+        match move std.sys.Thread.spawn(host.clone(), { move host => std.sys.Dns.resolve(host) ?? [] }) {
+            .Ok(thread) => .Later { thread }
+            // There are too many threads.
+            .Err(_) => .Now { addresses: std.sys.Dns.resolve(host) ?? [] }
+        }
+    }
+}
+
+/// Asks the resolver and waits, for tests, whose resolver can't be used by another thread.
+pub layer Names.Blocking: Names needs { std.sys.Dns } {
+    fn look_up(host: str) -> Found { .Now { addresses: std.sys.Dns.resolve(host) ?? [] } }
+}

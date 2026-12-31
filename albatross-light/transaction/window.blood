@@ -1,0 +1,19 @@
+/// The blocks that can have a transaction. = `Transaction::is_valid_at`
+namespace albatross_light.transaction
+
+/// The first block that can have a transaction with this validity start. It's one batch earlier than the start says.
+pub fn first_block(validity_start: u32, policy: albatross_light.block.Policy) -> u32 {
+    validity_start.saturating_sub(policy.blocks_per_batch())
+}
+
+/// The last block that can have a transaction with this validity start. If it's final and the transaction isn't in the
+/// chain, the transaction can never get into it.
+pub fn last_block(validity_start: u32, policy: albatross_light.block.Policy) -> u32 {
+    validity_start.saturating_add(policy.transaction_validity_window()) - 1
+}
+
+/// The validity start for a transaction that no block after `last_block` is to have. No start is early enough for the
+/// first blocks of all, so there the transaction can also get into later ones.
+pub fn start_for(last_block: u32, policy: albatross_light.block.Policy) -> u32 {
+    last_block.saturating_sub(policy.transaction_validity_window() - 1)
+}

@@ -1,0 +1,34 @@
+namespace albatross_light.bls.mnt6
+
+test "fold reduces sums of up to 2^15 multiples of the modulus" {
+    let zero: [u64; 12] = [0; 12]
+    let one: [u64; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let state: u64 = 0x2545_f491_4f6c_dd1d
+    for case in 0..100 {
+        let k: u64 = if case < 14 { case } else if case == 14 { (1 << 15) - 1 } else { next_word(mut state) >> 49 }
+        // For the smallest remainders the estimate of the quotient is one too small.
+        let remainders: [[u64; 12]; 4] = [zero, one, random_limbs(mut state, 752), largest_element()]
+        for r in remainders { assert fold(sum(scale(MODULUS, k), r)).limbs == r }
+    }
+}
+
+test "field elements decode only below the modulus" {
+    let bytes: [u8; 95] = [0; 95]
+    let top = largest_element()
+    for i in 0..95 { bytes[i] = (top[i / 8] >> (i % 8 * 8)).to_u8() }
+    assert Fq.from_bytes(bytes) is .Some(x) && value_of(x) == top
+    bytes[0] += 1
+    assert Fq.from_bytes(bytes).is_none()
+    bytes[0] = 0
+    bytes[94] = 0xff
+    assert Fq.from_bytes(bytes).is_none()
+}
+
+test "the larger root is the one above half the modulus" {
+    let one = Field.one<Fq>()
+    assert !one.is_larger_root() && one.neg().is_larger_root()
+    assert !Field.zero<Fq>().is_larger_root()
+    // In `Fq3` the last coefficient that is not zero decides.
+    let a = Fq3 { c0: one.neg(), c1: one, c2: Field.zero<Fq>() }
+    assert !a.is_larger_root() && a.neg().is_larger_root()
+}

@@ -1,0 +1,45 @@
+namespace albatross_light.curve25519
+
+/// A = 486662 in the Montgomery form v^2 = u^3 + A u^2 + u of the same curve.
+priv const MONTGOMERY_A: Fe = Fe { limbs: [486662, 0, 0, 0] }
+/// A * sqrt(-(A + 2)). The square root is the factor in x = sqrt(-(A + 2)) * u / v.
+priv const ROOT_TIMES_A: Fe = Fe {
+    limbs: [0xc33de599048435bc, 0x53b42477c2cbe71d, 0x8fabfec0b23a3e8b, 0x6fe9453e95c0e262]
+}
+/// The same times 1 - sqrt(-1), a square root of 2 / sqrt(-1).
+priv const TWISTED_ROOT_TIMES_A: Fe = Fe {
+    limbs: [0x54a6e89691bcad3e, 0x7dd475547d08495f, 0x2b1521457d95cceb, 0x239389c00a6e9706]
+}
+
+/// Hashes to a point in the group of B, or rarely to the identity: `nonspec_map_to_curve` in
+/// upstream's vrf/src/vrf.rs, which must keep giving what curve25519-dalek 4 gave.
+///
+/// Upstream maps r, the digest, to the Montgomery u = -A/w with w = 1 + 2r^2 if that is on the
+/// curve and to -A - u otherwise, then to y = (u - 1)/(u + 1), and then decompresses with the top
+/// bit of the digest as the sign of x. That takes an inversion, a Legendre symbol, another
+/// inversion and a square root. Here one square root does it all.
+///
+/// Let g = -A (A^2 - A^2 w + w^2), so that v^2 = u^3 + A u^2 + u = g/w^3 for the first u. That is
+/// a square exactly if w/g is, and then x = sqrt(-(A + 2)) u/v = A sqrt(-(A + 2)) sqrt(w/g) up to
+/// sign. For the other u, v^2 is 2r^2 as large and `fe_sqrt_ratio` answers sqrt(sqrt(-1) w/g),
+/// which leads to x = A sqrt(-(A + 2)) (1 - sqrt(-1)) r times that root.
+/// Neither w nor g can be 0, since -1/2 and A^2 - 4 are not squares.
+priv fn map_to_curve(digest: [u8; 64]) -> Point {
+    let r = fe_from_bytes(digest[0..32])
+    let rr = fe_sq(r)
+    let w = fe_add(fe_add(rr, rr), FE_ONE)
+    let aa = fe_sq(MONTGOMERY_A)
+    let g = fe_neg(fe_mul(MONTGOMERY_A, fe_add(fe_sub(aa, fe_mul(aa, w)), fe_sq(w))))
+    let (square, root) = fe_sqrt_ratio(w, g)
+    // u = n / w.
+    let n = if square { fe_neg(MONTGOMERY_A) } else { fe_mul(MONTGOMERY_A, fe_sub(FE_ONE, w)) }
+    let x = if square {
+        fe_mul(ROOT_TIMES_A, root)
+    } else {
+        fe_mul(fe_mul(TWISTED_ROOT_TIMES_A, r), root)
+    }
+    if fe_is_odd(x) != (digest[31] >> 7 == 1) { x = fe_neg(x) }
+    let y = fe_sub(n, w)
+    let z = fe_add(n, w)
+    times_eight(Point { x: fe_mul(x, z), y, z, t: fe_mul(x, y) })
+}

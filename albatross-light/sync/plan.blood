@@ -1,0 +1,290 @@
+/// What to ask next.
+namespace albatross_light.sync
+
+/// How long to wait for an answer. Nodes wait as long for each other.
+priv const REQUEST_TIMEOUT: u64 = 10 * SECOND
+/// If an answer takes longer than this, another peer is asked for the same.
+priv const HEDGE: u64 = 2 * SECOND
+/// If no announcement was of use for this time, peers are asked for their heads.
+priv const QUIET: u64 = 5 * SECOND
+/// Every peer is asked for its head this often, even if others announce blocks.
+priv const POLL: u64 = 60 * SECOND
+/// So many peers are asked to fill gaps at the same time, and then one more after each `HEDGE`.
+priv const MAX_FILLS: u64 = 2
+/// How many epochs ahead election blocks are fetched.
+priv const WINDOW: u32 = 32
+/// Election blocks that wait for their turn or are on their way. The next one is always asked for.
+priv const MAX_READY: u64 = 32
+/// Election blocks that one peer is asked for at the same time.
+priv const PIPELINE: u64 = 8
+
+/// What a request is for.
+@derive(Copy, Eq)
+priv enum Job {
+    /// To learn where the peer's chain ends.
+    Head
+    /// To learn the hashes of the election blocks from the end of this epoch on.
+    Epochs { first: u32 }
+    /// To get the block that the chain has to start with.
+    Start(albatross_light.block.BlockHash)
+    /// To get the block that ends this epoch.
+    Election { hash: albatross_light.block.BlockHash, epoch: u32 }
+    /// To get a block and all that are missing before it.
+    Fill(Claim)
+}
+
+/// A request without an answer so far.
+@derive(Copy)
+priv struct Open { request: u64, job: Job, at: u64 }
+
+/// The number of the last block that nothing can replace.
+priv fn macro_number(s: Sync) -> u32 { s.chain.macro_head().header().block_number }
+
+/// The epoch that the election head ended.
+priv fn last_epoch(s: Sync) -> u32 {
+    s.chain.policy().epoch_at(s.chain.election_head().header().block_number)
+}
+
+/// The number of the next election block. Later blocks can't be checked before it is there.
+priv fn next_election(s: Sync) -> u32 {
+    s.chain.policy().election_block_after(s.chain.election_head().header().block_number)
+}
+
+priv fn is_ready(s: Sync, hash: albatross_light.block.BlockHash) -> bool {
+    s.ready.any { r => r.block.hash() == hash }
+}
+
+/// The place of an election block that can be pushed now.
+priv fn next_ready(s: Sync) -> Option<u64> {
+    let next = last_epoch(s) + 1
+    s.ready.find_index { r => r.epoch == next }
+}
+
+/// Ends a request and returns what it was for. `None` if nobody waits for its answer.
+priv fn close(mut s: Sync, peer: u64, request: u64) -> Option<Job> {
+    let .Some(i) = place_of(s, peer) else { return .None }
+    let .Some(at) = s.peers[i].open.find_index({ o => o.request == request }) else { return .None }
+    let .Some(open) = s.peers[i].open.try_remove(at) else { return .None }
+    .Some(open.job)
+}
+
+/// Ends all requests that have been open for too long. Several of one peer are one fault, because it can
+/// be this computer that has slept.
+priv fn give_up_late(mut s: Sync, mut actions: Vec<Action>) {
+    let late: Vec<u64> = []
+    for p in s.peers {
+        let before = actions.len()
+        for o in p.open {
+            if s.now - o.at >= REQUEST_TIMEOUT { actions.push(.Forget { peer: p.id, request: o.request }) }
+        }
+        if actions.len() > before { late.push(p.id) }
+    }
+    for peer in late {
+        if place_of(s, peer) is .Some(i) {
+            let now = s.now
+            s.peers[i].open.retain { o => now - o.at < REQUEST_TIMEOUT }
+        }
+        strike(mut s, peer, .TimedOut, mut actions)
+    }
+}
+
+/// Brings all claims up to date and asks every peer for what it can help with.
+priv fn plan(mut s: Sync, mut actions: Vec<Action>) {
+    tidy(mut s, mut actions)
+    for i in by_merit(s) {
+        if wants_head(s, i) { let _ = ask(mut s, i, .Head, mut actions) }
+        while next_job(s, i) is .Some(job) && ask(mut s, i, job, mut actions) {}
+    }
+}
+
+/// Drops what the chain has made obsolete, and peers whose claims it has disproved.
+priv fn tidy(mut s: Sync, mut actions: Vec<Action>) {
+    let (epoch, election) = (last_epoch(s), s.chain.election_head().hash())
+    let i: u64 = 0
+    while i < s.peers.len() {
+        if named(s.peers[i], epoch) is .Some(hash) && hash != election {
+            expel(mut s, s.peers[i].id, true, .OtherChain, mut actions)
+            continue
+        }
+        if named(s.peers[i], epoch + 1) is .None { s.peers[i].epochs = [] }
+        check_tip(mut s, i)
+        i += 1
+    }
+    s.ready.retain { r => r.epoch > epoch && s.peers.any({ p => named(p, r.epoch) == .Some(r.block.hash()) }) }
+    for i in 0..s.peers.len() { forget_useless(mut s, i, mut actions) }
+}
+
+/// Forgets the last block that peer `i` said it has if the chain has it or can't need it any more.
+priv fn check_tip(mut s: Sync, i: u64) {
+    let .Some(tip) = s.peers[i].tip else { return }
+    if s.chain.contains(tip.hash, true) {
+        s.peers[i].agrees = .Some(true)
+    } else if tip.number <= macro_number(s) {
+        s.peers[i].agrees = .None
+    } else {
+        return
+    }
+    s.peers[i].tip = .None
+}
+
+/// Ends the requests of peer `i` for blocks that have come from elsewhere. Not if it had time enough to
+/// answer: then it still has to show that it does answer.
+priv fn forget_useless(mut s: Sync, i: u64, mut actions: Vec<Action>) {
+    let at: u64 = 0
+    while at < s.peers[i].open.len() {
+        let open = s.peers[i].open[at]
+        if s.now - open.at < HEDGE && is_useless(s, open.job) {
+            let _ = s.peers[i].open.try_remove(at)
+            actions.push(.Forget { peer: s.peers[i].id, request: open.request })
+        } else {
+            at += 1
+        }
+    }
+}
+
+priv fn is_useless(s: Sync, job: Job) -> bool {
+    match job {
+        .Head | .Epochs { .. } => false,
+        .Start(hash) => !(s.start is .At(wanted) && wanted == hash),
+        .Election { hash, epoch } => epoch <= last_epoch(s) || is_ready(s, hash),
+        .Fill(claim) => claim.number <= macro_number(s) || s.chain.contains(claim.hash, true),
+    }
+}
+
+/// The places of all peers, the best first: with few strikes, with good blocks the last time, and then
+/// those that weren't asked for the longest time.
+priv fn by_merit(s: Sync) -> Vec<u64> {
+    let order = [i for i in 0..s.peers.len()]
+    order.sort_by { a, b =>
+        let p = s.peers[a]
+        let q = s.peers[b]
+        p.strikes.cmp(q.strikes).then(q.proven.cmp(p.proven)).then(p.last_used.cmp(q.last_used))
+    }
+    order
+}
+
+/// Whether to ask peer `i` for its head. Until that is known it can't be asked for anything else.
+priv fn wants_head(s: Sync, i: u64) -> bool {
+    let p = s.peers[i]
+    if p.open.any({ o => o.job == .Head }) { return false }
+    let .Some(asked) = p.head_asked else { return true }
+    if is_resting(s, p) { return false }
+    let since = s.now - asked
+    since >= POLL
+        || since >= QUIET && s.now - s.heard >= QUIET
+        // A gap that nobody fills: perhaps the chain has gone another way.
+        || since >= HEDGE && s.now - s.progress >= HEDGE && s.peers.any({ q => q.tip.is_some() })
+}
+
+/// What else to ask peer `i` for. It gets one request at a time, or several for election blocks.
+priv fn next_job(s: Sync, i: u64) -> Option<Job> {
+    let p = s.peers[i]
+    if is_resting(s, p) { return .None }
+    let others = p.open.count { o => o.job != .Head }
+    let elections = p.open.count { o => o.job is .Election { .. } }
+    if elections != others || elections >= PIPELINE { return .None }
+    if s.start is .Done && next_election_job(s, p) is .Some(job) { return .Some(job) }
+    if others > 0 { return .None }
+    match s.start {
+        .At(hash) => {
+            let job = Job.Start(hash)
+            if is_open(s, job) { .None } else { .Some(job) }
+        }
+        .With(_) => .None,
+        .Done => next_gap_job(s, p),
+    }
+}
+
+/// The first election block that this peer has named and nobody is about to deliver.
+priv fn next_election_job(s: Sync, p: Peer) -> Option<Job> {
+    let next = last_epoch(s) + 1
+    let used = s.ready.len()
+    for q in s.peers { used += q.open.count { o => o.job is .Election { .. } } }
+    for epoch in next..next + WINDOW {
+        let .Some(hash) = named(p, epoch) else { return .None }
+        let job = Job.Election { hash, epoch }
+        if is_ready(s, hash) || p.open.any({ o => o.job == job }) { continue }
+        if epoch != next && used >= MAX_READY { return .None }
+        if !is_open(s, job) { return .Some(job) }
+    }
+    .None
+}
+
+/// How to get to the last block that this peer said it has. If the peer has named the next election block,
+/// that has to come first.
+priv fn next_gap_job(s: Sync, p: Peer) -> Option<Job> {
+    let .Some(tip) = p.tip else { return .None }
+    let next = last_epoch(s) + 1
+    if named(p, next).is_some() { return .None }
+    if tip.number > next_election(s) { return .Some(.Epochs { first: next }) }
+    if s.work.len() >= MAX_WORK || is_waiting(s, tip.hash) { return .None }
+
+    let job = Job.Fill(tip)
+    let count: u64 = 0
+    let latest: u64 = 0
+    let has_proven = false
+    for q in s.peers {
+        for o in q.open {
+            if o.job is .Fill(_) {
+                count += 1
+                latest = std.num.max(latest, o.at)
+                has_proven = has_proven || q.proven
+            }
+        }
+    }
+    // Peers without a record can't keep one that has a good one from being asked.
+    let is_best = p.proven && !has_proven
+    let has_room = count < MAX_FILLS || s.now - latest >= HEDGE
+    if is_best || has_room && !is_open(s, job) { .Some(job) } else { .None }
+}
+
+/// Whether some peer was asked for the same so recently that its answer can still be expected.
+priv fn is_open(s: Sync, job: Job) -> bool {
+    s.peers.any { p => p.open.any({ o => o.job == job && s.now - o.at < HEDGE }) }
+}
+
+/// Asks peer `i`, unless it has been asked too often already.
+priv fn ask(mut s: Sync, i: u64, job: Job, mut actions: Vec<Action>) -> bool {
+    let now = s.now
+    let allowed = match job {
+        .Head => s.peers[i].heads.spend(now),
+        .Epochs { .. } => s.peers[i].epoch_lists.spend(now),
+        .Start(_) | .Election { .. } => s.peers[i].elections.spend(now),
+        .Fill(_) => s.peers[i].fills.spend(now),
+    }
+    if !allowed { return false }
+    if job == .Head {
+        s.peers[i].head_asked = .Some(now)
+    } else {
+        s.uses += 1
+        s.peers[i].last_used = s.uses
+    }
+    s.last_request += 1
+    let request = s.last_request
+    s.peers[i].open.push(Open { request, job, at: now })
+    actions.push(.Ask { peer: s.peers[i].id, request, what: question(s, job) })
+    true
+}
+
+priv fn question(s: Sync, job: Job) -> albatross_light.messages.Request {
+    match job {
+        .Head => .Head,
+        .Epochs { .. } => .MacroChain {
+            locators: [s.chain.election_head().hash()], max_epochs: MAX_EPOCHS.to_u16()
+        },
+        .Start(hash) => .Block(hash),
+        .Election { hash, .. } => .Block(hash),
+        .Fill(claim) => .MissingBlocks { target: claim.hash, locators: main_chain(s) },
+    }
+}
+
+/// The hashes of the main chain from the head back to the last macro block: no more than one batch has.
+priv fn main_chain(s: Sync) -> Vec<albatross_light.block.BlockHash> {
+    let head: view albatross_light.block.Block = s.chain.head()
+    let hashes: Vec<albatross_light.block.BlockHash> = [head.hash()]
+    let count = head.block_number() - macro_number(s)
+    // This can't fail: the head is stored, and so are all blocks after the macro head.
+    let blocks = s.chain.blocks(head.hash(), count.to_u64(), .Backward) ?? []
+    for block in blocks { hashes.push(block.hash()) }
+    hashes
+}

@@ -1,0 +1,232 @@
+namespace albatross_light.testkit
+
+/// A client of one node that does nothing by itself.
+priv struct Caller {
+    transport: albatross_light.transport.Transport
+    /// The connection, once the WebSocket is open: none or one.
+    peer: Vec<albatross_light.peer.Peer>
+    /// What the node did, in words.
+    told: Vec<str>
+    /// What it answered.
+    answers: Vec<albatross_light.messages.Response>
+}
+
+/// Calls the node with number 1.
+priv fn call() -> Caller needs { albatross_light.transport.Services } fails { std.sys.IoError } {
+    let transport = albatross_light.transport.Transport.open(tls.TrustStore.new())?
+    let _ = transport.dial(node_address())
+    Caller { transport, peer: [], told: [], answers: [] }
+}
+
+priv fn node_address() -> albatross_light.transport.Address {
+    albatross_light.transport.Address { host: "127.0.0.1", port: 9001, secure: false }
+}
+
+/// Lets a second pass, and returns what the node did in it.
+priv fn Caller.wait(mut c: Caller) -> Vec<str>
+    needs { albatross_light.transport.Services, Town, std.test.Asserts }
+    fails { std.sys.IoError, albatross_light.peer.Why }
+{
+    let end = std.sys.Clock.now() + SECOND
+    let genesis: Vec<albatross_light.block.BlockHash> = []
+    Town.change { mut w => genesis.push(w.blocks[0].hash()) }
+    let heads = albatross_light.messages.Heads {
+        number: 456, head: genesis[0], macro_head: genesis[0], election_head: genesis[0]
+    }
+    while std.sys.Clock.now() < end {
+        for peer in mut c.peer {
+            let out: Vec<u8> = []
+            peer.take_output(mut out)
+            assert out.is_empty() || c.transport.send(1, out)?
+        }
+        let events: Vec<albatross_light.transport.Event> = []
+        c.transport.poll(mut events, .Some(end))?
+        for event in move events {
+            match move event {
+                .Opened { .. } => {
+                    let setup = albatross_light.peer.Setup {
+                        identity: identity(99), static_secret: [1; 32], ephemeral_secret: [2; 32], nonce: [3; 32]
+                        genesis: genesis[0], address: node_address()
+                    }
+                    c.peer.push(albatross_light.peer.Peer.open(setup, std.sys.Clock.now()))
+                }
+                .Data { bytes, .. } => {
+                    let did: Vec<albatross_light.peer.Event> = []
+                    c.peer[0].receive(bytes, std.sys.Clock.now(), heads, mut did)?
+                    for event in move did {
+                        match move event {
+                            .Joined { id, services } => {
+                                assert id == identity(1).id()
+                                c.told.push("joined, services $services")
+                            }
+                            .Takes(takes) => c.told.push(if takes { "takes transactions" } else { "takes none" })
+                            .Answered { response, .. } => c.answers.push(response)
+                            .Failed { failure, .. } => c.told.push("$failure")
+                            _ => c.told.push("something else")
+                        }
+                    }
+                }
+                _ => assert false
+            }
+        }
+    }
+    std.mem.take(mut c.told)
+}
+
+priv fn Caller.close(move c: Caller) needs { albatross_light.transport.Services } {
+    let Caller { transport, .. } = move c
+    transport.shutdown()
+}
+
+/// Asks the node, lets a second pass, and returns the answer.
+priv fn Caller.ask(mut c: Caller, what: albatross_light.messages.Request) -> albatross_light.messages.Response
+    needs { albatross_light.transport.Services, Town, std.test.Asserts }
+    fails { std.sys.IoError, albatross_light.peer.Why, std.NotFound }
+{
+    c.peer[0].ask(7, what, std.sys.Clock.now())
+    let told = c.wait()?
+    assert told.is_empty() && c.answers.len() == 1
+    c.answers.pop()?
+}
+
+/// Changes the only node.
+priv fn change_host(change: (mut Host) -> ()) needs { Town } { Town.change { mut w => change(mut w.hosts[0]) } }
+
+/// The transactions that the node has got.
+priv fn got() -> Vec<Vec<u8>> needs { Town } {
+    let found: Vec<Vec<u8>> = []
+    change_host() { mut h => found = h.transactions.clone() }
+    found
+}
+
+test "a played node tells what it offers" {
+    for services in [0u32, 8, 507] {
+        provide { std.sys.SystemFs, Network } {
+            found_network(456, 456, 456, 1)?
+            change_host() { mut h => h.services = services }
+            let c = call()?
+            defer c.close()
+            assert c.wait()? == ["joined, services $services", "takes transactions"]
+        }
+    }
+}
+
+test "a played node keeps the transactions that come while it takes some" {
+    provide { std.sys.SystemFs, Network } {
+        found_network(456, 456, 456, 1)?
+        change_host() { mut h => h.takes = false }
+        let c = call()?
+        defer c.close()
+        assert c.wait()? == ["joined, services 8"]
+        assert !c.peer[0].publish("too early")
+
+        change_host() { mut h => h.takes = true }
+        assert c.wait()? == ["takes transactions"]
+        // It gets one twice, and one that is as long as many reads.
+        let long = Vec.filled<u8>(50_000, 7)
+        for transaction in [b"one".to_vec(), b"two".to_vec(), b"one".to_vec(), long.clone()] {
+            assert c.peer[0].publish(transaction)
+        }
+        assert c.wait()?.is_empty()
+        assert got() == [b"one".to_vec(), b"two".to_vec(), b"one".to_vec(), long.clone()]
+
+        // This one meets the change on its way.
+        assert c.peer[0].publish("late")
+        change_host() { mut h => h.takes = false }
+        assert c.wait()? == ["takes none"]
+        assert !c.peer[0].publish("too late") && got().len() == 4
+    }
+}
+
+test "a played node proves what is in the state after its last block" {
+    let address = albatross_light.account.Address { bytes: [0; 20] }
+    unhex_into("a19bc85ae83a42f93fec1804284d76e0760d6496", mut address.bytes)?
+    let keys = [albatross_light.trie.Key.account(address), albatross_light.trie.Key.staker(address)]
+    let moments = [(201u32, false, false), (203, true, false), (205, true, true), (233, false, true)]
+    for (number, account, stake) in moments {
+        provide { std.sys.SystemFs, Network } {
+            found_chain("accounts", 200, number, number, 1)?
+            let replies = load_account_replies()?
+            change_host() { mut h => h.replies = std.mem.take(mut replies) }
+            let c = call()?
+            defer c.close()
+            let _ = c.wait()?
+            let .Accounts { block, root, values } = c.ask(.Accounts(keys.to_vec()))? else { fail std.NotFound {} }
+            Town.change { mut w =>
+                // Of the two blocks 205, it has the one that the chain goes on with.
+                assert block == w.blocks[w.height].hash() && root == w.blocks[w.height].state_root()
+                assert w.blocks[w.height].block_number() == number && w.height == (number - 200).to_u64()
+            }
+            assert values[0].is_some() == account && values[1].is_some() == stake
+        }
+    }
+}
+
+test "a played node has the history of its chain" {
+    provide { std.sys.SystemFs, Network } {
+        found_chain("history", 200, 1167, 1167, 1)?
+        let replies = load_history_replies()?
+        change_host() { mut h => h.replies = std.mem.take(mut replies) }
+        let c = call()?
+        defer c.close()
+        let _ = c.wait()?
+        let address = albatross_light.account.Address { bytes: [0; 20] }
+        unhex_into("2d1d29c0ae913c7bfb76ce3162289ba27bde3d4d", mut address.bytes)?
+        let .Receipts(receipts) = c.ask(.Receipts { address, max: 20, after: .None })? else { fail std.NotFound {} }
+        assert receipts.len() == 12 && receipts[2].block_number == 1165
+
+        // One of the current batch, against the last block.
+        let hash = receipts[2].hash
+        let asked = albatross_light.messages.Request.Transactions { hashes: [hash], block_number: .Some(1167) }
+        let .Transactions { block, entries } = c.ask(asked)? else { fail std.NotFound {} }
+        assert entries.len() == 1 && entries[0].hash() == hash && entries[0].block_number == 1165
+        Town.change { mut w => assert block.hash() == w.blocks[w.height].hash() }
+        assert c.ask(.Elections { head: 1096, blocks: [328] })? is .Elections(blocks) && blocks.len() == 2
+
+        // What it doesn't have.
+        assert c.ask(.Transactions { hashes: [hash], block_number: .Some(1166) })? is .Unknown
+        assert c.ask(.Elections { head: 1096, blocks: [327] })? is .Unknown
+        assert c.ask(.Body(block.hash()))? is .Unknown
+        let nobody = albatross_light.account.Address { bytes: [0xee; 20] }
+        assert c.ask(.Receipts { address: nobody, max: 20, after: .None })? is .Receipts(none) && none.is_empty()
+    }
+}
+
+test "a played node without an answer has nobody for the request" {
+    provide { std.sys.SystemFs, Network } {
+        found_network(456, 456, 456, 1)?
+        let c = call()?
+        defer c.close()
+        let _ = c.wait()?
+        let address = albatross_light.account.Address { bytes: [0; 20] }
+        for what in [
+            albatross_light.messages.Request.Accounts([albatross_light.trie.Key.account(address)]),
+            albatross_light.messages.Request.Receipts { address, max: 20, after: .None },
+            albatross_light.messages.Request.Elections { head: 456, blocks: [328] },
+        ] {
+            c.peer[0].ask(7, what, std.sys.Clock.now())
+            assert c.wait()? == ["Failure.Refused"] && c.answers.is_empty()
+        }
+    }
+}
+
+test "an answer of several megabytes arrives" {
+    provide { std.sys.SystemFs, Network } {
+        found_network(456, 456, 456, 1)?
+        // No blocks, and then what a later version may add. It ends with the last byte that is accepted.
+        let what = albatross_light.messages.Request.Elections { head: 456, blocks: [328] }
+        let size = what.max_answer()
+        let answer: Vec<u8> = [0, 0, 0]
+        answer.resize_u8(size, 7)
+        change_host() { mut h =>
+            h.replies = [Reply { request: what.encode().view_of()[8..].to_vec(), answer: std.mem.take(mut answer) }]
+        }
+        let c = call()?
+        defer c.close()
+        let _ = c.wait()?
+        assert size > 6_000_000 && c.ask(what)? is .Elections(blocks) && blocks.is_empty()
+        change_host() { mut h => h.replies[0].answer.push(7) }
+        c.peer[0].ask(7, what, std.sys.Clock.now())
+        assert c.wait()? == ["Failure.Garbled"]
+    }
+}

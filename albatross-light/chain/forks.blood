@@ -1,0 +1,54 @@
+/// Comparing branches, and catching proposers who make more than one.
+namespace albatross_light.chain
+
+/// How a new block's branch compares to the main chain.
+@derive(Copy, Eq)
+priv enum ChainOrder { Extend, Superior, Inferior, Unknown }
+
+/// Compares the branch of `block` to the main chain, which ends with `head`. The block follows
+/// `parent`, which has been checked. See `blockchain-interface/src/chain_ordering.rs`.
+///
+/// The block itself has to have passed its checks too: this counts on its number following its
+/// parent's.
+priv fn order_chains(
+    store: ChainStore, head: albatross_light.block.Block, block: albatross_light.block.Block, parent: ChainInfo,
+) -> ChainOrder {
+    if block.parent_hash() == head.hash() { return .Extend }
+    // The macro block that ends the batch is higher than any other block and always wins.
+    if block.is_macro() { return .Superior }
+    // Otherwise the earliest height at which only one of the two has a skip block decides, in favour
+    // of that block. If there is none, the longer branch wins.
+    let order: ChainOrder = if block.block_number() > head.block_number() { .Superior } else { .Unknown }
+    // This goes down from the new block, so the last difference it finds is the earliest.
+    let at: view albatross_light.block.Block = block
+    let before: view ChainInfo = parent
+    loop {
+        if info_at(store, at.block_number()) is .Some(rival) && rival.block.is_skip() != at.is_skip() {
+            order = if at.is_skip() { .Superior } else { .Inferior }
+        }
+        if before.on_main_chain { return order }
+        at = before.block
+        let .Some(next) = store.infos.get_view(at.parent_hash()) else { return order }
+        before = next
+    }
+}
+
+/// A proof that `owner`, who made `new`, has made another block for the same slot, if one is
+/// stored. `entropy` is that of the block's seed. Blocks on different branches can have the same
+/// height and proposer, but then not the same entropy. = `LightBlockchain::detect_forks`
+priv fn find_fork(
+    store: ChainStore, new: albatross_light.block.Block, entropy: Option<[u8; 32]>, owner: [u8; 20],
+) -> Option<albatross_light.block.ForkProof> {
+    let .Micro(block) = new else { return .None }
+    let .Some(.Micro(signature)) = block.justification else { return .None }
+    let .Some(hashes) = store.heights.get_view(new.block_number()) else { return .None }
+    for hash in hashes {
+        let .Some(info) = store.infos.get_view(hash) else { continue }
+        let .Micro(other) = info.block else { continue }
+        if other.justification is .Some(.Micro(other_signature)) && info.entropy == entropy {
+            return .Some(albatross_light.block.ForkProof.new(
+                owner, block.header().to_owned(), signature, other.header().to_owned(), other_signature))
+        }
+    }
+    .None
+}

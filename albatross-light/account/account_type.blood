@@ -1,0 +1,21 @@
+namespace albatross_light.account
+
+/// The kinds of accounts, as they are written into transactions. See `primitives/src/account.rs`.
+@derive(Copy, Eq, Show)
+pub enum AccountType { Basic, Vesting, Htlc, Staking }
+
+/// The byte that stands for the kind, in transactions and in their hashes.
+pub fn AccountType.to_u8(kind: AccountType) -> u8 {
+    match kind { .Basic => 0, .Vesting => 1, .Htlc => 2, .Staking => 3 }
+}
+
+/// The kind that a byte stands for, if there is one.
+pub fn AccountType.of(byte: u8) -> Option<AccountType> {
+    match byte {
+        0 => .Some(.Basic),
+        1 => .Some(.Vesting),
+        2 => .Some(.Htlc),
+        3 => .Some(.Staking),
+        _ => .None,
+    }
+}

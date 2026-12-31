@@ -1,0 +1,345 @@
+namespace albatross_light.client
+
+test "a client finds its nodes, catches up and follows the chain" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(200, 357, 357, 4)?
+        let c = client_of(4)?
+        defer c.close()
+        assert c.status() == .Connecting && c.connected() == 0
+        let told = run(mut c, SECOND)?
+        // Chance decides whom it calls first.
+        assert told.len() == 35 && told[0].starts_with("connected to ") && told[3].ends_with(", 4 ready")
+        assert told[4..6] == ["head 328", "epoch final"]
+        assert told[6..] == ["head $n" for n in 329u32..358]
+        assert c.status() == .Synced && c.connected() == 4
+
+        albatross_light.testkit.Town.change { mut w => w.last = 361 }
+        assert run(mut c, 20 * SECOND)? == ["head 358", "head 359", "head 360", "final", "head 361"]
+        assert c.status() == .Synced
+        // It tells the nodes, too, where it is.
+        assert look_at(1).client_head == .Some(361)
+    }
+}
+
+test "a client can start from an election block that it trusts" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(200, 458, 458, 2)?
+        let anchor = albatross_light.block.Checkpoint { block_number: 456, hash: block_of(456).hash() }
+        let c = client_from(.Some(anchor), 2)?
+        defer c.close()
+        // The one at 328 is left out.
+        assert run(mut c, SECOND)?[2..] == ["head 456", "version 2", "epoch final", "head 457", "head 458"]
+        assert c.status() == .Synced
+    }
+}
+
+test "a client follows the recorded chains that have accounts and transactions" {
+    for (name, head, last, next) in [("accounts", 204u32, 206u32, ["head 205", "head 206"]),
+        ("history", 1167, 1169, ["head 1168", "head 1169"])]
+    {
+        provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+            albatross_light.testkit.found_chain(name, 200, head, head, 3)?
+            let c = client_of(3)?
+            defer c.close()
+            let told = run(mut c, SECOND)?
+            assert told[told.len() - 1] == "head $head" && c.status() == .Synced
+            albatross_light.testkit.Town.change { mut w => w.last = last }
+            assert run(mut c, 20 * SECOND)? == next
+        }
+    }
+}
+
+test "a node that goes away is called until it's back" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 460, 460, 3)?
+        let c = client_of(3)?
+        defer c.close()
+        let _ = run(mut c, SECOND)?
+        assert c.status() == .Synced
+        change_node(1) { mut n => n.until = 0 }
+        assert run(mut c, 25 * SECOND)? == [
+            "lost 9001, 2 ready: Broken: Ended"
+            // Told only once, although it was called more often.
+            "no 9001: Broken: Unreachable kind: Connection refused"
+        ]
+        // Two nodes aren't enough to be sure.
+        assert c.connected() == 2 && c.status() == .Waiting
+        change_node(1) { mut n => n.until = std.u64.MAX }
+        assert run(mut c, 30 * SECOND)? == ["connected to 9001, 3 ready"]
+        assert c.status() == .Synced
+    }
+}
+
+test "after a time without any connection, the client soon has one again" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 3)?
+        let c = client_of(3)?
+        defer c.close()
+        let _ = run(mut c, SECOND)?
+        for n in [1u8, 2, 3] { change_node(n) { mut h => h.until = 0 } }
+        let _ = run(mut c, 200 * SECOND)?
+        assert c.connected() == 0 && c.status() == .Connecting
+        for n in [1u8, 2, 3] { change_node(n) { mut h => h.until = std.u64.MAX } }
+        assert run(mut c, 15 * SECOND)?.any({ line => line.ends_with(", 1 ready") })
+    }
+}
+
+test "a connection after a time without any makes the client call the other nodes, too" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 3)?
+        for n in [1u8, 2, 3] { change_node(n) { mut h => h.until = 200 * SECOND } }
+        let c = client_of(3)?
+        defer c.close()
+        let _ = run(mut c, 400 * SECOND)?
+        for n in [1u8, 2, 3] { change_node(n) { mut h => h.until = std.u64.MAX } }
+        let _ = run(mut c, 30 * SECOND)?
+        assert c.connected() == 3
+    }
+}
+
+test "the user is told if there is another reason why a node can't be used" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 457, 457, 1)?
+        change_node(1) { mut n =>
+            n.until = 0
+            n.genesis = albatross_light.block.BlockHash { bytes: [1; 32] }
+        }
+        let c = client_of(1)?
+        defer c.close()
+        assert run(mut c, 60 * SECOND)? == ["no 9001: Broken: Unreachable kind: Connection refused"]
+        change_node(1) { mut n => n.until = std.u64.MAX }
+        assert run(mut c, 60 * SECOND)? == ["no 9001: Unfit: Discovery: WrongNetwork"]
+    }
+}
+
+test "the client has another name on each connection" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 1)?
+        let c = client_of(1)?
+        defer c.close()
+        for count in 1u64..4 {
+            change_node(1) { mut n => n.until = std.u64.MAX }
+            let _ = run(mut c, 20 * SECOND)?
+            assert look_at(1).calls == count && look_at(1).guests.len() == count
+            change_node(1) { mut n => n.until = 0 }
+            let _ = run(mut c, SECOND / 2)?
+        }
+    }
+}
+
+test "one connection to a node is enough" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 457, 457, 2)?
+        change_node(2) { mut n => n.identity = albatross_light.testkit.identity(1) }
+        let c = client_of(2)?
+        defer c.close()
+        let told = run(mut c, 100 * SECOND)?
+        let first = if told[0] == "connected to 9001, 1 ready" { "9001" } else { "9002" }
+        let second = if first == "9001" { "9002" } else { "9001" }
+        assert told == ["connected to $first, 1 ready", "no $second: Duplicate", "head 457"]
+        assert look_at(1).calls == 1 && look_at(2).calls == 1
+    }
+}
+
+test "a client that knows a single node under two addresses doesn't wait for another one" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 457, 457, 2)?
+        change_node(2) { mut n => n.identity = albatross_light.testkit.identity(1) }
+        let c = client_of(2)?
+        defer c.close()
+        let _ = run(mut c, SECOND)?
+        assert c.connected() == 1 && c.status() == .Synced
+    }
+}
+
+test "the second address of a node is used once the first one is gone" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 2)?
+        change_node(2) { mut n => n.identity = albatross_light.testkit.identity(1) }
+        let c = client_of(2)?
+        defer c.close()
+        let used: u8 = if run(mut c, 100 * SECOND)?[0].starts_with("connected to 9001") { 1 } else { 2 }
+        change_node(used) { mut n => n.until = 0 }
+        assert run(mut c, 5 * SECOND)?.contains("connected to ${9003 - used.to_u16()}, 1 ready")
+    }
+}
+
+test "a node of another network is of no use" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 457, 457, 2)?
+        change_node(2) { mut n => n.genesis = albatross_light.block.BlockHash { bytes: [1; 32] } }
+        let c = client_of(2)?
+        defer c.close()
+        let told = run(mut c, 100 * SECOND)?
+        assert told.count({ line => line == "no 9002: Unfit: Discovery: WrongNetwork" }) == 1
+        // The client would like to have another one, but doesn't call it all the time.
+        assert look_at(2).calls >= 7 && look_at(2).calls <= 10
+        assert c.connected() == 1 && c.chain().head().block_number() == 457
+    }
+}
+
+test "a node that sends false blocks is dropped, and not talked to for a while" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 460, 462, 3)?
+        // Only the bad one can be reached at first.
+        change_node(2) { mut n => n.manner = .Forger }
+        for n in [1u8, 3] { change_node(n) { mut h => h.until = 0 } }
+        let c = client_of(3)?
+        defer c.close()
+        assert run(mut c, SECOND)?.contains("lost 9002, 0 ready: Dropped: Refused: InvalidJustification")
+        assert c.chain().head().block_number() == 456
+
+        for n in [1u8, 3] { change_node(n) { mut h => h.until = std.u64.MAX } }
+        let told = run(mut c, 20 * SECOND)?
+        assert told.contains("no 9002: Banned")
+        assert c.connected() == 2 && c.chain().head().block_number() == 462
+
+        change_node(2) { mut n => n.manner = .Honest }
+        let told = run(mut c, 560 * SECOND)?
+        assert told.is_empty()
+        assert run(mut c, 900 * SECOND)?.contains("connected to 9002, 3 ready")
+    }
+}
+
+test "a server that never answers is given up" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 1)?
+        change_node(1) { mut n => n.manner = .Mute }
+        let c = client_of(1)?
+        defer c.close()
+        assert run(mut c, 9 * SECOND)?.is_empty()
+        assert run(mut c, SECOND)? == ["no 9001: Broken: TimedOut stage: Upgrade"]
+    }
+}
+
+test "a node that falls silent is given up" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 2)?
+        let c = client_of(2)?
+        defer c.close()
+        let _ = run(mut c, SECOND)?
+        change_node(1) { mut n => n.manner = .Mute }
+        assert run(mut c, 60 * SECOND)?[0].starts_with("lost 9001, 1 ready: ")
+    }
+}
+
+test "a node that takes no bytes is given up" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 1)?
+        let c = client_of(1)?
+        defer c.close()
+        let _ = run(mut c, SECOND)?
+        albatross_light.testkit.Town.change { mut w => w.is_clogged = true }
+        assert run(mut c, 60 * SECOND)?[0] == "lost 9001, 0 ready: Unfit: Silent"
+        albatross_light.testkit.Town.change { mut w => w.is_clogged = false }
+        assert run(mut c, 30 * SECOND)?.contains("connected to 9001, 1 ready")
+    }
+}
+
+test "nodes tell of others, and only the secure ones are called" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 2)?
+        let secure = albatross_light.transport.Address { host: "new.example", port: 443, secure: true }
+        let known = albatross_light.testkit.contact(albatross_light.testkit.identity(2), [local(2), secure.clone()])
+        change_node(1) { mut n => n.contacts = [known.clone()] }
+        let c = client_of(1)?
+        defer c.close()
+        let told = run(mut c, 100 * SECOND)?
+        // Nobody knows this name. The user isn't told: it isn't one of theirs.
+        assert told.len() == 1 && c.book.entries.len() == 2
+        assert c.book.entries[1].address == secure && c.book.entries[1].failures >= 3
+        assert look_at(2).calls == 0
+    }
+}
+
+test "nodes tell of others as long as they are connected" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 1)?
+        let c = client_of(1)?
+        defer c.close()
+        let _ = run(mut c, 590 * SECOND)?
+        let address = albatross_light.transport.Address { host: "new.example", port: 443, secure: true }
+        let known = albatross_light.testkit.contact(albatross_light.testkit.identity(2), [address.clone()])
+        change_node(1) { mut n => n.contacts = [known.clone()] }
+        let _ = run(mut c, 5 * SECOND)?
+        assert c.book.entries.len() == 1
+        assert run(mut c, 10 * SECOND)?.is_empty()
+        assert c.book.entries[1].address == address && c.book.entries[1].failures == 1
+        assert look_at(1).calls == 1 && c.connected() == 1
+        // It's no reason to doubt that this is the only node.
+        assert c.book.len() == 1
+    }
+}
+
+test "a client remembers what nodes told while there is no network" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 1)?
+        for n in 2u8..8 {
+            let address = albatross_light.transport.Address { host: "new$n.example", port: 443, secure: true }
+            let known = albatross_light.testkit.contact(albatross_light.testkit.identity(n), [address])
+            change_node(1) { mut h => h.contacts.push(known.clone()) }
+        }
+        let c = client_of(1)?
+        defer c.close()
+        let _ = run(mut c, SECOND)?
+        change_node(1) { mut h => h.until = 0 }
+        let _ = run(mut c, 300 * SECOND)?
+        assert c.connected() == 0 && c.book.entries.len() == 7
+        assert !c.book.entries.any({ entry => entry.failures >= 3 })
+    }
+}
+
+test "a client that knows more nodes than it may call waits" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 7)?
+        for n in 2u8..8 { change_node(n) { mut h => h.manner = .Mute } }
+        // They accept connections, but the client waits for TLS in vain.
+        for n in 2u8..8 {
+            let address = local(n)
+            address.secure = true
+            let known = albatross_light.testkit.contact(albatross_light.testkit.identity(n), [address])
+            change_node(1) { mut h => h.contacts.push(known.clone()) }
+        }
+        let c = client_of(1)?
+        defer c.close()
+        assert run(mut c, 9 * SECOND)? == ["connected to 9001, 1 ready"]
+        assert [n for n in 2u8..8 if look_at(n).calls == 1].len() == 4
+    }
+}
+
+test "the user is told if the clock seems to be wrong" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 460, 460, 3)?
+        std.sim.ClockCtrl.set_wall_base(1_799_000_000_000_000_000)
+        let c = client_of(3)?
+        defer c.close()
+        let told = run(mut c, 30 * SECOND)?
+        assert told.any({ line => line.ends_with(": Dropped: Refused: InvalidTimestamp") })
+        assert told.count({ line => line == "Doubt.Clock" }) == 1
+    }
+}
+
+test "a client can be closed while it's still connecting" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 3)?
+        for n in [1u8, 3] { change_node(n) { mut h => h.manner = .Mute } }
+        let c = client_of(3)?
+        defer c.close()
+        assert run(mut c, SECOND)? == ["connected to 9002, 1 ready"]
+    }
+}
+
+test "Ctrl-C reaches the user, and all nodes get a goodbye" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 456, 456, 2)?
+        {
+            let c = client_of(2)?
+            defer c.close()
+            let _ = run(mut c, SECOND)?
+            albatross_light.testkit.Town.change { mut w => w.interrupt_at = .Some(3 * SECOND) }
+            assert run(mut c, 5 * SECOND)? == ["interrupted"]
+            assert look_at(1).is_connected() && look_at(2).is_connected()
+        }
+        for n in [1u8, 2] { assert !look_at(n).is_connected() && look_at(n).goodbyes == 1 }
+    }
+}

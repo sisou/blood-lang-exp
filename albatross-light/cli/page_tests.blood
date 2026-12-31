@@ -1,0 +1,27 @@
+namespace albatross_light.cli
+
+test "addresses are written as upstream writes them" {
+    // From `keys/tests/mod.rs`.
+    for (bytes, text) in [
+        ("0000000000000000000000000000000000000000", "NQ07 0000 0000 0000 0000 0000 0000 0000 0000"),
+        ("e9910f2452419823dc2e5534633210074ae9527f", "NQ97 V68G X92J 86C2 7P1E ALS6 6CGG 0V5E JLKY"),
+        ("2987c28c1ff373ba1e18a9a2efe6dc101ee25ed9", "NQ05 563U 530Y XDRT L7GQ M6HE YRNU 20FE 4PNR"),
+    ] {
+        let address: [u8; 20] = [0; 20]
+        albatross_light.testkit.unhex_into(bytes, mut address)?
+        assert address_text(address) == text
+    }
+}
+
+test "any timestamp can be shown" {
+    assert time_text(0) == "1970-01-01T00:00:00Z"
+    assert time_text(1_800_000_000_123) == "2027-01-15T08:00:00.123Z"
+    assert time_text(9_223_372_036_854) == "2262-04-11T23:47:16.854Z"
+    assert time_text(9_223_372_036_855) == "9223372036855 ms after 1970"
+    assert time_text(std.u64.MAX) == "18446744073709551615 ms after 1970"
+}
+
+test "texts are padded but never cut" {
+    assert pad_end("ab", 4) == "ab  " && pad_start("ab", 4) == "  ab"
+    assert pad_end("abcde", 4) == "abcde" && pad_start("abcde", 4) == "abcde"
+}

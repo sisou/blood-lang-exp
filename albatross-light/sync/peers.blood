@@ -1,0 +1,173 @@
+/// What is known about each peer, and how it is judged.
+namespace albatross_light.sync
+
+/// Why a peer is dropped. It is the last fault if there were several.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// It took too long to answer.
+    TimedOut
+    /// Its answer never came or wasn't one.
+    Failed(albatross_light.messages.Failure)
+    /// It doesn't have the blocks that it said it had.
+    EmptyPromise
+    /// Its blocks don't follow any that the chain has.
+    LooseBlocks
+    /// It sent something other than what it was asked for.
+    WrongAnswer
+    /// The validators elected others than its chain says.
+    OtherChain
+    /// Its chain has stayed far behind for a long time.
+    Behind
+    /// A block that it sent is invalid.
+    Refused(albatross_light.block.BlockError)
+}
+
+/// What may be wrong with this client. All but `Start` mean that several peers sent blocks that fail the same check,
+/// and none sent one that passes.
+@derive(Copy, Eq, Show)
+pub enum Doubt {
+    /// The clock of this computer may be slow.
+    Clock
+    /// The network may have moved on to a protocol that this client doesn't know.
+    Version
+    /// The first block or the rules of this client may be wrong. This is the check.
+    Rules(albatross_light.block.BlockError)
+    /// Peers don't have the block that the chain has to start with.
+    Start
+}
+
+priv fn doubt_of(why: albatross_light.block.BlockError) -> Doubt {
+    match why {
+        .InvalidTimestamp => .Clock,
+        .UnsupportedVersion => .Version,
+        _ => .Rules(why),
+    }
+}
+
+/// The peers whose blocks failed a check, up to `DOUBTFUL`.
+priv struct Refusals { doubt: Doubt, peers: Vec<u64> }
+
+/// So many peers make a fault doubtful.
+priv const DOUBTFUL: u64 = 3
+/// So many strikes and a peer is dropped.
+priv const STRIKES: u64 = 3
+/// How long to leave a peer alone after its first strike. After the second one it is twice that.
+priv const REST: u64 = 2 * SECOND
+/// After this time without another one, strikes are forgotten.
+priv const FORGIVEN: u64 = 300 * SECOND
+
+/// A peer, its claims and its record.
+priv struct Peer {
+    id: u64
+    /// The last block that it said it has, if the chain doesn't have it.
+    tip: Option<Claim>
+    /// Blocks that it announced one after the other while the one before them was on its way, up to `MAX_NEXT`.
+    next: Vec<albatross_light.block.Block>
+    /// The hashes of the election blocks that it named, and the epoch that the first one ends.
+    epochs: Vec<albatross_light.block.BlockHash>
+    first_epoch: u32
+    /// The requests that it hasn't answered.
+    open: Vec<Open>
+    /// When it was last asked for its head.
+    head_asked: Option<u64>
+    /// Whether the chain has the last block that it said it has. `None` if that isn't known or can't be:
+    /// blocks from before the macro head are forgotten.
+    agrees: Option<bool>
+    /// Since when its head is far behind.
+    behind_since: Option<u64>
+    /// `Sync.uses` when it was last asked for blocks.
+    last_used: u64
+    strikes: u64
+    /// When it got the last strike.
+    struck: u64
+    rest_until: u64
+    /// Whether the last blocks that it was asked for were good.
+    proven: bool
+    /// At most four fifths of what nodes allow, see `consensus/src/messages/mod.rs`.
+    heads: albatross_light.messages.Budget
+    epoch_lists: albatross_light.messages.Budget
+    elections: albatross_light.messages.Budget
+    fills: albatross_light.messages.Budget
+    /// Blocks that it announced. Upstream takes as many.
+    announced: albatross_light.messages.Budget
+}
+
+priv fn new_peer(id: u64, now: u64) -> Peer {
+    Peer {
+        id, tip: .None, next: [], epochs: [], first_epoch: 0, open: [], head_asked: .None, agrees: .None
+        behind_since: .None, last_used: 0, strikes: 0, struck: now, rest_until: now, proven: false
+        heads: albatross_light.messages.Budget.new(40, now)
+        epoch_lists: albatross_light.messages.Budget.new(15, now)
+        elections: albatross_light.messages.Budget.new(150, now)
+        fills: albatross_light.messages.Budget.new(150, now)
+        announced: albatross_light.messages.Budget.new(20, now)
+    }
+}
+
+/// The hash of the election block that ends an epoch, as this peer says.
+priv fn named(p: Peer, epoch: u32) -> Option<albatross_light.block.BlockHash> {
+    if epoch < p.first_epoch { return .None }
+    p.epochs.get_cloned((epoch - p.first_epoch).to_u64())
+}
+
+/// Where a peer is in the list. `None` if it was dropped or has left.
+priv fn place_of(s: Sync, peer: u64) -> Option<u64> { s.peers.find_index { p => p.id == peer } }
+
+priv fn is_resting(s: Sync, p: Peer) -> bool { s.now < p.rest_until }
+
+/// Notes a fault that nodes without bad intentions can have. The peer has to rest, and too many faults
+/// without anything good in between are its end.
+priv fn strike(mut s: Sync, peer: u64, why: Fault, mut actions: Vec<Action>) {
+    let .Some(i) = place_of(s, peer) else { return }
+    let now = s.now
+    if now - s.peers[i].struck >= FORGIVEN { s.peers[i].strikes = 0 }
+    s.peers[i].proven = false
+    s.peers[i].struck = now
+    s.peers[i].strikes += 1
+    s.peers[i].rest_until = now.saturating_add(REST * s.peers[i].strikes)
+    if s.peers[i].strikes >= STRIKES { expel(mut s, peer, false, why, mut actions) }
+}
+
+/// Notes that a peer has sent good blocks which it was asked for.
+priv fn praise(mut s: Sync, peer: u64) {
+    if place_of(s, peer) is .Some(i) {
+        s.peers[i].proven = true
+        s.peers[i].strikes = 0
+    }
+}
+
+/// Drops a peer.
+priv fn expel(mut s: Sync, peer: u64, ban: bool, why: Fault, mut actions: Vec<Action>) {
+    let .Some(i) = place_of(s, peer) else { return }
+    let _ = s.peers.try_remove(i)
+    actions.push(.Drop { peer, ban, why })
+}
+
+/// Judges a peer for a block that failed a check. If the blocks of several peers fail the same one, it is
+/// more likely that this client is wrong, and then nobody must be banned.
+priv fn refuse(mut s: Sync, peer: u64, why: albatross_light.block.BlockError, mut actions: Vec<Action>) {
+    let .Some(i) = place_of(s, peer) else { return }
+    let refusals = count_refusal(mut s, peer, doubt_of(why), mut actions)
+    match why {
+        // The block doesn't fit this chain, but that doesn't mean that the validators haven't signed it.
+        .InvalidParentElectionHash | .InvalidBlockNumber => {
+            s.peers[i].epochs = []
+            s.peers[i].tip = .None
+            strike(mut s, peer, .Refused(why), mut actions)
+        }
+        .InvalidTimestamp | .UnsupportedVersion => expel(mut s, peer, false, .Refused(why), mut actions),
+        _ => expel(mut s, peer, refusals < DOUBTFUL, .Refused(why), mut actions),
+    }
+}
+
+/// Returns how many peers have sent blocks that failed this check since the head last changed.
+priv fn count_refusal(mut s: Sync, peer: u64, doubt: Doubt, mut actions: Vec<Action>) -> u64 {
+    let at = s.doubts.find_index { d => d.doubt == doubt } ?? s.doubts.len()
+    if at == s.doubts.len() { s.doubts.push(Refusals { doubt, peers: [] }) }
+    let known = s.doubts[at].peers.len()
+    if known < DOUBTFUL && !s.doubts[at].peers.contains(peer) {
+        s.doubts[at].peers.push(peer)
+        if known + 1 == DOUBTFUL { actions.push(.Warn(doubt)) }
+    }
+    s.doubts[at].peers.len()
+}

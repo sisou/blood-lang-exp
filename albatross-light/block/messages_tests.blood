@@ -1,0 +1,36 @@
+/// The expected hashes come from upstream's `TendermintVote::hash` and `SkipBlockInfo::signing_hash`.
+namespace albatross_light.block
+
+test "precommit messages match upstream" {
+    let expected: Vec<(u64, str)> = [
+        (0, "1a2035892805dc88b1ac6feb06dc0925b2ac305ecd4dd0175f1fc21d12dce62f"),
+        (4, "9d8d812717246e40ad5fab71c7afd0c008e994f4e3e4c2ee12f267edeeb85d75"),
+        (5, "b3a923e27e16a576508d025490e876f19b47910f39f3e5deab11e60f5b69ddde"),
+        (9, "274954e7d1aaacab814a3803f10908346bd116ed71e78994a5ce90c1e3e6b826"),
+        (13, "8f9203ace1fb1878db1c520f25d245b6b741f8c940bef3049287a3ef7a804f33"),
+        (14, "d60d2789d5e3c873282fc0bb331ce4aa7525229e48480fe7233044938c9e6d7b"),
+    ]
+    provide { std.sys.SystemFs } {
+        for (index, hash) in expected {
+            let .Macro(b) = sample_block(index)? else { fail std.NotFound {} }
+            // Blocks 0 and 9 are genesis blocks, which nobody signed.
+            let round = if b.justification is .Some(proof) { proof.round } else { 7 }
+            assert std.enc.hex_str(b.header().precommit_hash(round)) == hash
+        }
+    }
+}
+
+test "skip messages match upstream" {
+    let expected: Vec<(u64, u8, str)> = [
+        (1, 81, "2367e9f33a217d0586455f2531c858d2408a5258a6e1fcd18e33e683e48398d1"),
+        (3, 44, "9850119aeb7a9b18527f0651c4671e4b4e51d383b23476fe9d7c1fb6b7e624e9"),
+        (10, 162, "0c00d457f150ecc6e62d5fbeec94312e605bd39f4eb19d3e0cb78fac83fb7596"),
+        (12, 193, "f0ea195caf158cfa4827fb37a1a1289aa3f407b8af7a506ced2be2b71807a263"),
+    ]
+    provide { std.sys.SystemFs } {
+        for (index, entropy, hash) in expected {
+            let .Micro(b) = sample_block(index)? else { fail std.NotFound {} }
+            assert std.enc.hex_str(b.header().skip_hash([entropy; 32])) == hash
+        }
+    }
+}

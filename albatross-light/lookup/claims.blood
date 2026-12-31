@@ -1,0 +1,668 @@
+/// Claims: somebody says that something with a certain hash has happened, and here it's found out whether it has.
+///
+/// A proof leads from an entry of the history to the history root of a block. Which block that is to be depends on
+/// where the entry is and how far our chain has come, so it's chosen anew for each request. The answer counts if the
+/// block belongs to our chain, see `standing.blood` and, for the old ones, `ancestry.blood`.
+///
+/// Which claims to pursue, how long, and what else an entry has to be is up to the question.
+namespace albatross_light.lookup
+
+/// So many claims go into one request. Nodes allow up to 255.
+priv const MAX_HASHES: u64 = 100
+/// So many requests for proofs are open at a time for claims that the same peers have made. So nobody's claims have to
+/// wait for those that others have made up.
+priv const MAX_INQUIRIES: u64 = 4
+/// So many are open in all.
+priv const MAX_ALL_INQUIRIES: u64 = 32
+/// How long to wait before a peer is asked for the same proof again, and twice as long after the second time. It can be
+/// a few blocks ahead or behind.
+priv const NEXT_ROUND: u64 = 2 * SECOND
+/// If those who have made a claim couldn't prove it so many times, it's most likely wrong.
+priv const MAX_FAILS: u64 = 2
+/// If those who have made a claim haven't proven it after this time, everybody else is asked as well.
+priv const HEAD_START: u64 = 10 * SECOND
+/// After a macro block, all proofs have to lead to it, and what was in a block that was replaced can come back in
+/// another one. Failures don't count before all nodes can have the new blocks.
+priv const SPREADING: u64 = 5 * SECOND
+/// They don't count either if there are no more than so many blocks before the end of an epoch. A node that is ahead of
+/// us can have that already, and then it can't prove anything with our last macro block.
+priv const EPOCH_END: u32 = 5
+
+priv struct Claim {
+    hash: albatross_light.transaction.TransactionHash
+    /// The number of the block that it is said to be in or, once it's proven, of the one that it is in. The former is
+    /// only good for choosing what to ask for: a transaction can be in another block after a change of branch.
+    number: Option<u32>
+    /// The peers that said so, in the order of their numbers. They have to prove it. If they take too long, everybody
+    /// else is asked as well. So is everybody once it was proven, and if one of them is gone, because its number means
+    /// nothing if it comes back.
+    named_by: Vec<u64>
+    /// Whether nodes have to find the block by themselves, because the number may be wrong.
+    is_by_hash: bool
+    hint: Option<Hint>
+    /// Whether somebody has shown it with a block that isn't ours. Only the first one who does can give a hint.
+    was_shown: bool
+    /// The connected peers that were asked in vain since it was proven for the last time.
+    misses: Vec<Miss>
+    /// How many peers have answered without proving it in this time, also those that have left.
+    denials: u64
+    /// How many inquiries about it there were in this time. There may have been nobody to ask.
+    rounds: u64
+    /// Whether anybody was asked in this time.
+    was_asked: bool
+    /// When the first of these inquiries began for which there was somebody to ask.
+    began_at: Option<u64>
+    /// Since when it is part of an inquiry.
+    asked_at: Option<u64>
+    /// `Courier.awake` when it began to wait for its block, if our chain hasn't got that far.
+    waits_since: Option<u64>
+    /// Whether the question has given it up.
+    is_dropped: bool
+    /// Whether the same hash was proven through another claim.
+    is_double: bool
+    /// Whether it was proven at least once.
+    was_proven: bool
+    /// What it is, once it's proven.
+    entry: Option<albatross_light.history.Entry>
+    /// The block that the proof leads to, as long as that can be replaced. Without it, a proven entry is final.
+    open_block: Option<Place>
+    /// The block that it was proven to be in, if that could still be replaced then.
+    home: Option<Place>
+    /// What has become of that block, as far as that was known while the entry had to be proven again.
+    fate: Fate
+}
+
+/// A peer that was asked for a claim and hasn't proven it.
+@derive(Copy)
+priv struct Miss {
+    peer: u64
+    /// How many times it has had its turn.
+    turns: u64
+    /// How many of them count against the claim. Those while `is_unsteady` don't.
+    fails: u64
+    /// When it can be asked again.
+    not_before: u64
+    /// Whether it has answered at least once. If not, it may still be able to prove the claim.
+    has_answered: bool
+}
+
+/// What a peer has shown with a block that our chain doesn't have yet: that the entry is in the block with this number.
+@derive(Copy)
+priv struct Hint { peer: u64, number: u32 }
+
+/// A request for proofs of one or more claims.
+priv struct Inquiry {
+    errand: u64
+    /// The places of the claims, whose hashes are all different.
+    about: Vec<u64>
+    hashes: Vec<albatross_light.transaction.TransactionHash>
+    /// Those who have made these claims.
+    named_by: Vec<u64>
+    services: u32
+    whom: Whom
+    began_at: u64
+    /// How many turns those had before, at least.
+    turns: u64
+    /// The block for the proof. If there is none, there is only one claim, and nodes choose the block.
+    target: Option<Target>
+    /// Whether it's only about what one node has shown.
+    is_hinted: bool
+    /// Answers that can't be judged yet.
+    held: Vec<Evidence>
+}
+
+/// Who is to be asked for a proof. If `only` isn't empty, that's nobody else, not even those who come later.
+@derive(Eq)
+priv struct Whom { only: Vec<u64>, avoid: Vec<u64> }
+
+/// The block that a proof is to lead to.
+@derive(Copy)
+priv struct Target {
+    number: u32
+    /// `None` for election blocks from before our election head, which nothing replaces.
+    hash: Option<albatross_light.block.BlockHash>
+}
+
+/// An answer whose entries are proven if its block belongs to the chain.
+priv struct Evidence {
+    peer: u64
+    /// Whether the peer has come since the inquiry began.
+    is_new: bool
+    block: albatross_light.block.Block
+    /// Only those that were asked for.
+    found: Vec<Found>
+    /// If it's an old election block, the peers whose links don't lead to it.
+    missed_by: Vec<u64>
+}
+
+priv struct Found { hash: albatross_light.transaction.TransactionHash, entry: albatross_light.history.Entry }
+
+priv struct Claims {
+    /// Each keeps its place for ever.
+    all: Vec<Claim>
+    inquiries: Vec<Inquiry>
+    ancestry: Ancestry
+    /// How often a claim was proven or a proof was lost.
+    changes: u64
+}
+
+priv fn new_claims() -> Claims { Claims { all: [], inquiries: [], ancestry: new_ancestry(), changes: 0 } }
+
+/// `named_by` can be empty. Then everybody is asked who might know.
+priv fn new_claim(
+    hash: albatross_light.transaction.TransactionHash, number: Option<u32>, move named_by: Vec<u64>,
+) -> Claim {
+    Claim {
+        hash, number, named_by, is_by_hash: number is .None, hint: .None, was_shown: false, misses: [], denials: 0
+        rounds: 0, was_asked: false, began_at: .None, asked_at: .None, waits_since: .None, is_dropped: false
+        is_double: false, was_proven: false, entry: .None, open_block: .None, home: .None, fate: .Waiting
+    }
+}
+
+/// Brings all claims up to date with the chain and with what has been answered. The question has to call this on each
+/// look, and `pursue` after it.
+priv fn look_at_claims(mut cs: Claims, mut c: Courier, chain: albatross_light.chain.Blockchain) {
+    check_proofs(mut cs, chain)
+    let open = std.mem.take(mut cs.inquiries)
+    for q in mut open { collect(mut cs, mut c, mut q) }
+    learn_links(mut cs.ancestry, mut c, chain, mut open)
+    for q in move open {
+        if is_still_open(mut cs, mut c, chain, mut q) { cs.inquiries.push(q) } else { close_inquiry(mut cs, mut c, q) }
+    }
+    for claim in mut cs.all {
+        claim.misses.retain { m => peer_at(c, m.peer) is .Some(_) }
+        // Without the one who has given it, a hint is of no use.
+        if claim.hint is .Some(hint) && peer_at(c, hint.peer) is .None { claim.hint = .None }
+    }
+}
+
+/// Finds out what has become of the blocks that proofs lead to, and of the blocks of what has to be proven again.
+priv fn check_proofs(mut cs: Claims, chain: albatross_light.chain.Blockchain) {
+    let known: Map<albatross_light.block.BlockHash, Fate> = Map.new()
+    let lost: u64 = 0
+    for claim in mut cs.all {
+        if claim.open_block is .Some(place) {
+            let fate = look_up_fate(mut known, chain, place)
+            if fate == .Waiting { continue }
+            claim.open_block = .None
+            if fate == .Final { continue }
+            lost += 1
+            claim.entry = .None
+            claim.misses = []
+            claim.denials = 0
+            claim.rounds = 0
+            claim.was_asked = false
+            claim.began_at = .None
+            claim.was_shown = false
+            // On another branch it can be in any block. But if there is a macro block after it, that has all of them.
+            claim.is_by_hash = claim.number is .Some(number) && number > macro_number(chain)
+        }
+        if claim.entry is .None && claim.home is .Some(place) {
+            claim.fate = look_up_fate(mut known, chain, place)
+            // Nothing changes any more at this height, and our chain will forget its blocks.
+            if place.number <= macro_number(chain) { claim.home = .None }
+        }
+    }
+    cs.changes += lost
+}
+
+/// The same as `fate_of`. Most claims have the same few blocks.
+priv fn look_up_fate(
+    mut known: Map<albatross_light.block.BlockHash, Fate>, chain: albatross_light.chain.Blockchain, place: Place,
+) -> Fate {
+    let fate = known.get_cloned(place.hash) ?? fate_of(chain, place)
+    known.insert(place.hash, fate)
+    fate
+}
+
+/// Whether this was proven, but not again after the block of the proof stopped to count, and nothing speaks against it:
+/// its own block may still belong to the chain, or nobody was asked whether it's in another one.
+priv fn is_lost(claim: Claim) -> bool {
+    claim.was_proven && claim.entry is .None && !(claim.fate is .Replaced && claim.was_asked)
+}
+
+/// Takes in the answers to an inquiry.
+priv fn collect(mut cs: Claims, mut c: Courier, mut q: Inquiry) {
+    if was_sent(c, q.errand) { for place in q.about { cs.all[place].was_asked = true } }
+    for answer in move take_answers(mut c, q.errand) {
+        let Answer { peer, response } = move answer
+        match move response {
+            .Transactions { block, entries } => {
+                let found: Vec<Found> = []
+                for entry in move entries {
+                    let hash = entry.hash()
+                    if q.hashes.contains(hash) { found.push(Found { hash, entry }) }
+                }
+                if found.is_empty() {
+                    refuse_answer(mut cs, mut c, q, peer)
+                } else {
+                    let is_new = is_newer(c, peer, q.began_at)
+                    q.held.push(Evidence { peer, is_new, block, found, missed_by: [] })
+                }
+            }
+            _ => refuse_answer(mut cs, mut c, q, peer),
+        }
+    }
+}
+
+/// The peer has proven nothing that was asked for, so others have to be asked.
+priv fn refuse_answer(mut cs: Claims, mut c: Courier, q: Inquiry, peer: u64) {
+    for place in q.about { note_denial(mut cs.all[place], peer) }
+    blame(mut c, q.errand, peer)
+}
+
+/// Notes that this peer has answered, but not with a proof of this claim.
+priv fn note_denial(mut claim: Claim, peer: u64) {
+    let i = miss_of(mut claim, peer)
+    if !claim.misses[i].has_answered { claim.denials += 1 }
+    claim.misses[i].has_answered = true
+}
+
+/// The place in `misses` of a peer that was asked.
+priv fn miss_of(mut claim: Claim, peer: u64) -> u64 {
+    let i = claim.misses.find_index { m => m.peer == peer } ?? claim.misses.len()
+    if i == claim.misses.len() {
+        claim.misses.push(Miss { peer, turns: 0, fails: 0, not_before: 0, has_answered: false })
+    }
+    i
+}
+
+/// The turn of those who were asked is over. For what isn't proven now, they can be asked again after a while. If one
+/// of them has proven the rest, `helper` is its number. Then the others may not have had their turn yet.
+priv fn end_round(
+    mut cs: Claims, c: Courier, chain: albatross_light.chain.Blockchain, q: Inquiry, helper: Option<u64>,
+) {
+    let done = tried_for(c, q.errand)
+    if helper is .Some(peer) { done.push(peer) } else { done = asked_by(q, c, able_peers(c, q.services)) }
+    let is_fail = !is_unsteady(c, chain)
+    for place in q.about {
+        if cs.all[place].entry is .Some(_) { continue }
+        for peer in done {
+            let i = miss_of(mut cs.all[place], peer)
+            let fails = cs.all[place].misses[i].fails + if is_fail { 1u64 } else { 0 }
+            cs.all[place].misses[i].fails = fails
+            cs.all[place].misses[i].turns += 1
+            let pause = NEXT_ROUND.saturating_mul(std.num.max(1, fails))
+            cs.all[place].misses[i].not_before = c.now.saturating_add(pause)
+        }
+        if helper is .Some(peer) { note_denial(mut cs.all[place], peer) }
+    }
+}
+
+/// Which of the peers that can be asked at all are meant by an inquiry. Those that have come since it began can help,
+/// but nobody waits for them.
+priv fn asked_by(q: Inquiry, c: Courier, able: Vec<u64>) -> Vec<u64> {
+    able.filter { peer =>
+        (q.whom.only.is_empty() || q.whom.only.contains(peer)) && !q.whom.avoid.contains(peer)
+            && !is_newer(c, peer, q.began_at)
+    }
+}
+
+/// Whether nodes that are a little ahead or behind have to prove things with other blocks than we want.
+priv fn is_unsteady(c: Courier, chain: albatross_light.chain.Blockchain) -> bool {
+    let has_turned = c.turned_at is .Some(at) && c.now - at < SPREADING
+    let head = chain.head().block_number()
+    has_turned || chain.policy().election_block_after(head) - head <= EPOCH_END
+}
+
+/// Judges the answers to an inquiry as far as that's possible, and says whether to wait for more.
+priv fn is_still_open(
+    mut cs: Claims, mut c: Courier, chain: albatross_light.chain.Blockchain, mut q: Inquiry,
+) -> bool {
+    let errand = q.errand
+    // What nobody could judge in time may be true all the same.
+    for e in q.held { if !is_undecided(c, errand, e.peer) { note_shown(mut cs, q, e) } }
+    q.held.retain { e => is_undecided(c, errand, e.peer) }
+    let i: u64 = 0
+    while i < q.held.len() {
+        let worth = worth_of(cs.ancestry, chain, q.held[i])
+        if worth is .Later | .Unlinked && is_worth_waiting(q, q.held[i]) {
+            if q.target is .None && worth is .Later && takes_hint(mut cs, chain, q, q.held[i]) { return false }
+            i += 1
+            continue
+        }
+        let .Some(evidence) = q.held.try_remove(i) else { return true }
+        let peer = evidence.peer
+        let counts = worth is .Final | .Open
+        // A peer that has other election blocks won't have ours in a moment.
+        let number = evidence.block.block_number()
+        let is_elsewhere = number < cs.ancestry.head && chain.policy().is_election_block_at(number)
+        if !counts && !is_elsewhere { note_shown(mut cs, q, evidence) }
+        if !counts || !settle(mut cs, chain, q, evidence, worth is .Final) {
+            refuse_answer(mut cs, mut c, q, peer)
+            continue
+        }
+        praise(mut c, errand, peer)
+        end_round(mut cs, c, chain, q, .Some(peer))
+        return false
+    }
+    if q.target is .Some(target) && is_outdated(chain, target) { return false }
+    if q.is_hinted {
+        let is_late = cs.all[q.about[0]].asked_at is .Some(at) && c.now - at >= HEDGE
+        if !is_late && !is_exhausted(c, errand) { return true }
+        // All goes on as if the peer had said nothing.
+        for place in q.about { cs.all[place].hint = .None }
+        return false
+    }
+    let able = able_peers(c, q.services)
+    let asked = asked_by(q, c, able)
+    // If there is somebody else, it's their turn.
+    if asked.is_empty() && q.held.is_empty() { return able.is_empty() }
+    let is_open = q.whom.only.is_empty() || is_open_to_all(q.named_by, able)
+    let has_others = able.any { peer => !asked.contains(peer) && (is_open || q.named_by.contains(peer)) }
+    // An answer that can't be judged yet counts, even if its peer has left. But peers that come and go could keep all
+    // others waiting with those.
+    for e in q.held { if !e.is_new && !asked.contains(e.peer) { asked.push(e.peer) } }
+    // The first time, nobody keeps others waiting for more than three seconds, then six, and so on.
+    let time = HEDGE.saturating_mul(1 + q.turns)
+    let is_over = true
+    for peer in asked { if !is_done(mut c, errand, peer, time, has_others) { is_over = false } }
+    if !is_over { return true }
+    for e in q.held { note_shown(mut cs, q, e) }
+    end_round(mut cs, c, chain, q, .None)
+    false
+}
+
+/// Remembers what a peer has shown with a block that isn't ours.
+priv fn note_shown(mut cs: Claims, q: Inquiry, e: Evidence) {
+    for place in q.about {
+        let hash = cs.all[place].hash
+        if e.found.any({ f => f.hash == hash }) { cs.all[place].was_shown = true }
+    }
+}
+
+/// Whether to keep an answer whose block may still turn out to belong to the chain. Only if it's the block that was
+/// asked for.
+priv fn is_worth_waiting(q: Inquiry, e: Evidence) -> bool {
+    !q.is_hinted && (q.target is .None || q.target is .Some(target) && target.number == e.block.block_number())
+}
+
+priv fn close_inquiry(mut cs: Claims, mut c: Courier, q: Inquiry) {
+    finish(mut c, q.errand)
+    for place in q.about { cs.all[place].asked_at = .None }
+}
+
+/// Ends all requests. If the question ends, the desk does the same.
+priv fn end_claims(mut cs: Claims, mut c: Courier) {
+    for q in move std.mem.take(mut cs.inquiries) { close_inquiry(mut cs, mut c, q) }
+    end_links(mut cs.ancestry, mut c)
+}
+
+/// If a node has answered with a block that we don't have, it tells nevertheless where the entry should be. Then the
+/// same node can prove it with a block of our choice.
+priv fn takes_hint(mut cs: Claims, chain: albatross_light.chain.Blockchain, q: Inquiry, e: Evidence) -> bool {
+    let place = q.about[0]
+    let number = e.found[0].entry.block_number
+    if cs.all[place].was_shown || number > last_signed(chain).block_number() { return false }
+    cs.all[place].hint = .Some(Hint { peer: e.peer, number })
+    cs.all[place].was_shown = true
+    true
+}
+
+/// Whether an entry can be in the history at the end of this block at all.
+priv fn suits(
+    chain: albatross_light.chain.Blockchain, block: albatross_light.block.Block, entry: albatross_light.history.Entry,
+) -> bool {
+    let policy = chain.policy()
+    let is_ours = entry.network == chain.network() || entry.block_number < policy.genesis_block_number()
+    is_ours && entry.block_number <= block.block_number()
+        && policy.epoch_at(entry.block_number) == policy.epoch_at(block.block_number())
+}
+
+/// Takes what an answer proves, and returns whether that is anything.
+priv fn settle(
+    mut cs: Claims, chain: albatross_light.chain.Blockchain, q: Inquiry, move evidence: Evidence, is_final: bool,
+) -> bool {
+    let Evidence { block, found, .. } = move evidence
+    found.retain { f => suits(chain, block, f.entry) }
+    if found.is_empty() { return false }
+    let open_block: Option<Place> = .None
+    if !is_final { open_block = .Some(Place { number: block.block_number(), hash: block.hash() }) }
+    for place in q.about {
+        if cs.all[place].is_double { continue }
+        let hash = cs.all[place].hash
+        let at = found.find_index { f => f.hash == hash }
+        if at is .Some(i) && found.try_remove(i) is .Some(f) {
+            cs.all[place].home = if is_final { .None } else { open_place(chain, f.entry.block_number) }
+            cs.all[place].fate = .Waiting
+            cs.all[place].number = .Some(f.entry.block_number)
+            cs.all[place].entry = .Some(f.entry)
+            cs.all[place].open_block = open_block
+            cs.all[place].hint = .None
+            cs.all[place].was_proven = true
+            join_doubles(mut cs, place)
+            cs.changes += 1
+        }
+    }
+    true
+}
+
+/// The block with this number on the main chain. `None` if nothing can replace it any more.
+priv fn open_place(chain: albatross_light.chain.Blockchain, number: u32) -> Option<Place> {
+    if number <= macro_number(chain) { return .None }
+    let .Some(block) = chain.block_at(number) else { return .None }
+    .Some(Place { number, hash: block.hash() })
+}
+
+/// Makes one claim of all that are about the same thing, with everybody who has named it: they were all right.
+priv fn join_doubles(mut cs: Claims, place: u64) {
+    let hash = cs.all[place].hash
+    for i in 0..cs.all.len() {
+        if i == place || cs.all[i].hash != hash { continue }
+        cs.all[i].is_double = true
+        for peer in cs.all[i].named_by.clone() { add_namer(mut cs.all[place], peer) }
+    }
+}
+
+/// Notes that this peer has named it, too.
+priv fn add_namer(mut claim: Claim, peer: u64) {
+    if claim.named_by.contains(peer) { return }
+    claim.named_by.push(peer)
+    claim.named_by.sort()
+}
+
+/// Whether nodes can't be expected any more to prove something with this block: it's no longer part of the chain, or
+/// its epoch has ended, and then they use the election block.
+priv fn is_outdated(chain: albatross_light.chain.Blockchain, target: Target) -> bool {
+    let .Some(hash) = target.hash else { return false }
+    let fate = fate_of(chain, Place { number: target.number, hash })
+    target.number < chain.election_head().header().block_number || fate is .Replaced | .Missed
+}
+
+/// How many times a peer has been asked for a proof of this claim. It can't be asked for what it has proven.
+priv fn turns_of(claim: Claim, peer: u64) -> u64 {
+    let i = claim.misses.find_index { m => m.peer == peer }
+    if i is .Some(i) { claim.misses[i].turns } else { 0 }
+}
+
+/// How many turns those had who had the fewest of these peers.
+priv fn least_turns(claim: Claim, peers: Vec<u64>) -> u64 {
+    let turns: Option<u64> = .None
+    for peer in peers { turns = .Some(std.num.min(turns ?? std.u64.MAX, turns_of(claim, peer))) }
+    turns ?? 0
+}
+
+/// When a peer can be asked for it again.
+priv fn ready_again(claim: Claim, peer: u64) -> u64 {
+    let i = claim.misses.find_index { m => m.peer == peer }
+    if i is .Some(i) { claim.misses[i].not_before } else { 0 }
+}
+
+/// The connected peers that can be asked for proofs and offer this.
+priv fn able_peers(c: Courier, services: u32) -> Vec<u64> {
+    [p.id for p in c.peers if p.services & services == services && !lane_of(p, .Transactions).is_closed]
+}
+
+/// The number that is good enough to choose a block with. `turns` is how many turns those had who are to be asked now.
+priv fn known_number(claim: Claim, turns: u64, policy: albatross_light.block.Policy) -> Option<u32> {
+    if claim.hint is .Some(hint) { return .Some(hint.number) }
+    // What is in an election block isn't found without its number. Only rewards are, and nothing can move them.
+    let is_doubtful = claim.is_by_hash || turns > 1 || turns == 1 && claim.misses.any({ m => m.fails > 0 })
+    if is_doubtful && claim.number is .Some(number) && !policy.is_macro_block_at(number) { return .None }
+    claim.number
+}
+
+/// What a node has to offer to prove something that has happened since genesis, and before.
+priv const NEW_PROOFS: u32 = albatross_light.messages.TRANSACTION_INDEX
+priv const OLD_PROOFS: u32 = NEW_PROOFS | albatross_light.messages.PRE_GENESIS_TRANSACTIONS
+
+/// What a node has to offer to know about a claim.
+priv fn services_for(claim: Claim, policy: albatross_light.block.Policy) -> u32 {
+    if claim.number is .Some(number) && number < policy.genesis_block_number() { OLD_PROOFS } else { NEW_PROOFS }
+}
+
+/// Whether everybody can be asked for what these peers have named, and not only they. One who is gone may have been
+/// right, and may be back with another number. `able` are those that can be asked at all.
+priv fn is_open_to_all(named_by: Vec<u64>, able: Vec<u64>) -> bool {
+    named_by.is_empty() || !named_by.all({ peer => able.contains(peer) })
+}
+
+/// Who is to be asked about a claim next, how many turns those had, and when: now, or not before that time.
+///
+/// It's the turn of those who had fewer turns than the others, without those who don't want to be asked at the moment.
+/// Peers that have come since the first inquiry are asked as long as it's nobody else's turn. So they don't get ahead
+/// of anybody, however many come.
+priv fn whom_to_ask(claim: Claim, c: Courier, policy: albatross_light.block.Policy) -> (Whom, u64, u64) {
+    if claim.hint is .Some(hint) { return (Whom { only: [hint.peer], avoid: [] }, 0, 0) }
+    let able = able_peers(c, services_for(claim, policy))
+    let began_at = claim.began_at ?? c.now
+    // What was proven once isn't made up. If its block was replaced, those who have named it may be the last to know
+    // where it is now.
+    let is_open = claim.was_proven || c.now - began_at >= HEAD_START || is_open_to_all(claim.named_by, able)
+    let meant = able.filter { peer => is_open || claim.named_by.contains(peer) }
+    let ready = meant.filter { peer => !is_resting(c, peer, .Transactions) }
+    // If all of them rest, they are waited for.
+    if ready.is_empty() { ready = meant.clone() }
+    let first = ready.filter { peer => !is_newer(c, peer, began_at) }
+    // If none of those is left, the one that came first takes their place. Peers are in the order in which they came.
+    if first.is_empty() { first = first_of(ready, 1) }
+    let turns = least_turns(claim, first)
+    let next = first.filter { peer => turns_of(claim, peer) == turns }
+    let at: u64 = 0
+    for peer in next { at = std.num.max(at, ready_again(claim, peer)) }
+    if at > c.now {
+        let others = ready.filter { peer => !first.contains(peer) }
+        next = others.filter { peer => ready_again(claim, peer) <= c.now }
+        turns = least_turns(claim, next)
+        for peer in others { at = std.num.min(at, ready_again(claim, peer)) }
+    }
+    // Everybody who comes later can be asked as well, unless only those who have made the claim are meant.
+    let whom = if is_open { Whom { only: [], avoid: meant.filter { peer => !next.contains(peer) } } }
+        else { Whom { only: next, avoid: [] } }
+    (whom, turns, at)
+}
+
+/// Whether it isn't worth it to go on, because all who were asked are here, and none of them can prove it. If somebody
+/// has shown the entry with a block that isn't ours, they get one more turn: most likely that peer is a bit behind or
+/// ahead.
+priv fn is_hopeless(claim: Claim, c: Courier, policy: albatross_light.block.Policy) -> bool {
+    let most = if claim.was_shown { MAX_FAILS + 1 } else { MAX_FAILS }
+    let able = able_peers(c, services_for(claim, policy))
+    let asked = if claim.was_proven { able.clone() } else { claim.named_by.clone() }
+    let has_failed = asked.all { peer =>
+        claim.misses.any { m => m.peer == peer && m.has_answered && m.fails >= most }
+    }
+    has_failed && !is_open_to_all(asked, able)
+}
+
+/// The block with which something that has happened in block `number` can be proven. `None` if it hasn't come yet.
+///
+/// For blocks after the macro head, it's the first one that has the signature of its own proposer: whoever knows what
+/// has happened in block `number` has that one, but maybe not our last one.
+priv fn target_for(chain: albatross_light.chain.Blockchain, number: u32) -> Option<Target> {
+    let last = macro_number(chain)
+    if number > last {
+        for n in number..=chain.head().block_number() {
+            if chain.block_at(n) is .Some(block) && !block.is_skip() {
+                return .Some(Target { number: n, hash: .Some(block.hash()) })
+            }
+        }
+        return .None
+    }
+    let .Some(proving) = albatross_light.history.proving_block(number, last, chain.policy()) else { return .None }
+    let is_checkpoint = proving > chain.election_head().header().block_number
+    .Some(Target { number: proving, hash: if is_checkpoint { .Some(chain.macro_head().hash()) } else { .None } })
+}
+
+/// Asks for proofs of the claims at these places, as far as they need any, and for no others.
+priv fn pursue(mut cs: Claims, mut c: Courier, chain: albatross_light.chain.Blockchain, wanted: Vec<u64>) {
+    let open = std.mem.take(mut cs.inquiries)
+    for q in move open {
+        let is_needed = q.about.any { place => wanted.contains(place) }
+        if is_needed { cs.inquiries.push(q) } else { close_inquiry(mut cs, mut c, q) }
+    }
+    let ready: Vec<(u64, u64, Whom)> = []
+    for place in wanted {
+        if cs.all[place].asked_at is .Some(_) || cs.all[place].entry is .Some(_) { continue }
+        let (whom, turns, at) = whom_to_ask(cs.all[place], c, chain.policy())
+        if at > c.now {
+            wake_at(mut c, at)
+            wake_at(mut c, (cs.all[place].began_at ?? c.now).saturating_add(HEAD_START))
+            wake_after_rest(mut c, .Transactions)
+            continue
+        }
+        ready.push((turns, place, whom))
+    }
+    // What was asked for in vain so often may be wrong, and keeps nothing else waiting.
+    ready.sort_by { a, b => a.0.cmp(b.0) }
+    let plans: Vec<Inquiry> = []
+    for (turns, place, whom) in move ready { plan(mut plans, cs, chain, place, whom, turns) }
+    for q in move plans { ask_for_proofs(mut cs, mut c, q) }
+    for q in cs.inquiries {
+        if q.is_hinted && cs.all[q.about[0]].asked_at is .Some(at) { wake_at(mut c, at.saturating_add(HEDGE)) }
+    }
+    link_up(mut cs.ancestry, mut c, chain, cs.inquiries)
+}
+
+/// Adds a claim to a request that is about to be sent.
+priv fn plan(
+    mut plans: Vec<Inquiry>, cs: Claims, chain: albatross_light.chain.Blockchain, place: u64, move whom: Whom,
+    turns: u64,
+) {
+    let claim = cs.all[place]
+    let (hash, named_by) = (claim.hash, claim.named_by.clone())
+    let services = services_for(claim, chain.policy())
+    let is_hinted = claim.hint is .Some(_)
+    let target: Option<Target> = .None
+    if known_number(claim, turns, chain.policy()) is .Some(number) {
+        target = target_for(chain, number)
+        let .Some(t) = target else { return }
+        for q in mut plans {
+            if q.named_by != named_by || q.whom != whom || q.is_hinted != is_hinted { continue }
+            if q.about.len() >= MAX_HASHES || q.hashes.contains(hash) { continue }
+            // Among the blocks after the macro head, a later one does as well.
+            let does = q.target is .Some(other) && (other.number == t.number
+                || t.number > macro_number(chain) && other.number > t.number)
+            if !does { continue }
+            q.about.push(place)
+            q.hashes.push(hash)
+            return
+        }
+    }
+    let at_once = cs.inquiries.count({ q => q.named_by == named_by }) + plans.count({ q => q.named_by == named_by })
+    // As soon as one of them has ended, the next one can begin.
+    if at_once >= MAX_INQUIRIES || cs.inquiries.len() + plans.len() >= MAX_ALL_INQUIRIES { return }
+    plans.push(Inquiry {
+        errand: 0, about: [place], hashes: [hash], named_by, services, whom, began_at: 0, turns, target, is_hinted
+        held: []
+    })
+}
+
+priv fn ask_for_proofs(mut cs: Claims, mut c: Courier, move q: Inquiry) {
+    let block_number: Option<u32> = if q.target is .Some(target) { .Some(target.number) } else { .None }
+    // Without a number it can be from before genesis, and only these nodes know that.
+    let old = albatross_light.messages.PRE_GENESIS_TRANSACTIONS
+    let prefer = [p.id for p in c.peers if block_number is .None && p.services & old != 0]
+    let Whom { only, avoid } = q.whom.clone()
+    q.errand = give(mut c, Order {
+        what: .Transactions { hashes: q.hashes.clone(), block_number }, services: q.services, prefer, only, avoid
+    })
+    q.began_at = c.now
+    let is_heard = !able_peers(c, q.services).is_empty()
+    for place in q.about {
+        cs.all[place].asked_at = .Some(c.now)
+        if is_heard { cs.all[place].began_at = .Some(cs.all[place].began_at ?? c.now) }
+        cs.all[place].rounds += 1
+    }
+    cs.inquiries.push(q)
+}

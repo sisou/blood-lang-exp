@@ -1,0 +1,191 @@
+/// Which blocks to look at to find something in the chain, or to be sure that it isn't there: every one after some
+/// number and up to another.
+///
+/// Our chain can replace its last blocks, it forgets old ones, and after an interruption it jumps over some. But each
+/// block names the one before it. So whatever is on the way back from the end of the chain, from each block to its
+/// parent, belongs to the chain as surely as that end, no matter who has sent it.
+namespace albatross_light.lookup
+
+/// So many blocks can be kept that aren't on the way back. They spare requests if the chain changes its mind twice.
+priv const MAX_BESIDE: u64 = 256
+
+/// What has to be known of a block to go on to the one before it.
+@derive(Copy)
+priv struct Header {
+    at: Place
+    parent: albatross_light.block.BlockHash
+    /// Whether it's certain that there are no transactions in the block.
+    is_empty: bool
+}
+
+/// Our chain, as far as a payment has to know it.
+priv struct Sight {
+    policy: albatross_light.block.Policy
+    /// The last block that nothing can replace.
+    macro_head: Place
+    /// The number of the last block.
+    head: u32
+    /// The way back from the last block. It has at least all blocks after the macro head, unless they are too low.
+    blocks: Vec<Header>
+}
+
+/// What our chain has now. Blocks up to number `floor` are left out.
+priv fn sight_of(chain: albatross_light.chain.Blockchain, floor: u32) -> Sight {
+    let blocks: Vec<Header> = []
+    let at: view albatross_light.block.Block = chain.head()
+    while at.block_number() > floor {
+        let header = header_of(at, chain.policy())
+        // Our chain has checked the votes for it.
+        if at.is_skip() { header.is_empty = true }
+        blocks.push(header)
+        let .Some(before) = chain.block(at.parent_hash()) else { break }
+        at = before
+    }
+    let macro_head = Place { number: macro_number(chain), hash: chain.macro_head().hash() }
+    Sight { policy: chain.policy(), macro_head, head: chain.head().block_number(), blocks }
+}
+
+/// Whether there are transactions is only taken from what the block's hash covers. That it is a skip block isn't.
+priv fn header_of(block: albatross_light.block.Block, policy: albatross_light.block.Policy) -> Header {
+    let number = block.block_number()
+    let body_root = match block { .Macro(m) => m.header().body_root, .Micro(m) => m.header().body_root }
+    Header {
+        at: Place { number, hash: block.hash() }
+        parent: block.parent_hash()
+        is_empty: policy.is_macro_block_at(number) || body_root == albatross_light.transaction.EMPTY_BODY_ROOT
+    }
+}
+
+/// What a block says about the thing that is searched for.
+@derive(Copy, Eq)
+priv enum Content {
+    /// Nobody has looked yet.
+    Unread
+    Without
+    With { succeeded: bool }
+}
+
+/// What is known of a block.
+@derive(Copy)
+priv struct Page { header: Header, content: Content }
+
+/// All that is known of the blocks between `floor` and `last`.
+priv struct Trail {
+    /// The final chain doesn't have it up to this number.
+    floor: u32
+    /// No block after this number matters.
+    last: u32
+    /// Where the way back begins once block `last` is final. This block belongs to the chain for ever. Before that, the
+    /// way begins at the end of our chain.
+    roof: Option<Place>
+    /// Blocks after `floor` and up to `last`, also those that were replaced.
+    pages: Map<albatross_light.block.BlockHash, Page>
+}
+
+priv fn new_trail(floor: u32, last: u32) -> Trail { Trail { floor, last, roof: .None, pages: Map.new() } }
+
+/// Whether block `last` is final, so that there is nothing more to come.
+priv fn is_closed(t: Trail) -> bool { t.roof is .Some(_) }
+
+/// Takes in what our chain has now. Its blocks up to number `clean` are known not to have what is searched for.
+priv fn note_sight(mut t: Trail, sight: Sight, clean: u32) {
+    if is_closed(t) { return }
+    for header in sight.blocks { add_page(mut t, header, clean) }
+    if sight.macro_head.number < t.last { return }
+    let roof = sight.macro_head
+    // The way back from there, as far as our chain knows it.
+    for header in sight.blocks {
+        if header.at == roof && roof.number > t.last { roof = before(header) }
+    }
+    t.roof = .Some(roof)
+}
+
+priv fn before(header: Header) -> Place { Place { number: header.at.number - 1, hash: header.parent } }
+
+priv fn add_page(mut t: Trail, header: Header, clean: u32) {
+    let number = header.at.number
+    if number > t.last || t.pages.contains(header.at.hash) { return }
+    let content: Content = if header.is_empty || number <= clean { .Without } else { .Unread }
+    t.pages.insert(header.at.hash, Page { header, content })
+}
+
+/// Takes in blocks that lead back from `Way.gap`, the highest first. A gap after `last` always begins at the roof.
+priv fn fill_gap(mut t: Trail, headers: Vec<Header>) {
+    for header in headers {
+        if header.at.number > t.last { t.roof = .Some(before(header)) }
+        add_page(mut t, header, 0)
+    }
+}
+
+/// A block on the way back.
+@derive(Copy)
+priv struct Step {
+    at: Place
+    content: Content
+    /// Whether nothing can replace it any more.
+    is_final: bool
+}
+
+/// The way back from the end of the chain to the block after `Trail.floor`.
+priv struct Way {
+    /// The highest block first. Those after `Trail.last` are left out.
+    steps: Vec<Step>
+    /// The first block that isn't known. The way ends before it. `None` if nothing is missing.
+    gap: Option<Place>
+}
+
+priv fn way_back(t: Trail, sight: Sight) -> Way {
+    let way = Way { steps: [], gap: .None }
+    let is_final = is_closed(t)
+    let top = sight.blocks.find_index { header => header.at.number <= t.last }
+    let at = t.roof ?? (if top is .Some(i) { sight.blocks[i].at } else { sight.macro_head })
+    while at.number > t.floor {
+        let .Some(page) = t.pages.get_view(at.hash) else {
+            way.gap = .Some(at)
+            return way
+        }
+        is_final = is_final || at == sight.macro_head
+        way.steps.push(Step { at, content: page.content, is_final })
+        at = before(page.header)
+    }
+    way
+}
+
+/// Forgets what isn't needed any more: final blocks that don't have it, and what is beside the way if it gets too much.
+/// A block that has it is kept, as it may belong to the way again once a gap is filled. Otherwise it would look then as
+/// if it had been replaced.
+priv fn tidy(mut t: Trail, way: Way) {
+    if way.gap is .None {
+        let i = way.steps.len()
+        while i > 0 && way.steps[i - 1].is_final && way.steps[i - 1].content == .Without {
+            i -= 1
+            t.floor = way.steps[i].at.number
+        }
+    }
+    let floor = t.floor
+    t.pages.retain { _, page => page.header.at.number > floor }
+    if t.pages.len() <= way.steps.len() + MAX_BESIDE { return }
+    let kept: Set<albatross_light.block.BlockHash> = Set.new()
+    for step in way.steps { let _ = kept.insert(step.at.hash) }
+    t.pages.retain { hash, page => kept.contains(hash) || page.content is .With(_) }
+}
+
+/// Reads what a node has sent to fill the gap that begins with `gap`: all blocks back to the one after number `floor`,
+/// or to the next macro block. Returns the highest first. `None` if one is missing or isn't the one that has to be
+/// there.
+priv fn read_headers(
+    response: albatross_light.messages.Response, gap: Place, floor: u32, policy: albatross_light.block.Policy,
+) -> Option<Vec<Header>> {
+    let .MissingBlocks(blocks) = response else { return .None }
+    let headers: Vec<Header> = []
+    let at = gap
+    for i in 1..=blocks.len() {
+        let header = header_of(blocks[blocks.len() - i], policy)
+        if header.at != at { return .None }
+        headers.push(header)
+        let is_macro = policy.is_macro_block_at(at.number)
+        at = before(header)
+        if is_macro || at.number <= floor { return .Some(headers) }
+    }
+    .None
+}

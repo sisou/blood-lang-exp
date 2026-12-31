@@ -1,0 +1,29 @@
+namespace albatross_light.curve25519
+
+test "digests that map to low order give the identity" {
+    let digests = [
+        // r = 0 and r = p give u = 0, and with it x = 0, whose sign the top bit asks for in vain.
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        // Four more that upstream's `nonspec_map_to_curve` sends there.
+        "0febd3aaa878785101036804ec3fa24df2c6db0200407f055656ac5e2ffd371f",
+        "1fc693abdb36b82dfb20d782d3a3e40be244a8e7c52a45ebd3dc2cacae515f62",
+        "ce396c5424c947d204df287d2c5c1bf41dbb57183ad5ba142c23d35351aea01d",
+        "de142c55578787aefefc97fb13c05db20d3924fdffbf80faa9a953a1d002c860",
+    ]
+    for hex in digests {
+        let digest: [u8; 64] = [0xff; 64]
+        let half = albatross_light.testkit.unhex_32(hex)?
+        for i in 0..32 { digest[i] = half[i] }
+        assert compress(map_to_curve(digest)) == limb_bytes([1, 0, 0, 0])
+        digest[31] |= 0x80
+        assert compress(map_to_curve(digest)) == limb_bytes([1, 0, 0, 0])
+    }
+}
+
+test "a digest of p or more wraps around" {
+    for k in 0..19u64 {
+        let wrapped = map_to_curve(digest_of(wrapped_y(k), [0; 4]))
+        assert same_point(wrapped, map_to_curve(digest_of([k, 0, 0, 0], [0; 4])))
+    }
+}

@@ -1,0 +1,121 @@
+namespace albatross_light.block
+
+priv fn parse_varint(bytes: [u8], bits: u32) -> Result<u64, DecodeError> {
+    let r = std.bytes.Reader.new(bytes)
+    try read_varint(mut r, bits)
+}
+
+test "varints have the limits of their type" {
+    for bits in [16u32, 32, 64] {
+        assert parse_varint(b"\x05", bits) == .Ok(5)
+        assert parse_varint(b"\xac\x02", bits) == .Ok(300)
+        // Longer than needed, but no longer than allowed.
+        assert parse_varint(b"\x85\x80\x00", bits) == .Ok(5)
+        assert parse_varint(b"", bits) == .Err(.UnexpectedEnd)
+        assert parse_varint(b"\x80\x80", bits) == .Err(.UnexpectedEnd)
+        assert parse_varint([0xff; 11], bits) == .Err(.BadVarint)
+        assert parse_varint([0x80; 11], bits) == .Err(.BadVarint)
+    }
+    assert parse_varint(b"\xff\xff\x03", 16) == .Ok(0xffff)
+    assert parse_varint(b"\xff\xff\x04", 16) == .Err(.BadVarint)
+    assert parse_varint(b"\x80\x80\x80\x00", 16) == .Err(.BadVarint)
+    assert parse_varint(b"\xff\xff\xff\xff\x0f", 32) == .Ok(0xffff_ffff)
+    assert parse_varint(b"\xff\xff\xff\xff\x10", 32) == .Err(.BadVarint)
+    assert parse_varint(b"\x80\x80\x80\x80\x80\x00", 32) == .Err(.BadVarint)
+    assert parse_varint(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01", 64) == .Ok(std.u64.MAX)
+    assert parse_varint(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02", 64) == .Err(.BadVarint)
+    for value in [0u64, 1, 127, 128, 16_383, 16_384, 0xffff_ffff, std.u64.MAX - 1, std.u64.MAX] {
+        let out: Vec<u8> = []
+        push_varint(mut out, value)
+        assert parse_varint(out, 64) == .Ok(value)
+        assert out.len() == 1 || out[out.len() - 1] != 0
+    }
+}
+
+test "claimed lengths are not believed" {
+    let claims: Vec<Vec<u8>> = [
+        b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x00".to_vec(),
+        b"\xff\xff\xff\xff\x7f\x00".to_vec(),
+        b"\x02\x00".to_vec(),
+    ]
+    for claim in claims {
+        let r = std.bytes.Reader.new(claim)
+        assert (try read_interlink(mut r)) is .Err(.UnexpectedEnd)
+        r = std.bytes.Reader.new(claim)
+        assert (try read_extra_data(mut r)) is .Err(.UnexpectedEnd)
+        r = std.bytes.Reader.new(claim)
+        assert (try read_validators(mut r)) is .Err(.UnexpectedEnd)
+        r = std.bytes.Reader.new(claim)
+        assert (try read_bit_set(mut r)) is .Err(.UnexpectedEnd)
+        r = std.bytes.Reader.new(claim)
+        assert (try read_macro_body(mut r)) is .Err(.UnexpectedEnd)
+    }
+}
+
+test "a block's bytes can't be cut or extended" {
+    provide { std.sys.SystemFs } {
+        // A micro block, a skip block, an election block and a checkpoint block with body.
+        for index in [1u64, 3, 5, 6] {
+            let bytes = sample_block(index)?.encode()
+            for len in 0..bytes.len() {
+                assert (try Block.decode_prefix(bytes[..len])) is .Err(.UnexpectedEnd)
+            }
+            let used = bytes.len()
+            bytes.push(0)
+            assert (try Block.decode(bytes)) is .Err(.TrailingBytes)
+            assert (try Block.decode_prefix(bytes)) is .Ok((b, n)) && n == used && b.is_macro() == (index > 3)
+        }
+    }
+}
+
+test "micro bodies have their own error" {
+    provide { std.sys.SystemFs } {
+        let bytes = sample_block(1)?.encode()
+        let last = bytes.len() - 1
+        assert bytes[last] == 0
+        bytes[last] = 1
+        assert (try Block.decode(bytes)) is .Err(.MicroBody)
+        // Whatever the body looks like.
+        bytes.push_bytes(b"\x00\x00")
+        assert (try Block.decode_prefix(bytes)) is .Err(.MicroBody)
+        bytes[last] = 2
+        assert (try Block.decode(bytes)) is .Err(.BadOption)
+        bytes[0] = 2
+        assert (try Block.decode(bytes)) is .Err(.BadVariant)
+    }
+}
+
+test "only punished sets keep trailing zero limbs" {
+    let sent = b"\x04\x03\x01\x00\x00"
+    let r = std.bytes.Reader.new(sent)
+    let set = read_bit_set(mut r)?
+    assert set.slots() == .Some([0, 1, 64])
+    assert set.len() == 3
+    assert set.contains(64) && !set.contains(2) && !set.contains(std.u16.MAX)
+    let kept: Vec<u8> = []
+    push_bit_set(mut kept, set)
+    assert kept == sent
+    // More limbs than slots need are fine as long as they are empty.
+    r = std.bytes.Reader.new(b"\x0a\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    assert read_bit_set(mut r)?.slots() == .Some([0])
+    r = std.bytes.Reader.new(b"\x0a\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01")
+    assert read_bit_set(mut r)?.slots() is .None
+
+    let sig: Vec<u8> = [9u8; 95].to_vec()
+    sig.push_bytes(sent)
+    r = std.bytes.Reader.new(sig)
+    let signers = read_multi_signature(mut r)?.signers
+    let normal: Vec<u8> = []
+    push_bit_set(mut normal, signers)
+    assert normal == b"\x02\x03\x01"
+}
+
+test "trailing zero limbs of signers take no memory" {
+    let sig: Vec<u8> = [9u8; 95].to_vec()
+    sig.push_bytes(b"\x64\x01")
+    sig.push_bytes([0u8; 99])
+    let r = std.bytes.Reader.new(sig)
+    let signers = read_multi_signature(mut r)?.signers
+    assert signers.slots() == .Some([0])
+    assert signers.limbs.cap() < 10
+}

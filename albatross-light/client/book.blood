@@ -1,0 +1,350 @@
+/// Which nodes to connect to, and when.
+namespace albatross_light.client
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// How long a node is left alone after its first failure. Each further one doubles the time.
+priv const FIRST_REST: u64 = 5 * SECOND
+
+/// The same after a connection that was of use. It may well have broken for a reason that is over.
+priv const SHORT_REST: u64 = SECOND
+
+priv const LONGEST_REST: u64 = 600 * SECOND
+
+/// So many connections more there can be while a question needs something that no connected node offers.
+priv const EXTRA: u64 = 2
+
+/// See `Book.longest_rest_short`.
+priv const LONGEST_REST_SHORT: u64 = 10 * SECOND
+
+/// How long a node that sent false blocks is not talked to.
+priv const BAN: u64 = 600 * SECOND
+
+/// How many addresses are kept that nodes told, and how many of them each node can count on. It may have more as long
+/// as there is room.
+priv const MAX_LEARNED: u64 = 100
+priv const SHARE: u64 = MAX_LEARNED / WANTED
+/// How many failures in a row it takes to give up on an address.
+priv const MAX_FAILURES: u32 = 3
+/// An address that no node has told for so long is probably out of use. Nodes forget others after half this time,
+/// and tell some of those that they know every ten minutes.
+priv const STALE: u64 = 3600 * SECOND
+
+/// So many bans are remembered. The oldest makes room.
+priv const MAX_BANS: u64 = 1000
+
+/// An address and what became of the attempts to use it.
+priv struct Entry {
+    /// Names the entry. Never used again.
+    place: u64
+    address: albatross_light.transport.Address
+    /// Whether the client was started with it. Such an address is never given up.
+    seed: bool
+    /// The entry of the node that told it first, and when one told it the last time.
+    told_by: u64 = 0
+    told_at: u64 = 0
+    /// Whether there is a connection to it, or an attempt to make one.
+    busy: bool = false
+    /// Whether that node is ready to help.
+    is_ready: bool = false
+    /// Whether an earlier connection has led to a node that was.
+    is_proven: bool = false
+    /// What the node offers, see `albatross_light.messages.ACCOUNTS_PROOF` and the others. A node has said so itself if
+    /// it was ever ready to help, and otherwise others have told it. `None` if nobody has.
+    services: Option<u32> = .None
+    /// Failures in a row.
+    failures: u32 = 0
+    /// How the last connection ended, when, and how long to wait from then on.
+    ending: Option<Ending> = .None
+    ended_at: u64 = 0
+    rest: u64 = 0
+}
+
+/// How a connection came to its end.
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    /// It was of use for a while.
+    Useful
+    /// It never was, or the node misbehaved.
+    Failed
+    /// There was none: the attempt to make it came to nothing.
+    Unreached
+    /// The same while there was no connection to any other node. The fault is probably on this side.
+    Offline
+    /// Something answered, but TLS or the WebSocket failed.
+    Refused
+    /// The node answered, but can't be used.
+    Unfit
+    /// The node is already connected under another address.
+    Duplicate
+    /// The node is one that isn't talked to.
+    Banned
+}
+
+/// The addresses that the client knows. Doesn't do anything with them itself.
+pub struct Book {
+    priv entries: Vec<Entry>
+    priv next_place: u64
+    /// Whether the client is short of nodes. Then none of them rests for long.
+    pub is_short: bool = false
+    /// Service bits that a question needs and that no connected node offers, or 0. Then nodes that offer all of them
+    /// are called first, and there can be `EXTRA` more connections.
+    pub lacks: u32 = 0
+    /// Nodes that aren't talked to, and until when.
+    priv bans: Vec<(albatross_light.noise.PeerId, u64)>
+    priv rng: std.rand.Rng
+}
+
+/// A book with the addresses that are always tried. `random` decides the order of attempts.
+pub fn Book.new(seeds: Vec<albatross_light.transport.Address>, random: u64) -> Book {
+    let book = Book { entries: [], next_place: 1, bans: [], rng: std.rand.seeded(random) }
+    for address in seeds {
+        if find_address(book, address) is .None { book.add(Entry { place: 0, address: address.clone(), seed: true }) }
+    }
+    book
+}
+
+priv fn find_address(book: Book, address: albatross_light.transport.Address) -> Option<u64> {
+    book.entries.find_index { entry => entry.address == address }
+}
+
+priv fn Book.add(mut book: Book, move entry: Entry) {
+    entry.place = book.next_place
+    book.next_place += 1
+    book.entries.push(entry)
+}
+
+/// Takes an address that a node told, and what the node there is said to offer. The one that told it is connected and
+/// has the place `teller` in this book. Only secure addresses are of use: with others, a node could make the client
+/// talk to any program in the local network.
+pub fn Book.learn(
+    mut book: Book, address: albatross_light.transport.Address, services: u32, teller: u64, now: u64,
+) {
+    if !address.secure { return }
+    if find_address(book, address) is .Some(i) {
+        let entry = book.entries[i].clone()
+        entry.told_at = now
+        // Anybody can claim to be at the address of a seed.
+        if !entry.seed && !entry.is_ready && !entry.is_proven { entry.services = .Some(services) }
+        book.entries[i] = entry
+        return
+    }
+    if !book.make_room(teller, now) { return }
+    let entry = Entry { place: 0, address: address.clone(), seed: false, told_by: teller, told_at: now }
+    entry.services = .Some(services)
+    book.add(entry)
+}
+
+/// Sees to it that there is room for an address that `teller` told. Returns whether there is.
+///
+/// If the book is full, an address that is of no use has to go. A node that has its share can only replace its own ones,
+/// or it could fill the book with its friends. The others get their share from the node that has told the most.
+priv fn Book.make_room(mut book: Book, teller: u64, now: u64) -> bool {
+    if book.entries.count({ entry => !entry.seed }) < MAX_LEARNED { return true }
+    let has_share = count_told(book, teller) >= SHARE
+    let useless = [i for i in 0..book.entries.len()
+        if is_useless(book.entries[i], now) && (!has_share || book.entries[i].told_by == teller)]
+    let chosen = book.least_useful(useless)
+    if chosen is .None && !has_share {
+        let (most, greedy) = (SHARE, teller)
+        for entry in book.entries {
+            let count = count_told(book, entry.told_by)
+            if count > most && !entry.seed {
+                most = count
+                greedy = entry.told_by
+            }
+        }
+        if greedy != teller {
+            chosen = book.least_useful([i for i in 0..book.entries.len() if book.entries[i].told_by == greedy])
+        }
+    }
+    let .Some(i) = chosen else { return false }
+    let _ = book.entries.swap_remove(i) ?? return false
+    true
+}
+
+/// How many addresses a node was the first to tell.
+priv fn count_told(book: Book, teller: u64) -> u64 {
+    book.entries.count { entry => !entry.seed && entry.told_by == teller }
+}
+
+/// Whether there is little hope that this address leads to a node that can help.
+priv fn is_useless(entry: Entry, now: u64) -> bool {
+    entry.failures >= MAX_FAILURES || entry.ending is .Some(.Duplicate) | .Some(.Banned)
+        || !entry.is_proven && now.saturating_sub(entry.told_at) >= STALE
+}
+
+/// Which of these positions the client can do without best, if any. What was good before stays the longest.
+priv fn Book.least_useful(book: Book, positions: Vec<u64>) -> Option<u64> {
+    let least: Option<u64> = .None
+    for i in positions {
+        let entry = book.entries[i]
+        if entry.seed || entry.busy { continue }
+        if least is .Some(j) {
+            let other = book.entries[j]
+            if entry.is_proven && !other.is_proven { continue }
+            if entry.is_proven == other.is_proven && entry.failures <= other.failures { continue }
+        }
+        least = .Some(i)
+    }
+    least
+}
+
+/// How many addresses are in use: those that the client was started with, and those that nodes told.
+priv fn Book.in_use(book: Book) -> (u64, u64) {
+    (book.entries.count({ entry => entry.busy && entry.seed }), book.entries.count({ entry => entry.busy && !entry.seed }))
+}
+
+/// The longest rest of an entry while there are too few connections, without its share of chance. Then the fault may
+/// be on this side, such as a computer that was asleep, and the client shouldn't take long to notice that it's over.
+priv fn Book.longest_rest_short(book: Book, entry: Entry) -> u64 {
+    if entry.seed { return LONGEST_REST_SHORT }
+    // However many addresses nodes told, there is about one attempt a second, and one at those that were good before.
+    let count = book.entries.count { other => !entry.is_proven || other.is_proven }
+    std.num.max(LONGEST_REST_SHORT, count * SECOND)
+}
+
+/// When an entry may be used again. `alone` is whether no address is in use.
+priv fn Book.ready_at(book: Book, entry: Entry, alone: bool) -> u64 {
+    // Banned nodes don't help if there are too few others, and duplicates only if their other connection ends.
+    let is_soon = alone || book.is_short && !(entry.ending is .Some(.Duplicate) | .Some(.Banned))
+    let longest = book.longest_rest_short(entry)
+    // What chance has added to a long rest stays different for each entry and each client.
+    longest += entry.rest % (longest / 2)
+    entry.ended_at.saturating_add(if is_soon { std.num.min(entry.rest, longest) } else { entry.rest })
+}
+
+/// Which addresses to choose from.
+@derive(Copy, Eq)
+priv enum Group {
+    /// Those that the client was started with.
+    Seeds
+    /// Those that nodes told.
+    Told
+    /// Those of nodes that offer what the client lacks.
+    Fit
+}
+
+priv fn Book.is_in(book: Book, entry: Entry, group: Group) -> bool {
+    match group {
+        .Seeds => entry.seed,
+        .Told => !entry.seed,
+        .Fit => entry.services is .Some(services) && services & book.lacks == book.lacks,
+    }
+}
+
+/// Whether there is no room for this entry beside those in use, whose number `in_use` returns, if no more than `wanted`
+/// shall be used at the same time. At most half of them are ones that nodes told, so that a few hostile nodes can't
+/// fill all places with their friends.
+///
+/// While the client lacks something, there is room for `EXTRA` more that offer it, and for seeds of which it isn't
+/// known what they offer.
+priv fn Book.is_excess(book: Book, entry: Entry, used: (u64, u64), wanted: u64) -> bool {
+    let (seeds, others) = used
+    if seeds + others < wanted && (entry.seed || others < wanted / 2) { return false }
+    if book.lacks == 0 || seeds + others >= wanted + EXTRA { return true }
+    if entry.seed && entry.services is .None { return false }
+    !book.is_in(entry, .Fit) || !entry.seed && others >= wanted / 2 + EXTRA
+}
+
+/// Picks an address to connect to now, if there is one, and the number that `ended` wants for it. See `Book.is_excess`
+/// for how many can be in use at the same time.
+pub fn Book.pick(mut book: Book, now: u64, wanted: u64) -> Option<(u64, albatross_light.transport.Address)> {
+    let (seeds, _) = book.in_use()
+    let chosen = if book.lacks != 0 { book.any_ready(now, wanted, .Fit) } else { Option<u64>.None }
+    if chosen is .None && seeds < wanted - wanted / 2 { chosen = book.any_ready(now, wanted, .Seeds) }
+    if chosen is .None { chosen = book.any_ready(now, wanted, .Told) }
+    if chosen is .None { chosen = book.any_ready(now, wanted, .Seeds) }
+    let .Some(at) = chosen else { return .None }
+    book.entries[at].busy = true
+    .Some((book.entries[at].place, book.entries[at].address.clone()))
+}
+
+/// The position of an entry of this group that may be used now, by chance.
+priv fn Book.any_ready(mut book: Book, now: u64, wanted: u64, group: Group) -> Option<u64> {
+    let used = book.in_use()
+    let chosen: Option<u64> = .None
+    let count: u64 = 0
+    for i in 0..book.entries.len() {
+        let entry = book.entries[i]
+        if entry.busy || !book.is_in(entry, group) || book.is_excess(entry, used, wanted) { continue }
+        if book.ready_at(entry, used == (0, 0)) > now { continue }
+        count += 1
+        if book.rng.below(count) == 0 { chosen = .Some(i) }
+    }
+    chosen
+}
+
+/// When `pick` finds something at the earliest if `WANTED` addresses are wanted and nothing changes in between. `None`
+/// if it never does.
+pub fn Book.next(book: Book) -> Option<u64> {
+    let used = book.in_use()
+    let next: Option<u64> = .None
+    for entry in book.entries {
+        if entry.busy || book.is_excess(entry, used, WANTED) { continue }
+        next = .Some(std.num.min(next.unwrap_or(std.u64.MAX), book.ready_at(entry, used == (0, 0))))
+    }
+    next
+}
+
+/// Notes that the node at a place is ready to help, and what it offers.
+pub fn Book.joined(mut book: Book, place: u64, services: u32) {
+    let .Some(i) = book.entries.find_index({ entry => entry.place == place }) else { return }
+    book.entries[i].is_ready = true
+    book.entries[i].services = .Some(services)
+}
+
+/// Notes that the connection to a place has ended. Returns whether that is news: not if one attempt after the
+/// other comes to nothing in the same way, and not if a node told the address and it has never been of use.
+pub fn Book.ended(mut book: Book, place: u64, how: Ending, now: u64) -> bool {
+    let .Some(i) = book.entries.find_index({ entry => entry.place == place }) else { return false }
+    let entry = book.entries[i].clone()
+    let is_same = entry.ending == .Some(how)
+        || entry.ending is .Some(.Unreached) | .Some(.Offline) && how is .Unreached | .Offline
+    let is_news = how is .Useful | .Failed || !is_same && (entry.seed || entry.is_proven)
+    entry.busy = false
+    entry.is_ready = false
+    entry.ending = .Some(how)
+    entry.ended_at = now
+    entry.is_proven = entry.is_proven || how is .Useful | .Failed
+    entry.failures = match how {
+        .Useful => 0,
+        // Otherwise all addresses that nodes told would seem to be of no use after an hour without a network.
+        .Offline => entry.failures,
+        _ => entry.failures.saturating_add(1),
+    }
+    let rest = match how {
+        .Useful => SHORT_REST,
+        .Offline => std.num.clamp(2 * entry.rest, FIRST_REST, book.longest_rest_short(entry)),
+        .Failed | .Unreached | .Refused | .Unfit => FIRST_REST << std.num.min(entry.failures.to_u64() - 1, 10),
+        .Duplicate | .Banned => LONGEST_REST,
+    }
+    rest = std.num.min(rest, LONGEST_REST)
+    // Clients that lost the same node at the same moment shouldn't all come back at once.
+    entry.rest = rest + book.rng.below(rest / 2)
+    book.entries[i] = entry
+    is_news
+}
+
+/// Stops talking to a node for a while.
+pub fn Book.ban(mut book: Book, id: albatross_light.noise.PeerId, now: u64) {
+    if book.bans.len() >= MAX_BANS { let _ = book.bans.remove(0) ?? return }
+    book.bans.push((id, now + BAN))
+}
+
+/// Whether a node is not to be talked to.
+pub fn Book.is_banned(book: Book, id: albatross_light.noise.PeerId, now: u64) -> bool {
+    for (banned, until) in book.bans {
+        if banned == id && now < until { return true }
+    }
+    false
+}
+
+/// How many nodes there are, as far as is known: each has its own address. One that others told only counts once the client
+/// was connected to it, and until it has failed too often.
+pub fn Book.len(book: Book) -> u64 {
+    book.entries.count { entry =>
+        let is_alive = entry.seed || entry.is_proven && entry.failures < MAX_FAILURES
+        entry.is_ready || is_alive && !(entry.ending is .Some(.Duplicate))
+    }
+}

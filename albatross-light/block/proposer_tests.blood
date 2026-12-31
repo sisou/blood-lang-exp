@@ -1,0 +1,78 @@
+namespace albatross_light.block
+
+test "random numbers match upstream" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("vrf.json")?
+        let doc = std.json.Cursor.new(raw)
+        // The entropy of a seed is a matter of curve arithmetic, so it is looked up here.
+        let entropy_of: Map<str, [u8; 32]> = Map.new()
+        let seeds = doc.field("entropy")?
+        while seeds.next_elem()? is .Some(c) {
+            if c.opt_str("entropy")? is .Some(_) {
+                entropy_of.insert(c.field("seed")?.as_str()?, hash_of(c, "entropy")?)
+            }
+        }
+        let cases = doc.field("rng")?
+        let count: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let entropy = entropy_of.get(c.field("seed")?.as_str()?)?
+            let use_case = c.field("code")?.as_u64()?.to_u8()
+            assert (c.field("use_case")?.as_str()? == "ViewSlotSelection") == (use_case == VIEW_SLOT_SELECTION)
+            let rng = new_rng(entropy, use_case)
+            let words = c.field("words")?.decode<Vec<str>>()?
+            assert words.len() == 3
+            for word in words { assert "${next_u64(mut rng)}" == word }
+            // Upstream goes on with the same generator.
+            let below = c.field("below")?.decode<Vec<Vec<u64>>>()?
+            assert below.len() == 7
+            for pair in below { assert next_u64_below(mut rng, pair[0]) == pair[1] }
+            count += 1
+        }
+        assert count == 9
+    }
+}
+
+test "large limits match upstream" {
+    let rng = new_rng([7; 32], VIEW_SLOT_SELECTION)
+    // Upstream's `next_u64_below`, called with one limit after the other on the same generator.
+    for (limit, expected) in [
+        (1u64, 0u64), (0x4000_0000_0000_0000, 0x10c7_99d5_c680_5a21), (0x4000_0000_0000_0001, 0x0a5c_ce46_ab5a_87ea),
+        (0x7fff_ffff_ffff_ffff, 0x2146_ae1a_e097_7c2b), (0x8000_0000_0000_0000, 0x68c1_fe06_a74a_f9d3),
+        (0x8000_0000_0000_0001, 0x56a4_52e8_a729_8e84), (std.u64.MAX - 1, 0xa502_ebde_924d_7d40),
+        (std.u64.MAX, 0xbff7_a303_f4c5_12f6), (513, 0xe6),
+    ] {
+        assert next_u64_below(mut rng, limit) == expected
+    }
+}
+
+test "proposer slots match upstream" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("vrf.json")?
+        let doc = std.json.Cursor.new(raw)
+        let sets: Map<str, BitSet> = Map.new()
+        let listed = doc.field("slot_sets")?
+        while listed.next_elem()? is .Some(c) {
+            sets.insert(c.field("name")?.as_str()?, set_of(c.field("slots")?.decode<Vec<u64>>()?))
+        }
+        assert sets.len() == 5
+        let cases = doc.field("slots")?
+        let count: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let .Some(set) = sets.get_view(c.field("set")?.as_str()?) else { fail std.NotFound {} }
+            let offset = c.field("offset")?.as_u64()?.to_u32()
+            assert compute_slot_number(offset, hash_of(c, "entropy")?, set).to_u64() == c.field("slot")?.as_u64()?
+            count += 1
+        }
+        assert count == 200
+    }
+}
+
+test "a disabled set of nonsense still leaves a proposer" {
+    let all = [n for n in 0..512u64]
+    let everything = compute_slot_number(3, [7; 32], set_of(all))
+    let too_many = [n for n in 0..700u64]
+    assert compute_slot_number(3, [7; 32], set_of(too_many)) == everything
+    // 511 slots and one number that is not a slot: upstream counts 512 and enables all slots.
+    let odd = [if n == 100 { 600 } else { n } for n in 0..512u64]
+    assert compute_slot_number(3, [7; 32], set_of(odd)) == everything
+}

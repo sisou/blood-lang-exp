@@ -1,0 +1,52 @@
+namespace albatross_light.account
+
+/// A stake that is inactive from a block on.
+priv fn inactive_from(number: Option<u32>) -> Staker {
+    Staker {
+        address: STAKING_CONTRACT, active: 0, inactive: 10_000_000, inactive_from: number, retired: 0
+        delegation: .Some(STAKING_CONTRACT)
+    }
+}
+
+/// A validator that went to jail in a block.
+priv fn jailed_from(number: Option<u32>) -> Option<Validator> {
+    .Some(Validator {
+        address: STAKING_CONTRACT, reward_address: STAKING_CONTRACT, total_stake: 0, deposit: 0, stakers: 1
+        inactive_from: number, jailed_from: number, retired: false
+    })
+}
+
+test "inactive stake is released an epoch after the election, and after eight if the validator was jailed" {
+    let policy = albatross_light.block.Policy.main()
+    let staker = inactive_from(.Some(4_000_000))
+    assert staker.release(.None, policy) == .Some(4_043_201)
+    assert staker.release(jailed_from(.None), policy) == .Some(4_043_201)
+    assert staker.release(jailed_from(.Some(4_000_001)), policy) == .Some(4_345_602)
+    // The validator has been free again for long.
+    assert staker.release(jailed_from(.Some(3_600_000)), policy) == .Some(4_043_201)
+    assert staker.release(jailed_from(.Some(3_697_600)), policy) == .Some(4_043_201)
+    assert staker.release(jailed_from(.Some(3_697_601)), policy) == .Some(4_043_202)
+    assert inactive_from(.None).release(jailed_from(.Some(4_000_001)), policy) == .Some(4_345_602)
+}
+
+test "there is no block to wait for without inactive stake or without a validator" {
+    let policy = albatross_light.block.Policy.main()
+    let staker = inactive_from(.Some(4_000_000))
+    staker.delegation = .None
+    assert staker.release(.None, policy) is .None
+    assert staker.release(jailed_from(.Some(4_000_001)), policy) is .None
+    staker = inactive_from(.None)
+    assert staker.release(jailed_from(.None), policy) is .None
+    staker.inactive = 0
+    assert staker.release(jailed_from(.Some(4_000_001)), policy) is .None
+}
+
+test "a release after the last possible block doesn't start again at zero" {
+    let policy = albatross_light.block.Policy.main()
+    let last = std.u32.MAX
+    for number in [last, last - 1, last - 43_200] {
+        assert inactive_from(.Some(number)).release(.None, policy) == .Some(last)
+        assert inactive_from(.Some(4_000_000)).release(jailed_from(.Some(number)), policy) == .Some(last)
+    }
+    assert inactive_from(.Some(last - 43_202)).release(.None, policy) == .Some(last - 1)
+}

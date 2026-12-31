@@ -1,0 +1,285 @@
+/// One connection to a node, from the moment when the WebSocket is open: bytes on one side, Nimiq's messages
+/// on the other. A state machine without input or output.
+///
+/// In the encrypted channel, everything has its own stream. Each side opens one for the discovery handshake and
+/// one for gossip, on which the other says nothing, and one for each request. The node also opens one for
+/// pings. It ends the connection if we don't take part in the handshake, don't return its pings, or don't tell
+/// it our head when it asks.
+namespace albatross_light.peer
+
+/// What a connection starts with. The secrets and the nonce have to be random.
+pub struct Setup {
+    /// Who we are. It can be the same for all connections.
+    pub identity: albatross_light.noise.Identity
+    /// For the encryption. It can be the same for all connections.
+    pub static_secret: [u8; 32]
+    /// For the encryption of this connection only.
+    pub ephemeral_secret: [u8; 32]
+    /// What the node has to sign. For this connection only.
+    pub nonce: [u8; 32]
+    /// The hash of our network's genesis block.
+    pub genesis: albatross_light.block.BlockHash
+    /// The address that was dialed.
+    pub address: albatross_light.transport.Address
+}
+
+/// What the node did. `Joined` comes before all others.
+pub enum Event {
+    /// The handshakes are done. `services` is what the node offers, see `albatross_light.messages.ACCOUNTS_PROOF` and
+    /// the others.
+    Joined { id: albatross_light.noise.PeerId, services: u32 }
+    /// It announced a block. Nothing about it has been checked.
+    Announced(albatross_light.block.Block)
+    /// It answered the request with this number. Whether the answer is right hasn't been checked.
+    Answered { request: u64, response: albatross_light.messages.Response }
+    /// There will be no answer to the request with this number.
+    Failed { request: u64, failure: albatross_light.messages.Failure }
+    /// It told us of other nodes. Each of them has signed what is said about it.
+    Contacts(Vec<albatross_light.messages.Contact>)
+    /// Whether it takes transactions from now on. It doesn't as long as this hasn't come. See `Peer.publish`.
+    Takes(bool)
+}
+
+/// Why the connection has to end.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// The encrypted channel never came to be, or broke.
+    Channel(albatross_light.noise.ChannelError)
+    /// The node broke the rules for streams, or said goodbye.
+    Streams(albatross_light.yamux.Violation)
+    /// The discovery handshake failed.
+    Discovery(albatross_light.messages.DiscoveryError)
+    /// The node refused the discovery handshake or gave it up.
+    NoDiscovery
+    /// The handshakes took too long.
+    SetupTooSlow
+    /// Nothing came from the node for a long time.
+    Silent
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// How long all handshakes together may take.
+priv const SETUP_TIME: u64 = 10 * SECOND
+/// How long the node may send nothing. It pings every 15 seconds.
+priv const SILENCE: u64 = 60 * SECOND
+/// The same while it owes an answer. A connection can break without a sign, for instance if this computer sleeps
+/// or gets another address.
+priv const SILENCE_ASKED: u64 = 8 * SECOND
+
+/// The most streams that the node may have open. It needs three, and one for each request.
+priv const MAX_INBOUND: u64 = 32
+
+/// The topic for the headers of new blocks. = `BlockHeaderTopic`
+priv const TOPIC: str = "block-header"
+/// The longest message there: an election block with a validator for each slot. = `BlockHeaderMessage::MAX_SIZE`
+priv const MAX_ANNOUNCEMENT: u64 = 177_253
+
+/// The topic for transactions between accounts. = `TransactionTopic`
+priv const TRANSACTIONS: str = "regular-transaction"
+
+/// The connection to one node.
+///
+/// What it holds is limited, whatever the node sends: for each of 32 streams a request of 20 KB, one RPC of
+/// gossip of 1 MiB, one discovery message of 1 MB, and for each request of the caller an answer
+/// of `Request.max_answer`.
+pub struct Peer {
+    priv channel: albatross_light.noise.Channel
+    /// The start of a header, decrypted.
+    priv plain: std.bytes.Bytes
+    priv session: albatross_light.yamux.Session
+    priv inbound: Vec<Inbound>
+    priv outbound: Vec<Outbound>
+    priv closing: Vec<Closing>
+
+    /// What the discovery handshake needs. See `Setup`.
+    priv identity: albatross_light.noise.Identity
+    priv nonce: [u8; 32]
+    priv genesis: albatross_light.block.BlockHash
+    priv address: albatross_light.transport.Address
+    /// The discovery handshake, once the node is known: none or one. An element of a `Vec` can be changed in
+    /// place, unlike the value in an `Option`.
+    priv discovery: Vec<albatross_light.messages.Discovery>
+    /// Our stream for it. This number and that of the stream for gossip are 0 as long as there is no stream.
+    /// Whatever is done to stream 0 has no effect.
+    priv discovery_stream: u32
+
+    priv subscription: albatross_light.gossipsub.Subscription
+    /// The version of gossip that the node wants to speak, once it has said so.
+    priv gossip_protocol: Option<str>
+    priv gossip_stream: u32
+    /// How many streams for gossip we have opened so far.
+    priv gossip_streams: u64
+    /// Whether the node has agreed to the present one.
+    priv is_gossip_agreed: bool
+    /// Whether the caller was last told that the node takes transactions.
+    priv takes: bool
+
+    /// When the handshakes have to be done.
+    priv setup_until: u64
+    /// When the last bytes came from the node. That is now, as long as they are read.
+    priv heard_at: u64
+    /// When it was last asked for something without owing an answer already.
+    priv asked_at: u64
+    /// Why the connection has to end, once it has to.
+    priv failure: Option<Why>
+}
+
+/// The connection on a WebSocket that was just opened.
+pub fn Peer.open(setup: Setup, now: u64) -> Peer {
+    Peer {
+        channel: albatross_light.noise.Channel.open(setup.identity, setup.static_secret, setup.ephemeral_secret)
+        plain: std.bytes.Bytes.new()
+        session: albatross_light.yamux.Session.new(MAX_INBOUND)
+        inbound: []
+        outbound: []
+        closing: []
+        identity: setup.identity.clone()
+        nonce: setup.nonce
+        genesis: setup.genesis
+        address: setup.address.clone()
+        discovery: []
+        discovery_stream: 0
+        subscription: albatross_light.gossipsub.Subscription.new(TOPIC, MAX_ANNOUNCEMENT, TRANSACTIONS)
+        gossip_protocol: .None
+        gossip_stream: 0
+        gossip_streams: 0
+        is_gossip_agreed: false
+        takes: false
+        setup_until: now + SETUP_TIME
+        heard_at: now
+        asked_at: now
+        failure: .None
+    }
+}
+
+/// The node, once it has proven who it is.
+pub fn Peer.id(p: Peer) -> Option<albatross_light.noise.PeerId> { p.channel.remote() }
+
+/// Takes bytes from the node, cut anywhere, and appends what they mean to `events`. `heads` is what the node is
+/// told if it asks for our head.
+///
+/// After a failure the connection has to be ended. The events that came before it are valid. Every further call
+/// fails for the same reason, and there is nothing more to send.
+pub fn Peer.receive(
+    mut p: Peer, bytes: [u8], now: u64, heads: albatross_light.messages.Heads, mut events: Vec<Event>,
+) fails { Why } {
+    if p.failure is .Some(why) { fail why }
+    p.heard_at = now
+    p.read(bytes, heads, mut events) catch { why => fail p.end(why) }
+}
+
+priv fn Peer.read(
+    mut p: Peer, bytes: [u8], heads: albatross_light.messages.Heads, mut events: Vec<Event>,
+) fails { Why } {
+    // What came before a failure counts.
+    let decrypted = try p.channel.receive(bytes, mut p.plain)
+    if p.discovery.is_empty() && p.id() is .Some(id) { begin_discovery(mut p, id) }
+    let happened: Vec<albatross_light.yamux.Event> = []
+    let split = try p.session.receive(mut p.plain, mut happened)
+    for event in happened {
+        match event {
+            .Opened { stream } => accept(mut p, stream),
+            .Data { stream, bytes: data } => read_stream(mut p, stream, data, heads, mut events)?,
+            .Finished { stream } | .Reset { stream } => end_stream(mut p, stream, mut events)?,
+        }
+    }
+    let takes = p.is_gossip_agreed && p.subscription.takes()
+    if takes != p.takes {
+        p.takes = takes
+        events.push(.Takes(takes))
+    }
+    if split is .Err(violation) { fail .Streams(violation) }
+    if decrypted is .Err(error) { fail .Channel(error) }
+}
+
+/// Asks the node something. `request` is the caller's number for it, which no other open request may have.
+///
+/// `Answered` or `Failed` follows, or nothing if the node stays silent. How long to wait for it is up to the
+/// caller, and so is the number of open requests. Nodes end a connection with more than 512 streams.
+pub fn Peer.ask(mut p: Peer, request: u64, what: albatross_light.messages.Request, now: u64) {
+    if !owes_answer(p) { p.asked_at = now }
+    let _ = dial(
+        mut p, .Request { number: request, what: what.clone() }, albatross_light.messages.REQRES, what.encode(),
+        what.max_answer(),
+    )
+}
+
+/// Gives a request up. There will be no event for it.
+pub fn Peer.forget(mut p: Peer, request: u64) {
+    let found = p.outbound.find_index({ s => s.purpose is .Request { number, .. } && number == request })
+    if found is .Some(i) {
+        p.session.reset(p.outbound[i].stream)
+        let _ = p.outbound.try_remove(i)
+    }
+}
+
+/// Hands the node a signed transaction, which it passes on to the others if it finds nothing wrong with it. Returns
+/// whether it is on its way. The node never answers, so there is no more to be known from it.
+///
+/// This only works between `Takes(true)` and `Takes(false)`. Otherwise nothing is sent, and nothing is kept for
+/// later. The same happens if too much of what we sent before is still waiting for the node.
+///
+/// `Takes(false)` can also mean that the node gave up our stream for gossip. What was sent last may be lost then, so
+/// it should be sent again after the next `Takes(true)`. That does no harm: nodes ignore what they know already.
+pub fn Peer.publish(mut p: Peer, transaction: [u8]) -> bool {
+    if p.failure is .Some(_) || !p.takes { return false }
+    let rpc = p.subscription.publish(transaction)
+    if p.session.unsent(p.gossip_stream) + rpc.len() > MAX_GOSSIP_UNSENT { return false }
+    p.session.send(p.gossip_stream, rpc)
+    true
+}
+
+/// When to stop waiting for a sign of the node.
+priv fn Peer.silent_until(p: Peer) -> u64 {
+    let at = p.heard_at + SILENCE
+    if owes_answer(p) { std.num.min(at, std.num.max(p.heard_at, p.asked_at) + SILENCE_ASKED) } else { at }
+}
+
+/// Whether there is a request that is neither answered nor given up.
+priv fn owes_answer(p: Peer) -> bool { p.outbound.any { s => s.purpose is .Request { .. } } }
+
+/// When to call `tick` at the latest. Every other call may change it.
+pub fn Peer.deadline(p: Peer) -> u64 {
+    let at = p.silent_until()
+    if !is_joined(p) { at = std.num.min(at, p.setup_until) }
+    for s in p.inbound { at = std.num.min(at, s.until) }
+    for s in p.closing { at = std.num.min(at, s.until) }
+    if p.gossip_stream != 0 && p.subscription.next_tick() is .Some(tick) { at = std.num.min(at, tick) }
+    at
+}
+
+/// Does what is due. Fails like `receive`.
+pub fn Peer.tick(mut p: Peer, now: u64) fails { Why } {
+    if p.failure is .Some(why) { fail why }
+    if now >= p.silent_until() { fail p.end(.Silent) }
+    if !is_joined(p) && now >= p.setup_until { fail p.end(.SetupTooSlow) }
+    end_late_streams(mut p, now)
+    if p.gossip_stream != 0 {
+        let reply: Vec<u8> = []
+        p.subscription.tick(now, mut reply)
+        send_gossip(mut p, reply)
+    }
+}
+
+/// Appends all that can go to the node to `out`. It is handed out only once, so the WebSocket has to be open.
+/// Every other call can lead to more.
+pub fn Peer.take_output(mut p: Peer, mut out: Vec<u8>) {
+    let frames: Vec<u8> = []
+    p.session.take_output(mut frames)
+    p.channel.send(frames)
+    p.channel.take_output(mut out)
+}
+
+/// Overwrites the keys, for a connection that ended for a reason of its own.
+pub fn Peer.wipe(mut p: Peer) { p.channel.wipe() }
+
+/// Notes why the connection has to end, and returns it.
+priv fn Peer.end(mut p: Peer, why: Why) -> Why {
+    p.failure = .Some(why)
+    p.wipe()
+    why
+}
+
+/// Whether the handshakes are done.
+priv fn is_joined(p: Peer) -> bool { !p.discovery.is_empty() && p.discovery[0].joined() }

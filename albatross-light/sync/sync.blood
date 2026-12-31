@@ -1,0 +1,201 @@
+/// Following the chain with the help of nodes that nobody has to trust: what to ask which peer, what to
+/// do with the answers, and which peers to give up.
+///
+/// Claims of peers only direct what is fetched. The votes of the validators decide what the chain takes.
+///
+/// What to ask next is worked out from the whole state after each input, so nothing that is missing can
+/// be forgotten. If a peer doesn't answer soon, another one is asked for the same.
+///
+/// Of blocks that don't connect to the chain, only the number and hash of the last one of each peer are
+/// kept. One request then brings it and all blocks before it, back to the last macro block. The next few
+/// that are announced in the meantime are kept as well.
+namespace albatross_light.sync
+
+/// A second in the unit of all times here.
+priv const SECOND: u64 = 1_000_000_000
+
+/// What the caller has to do.
+pub enum Action {
+    /// Send this request. Its answer or failure belongs to `answered` or `failed`, with the same numbers.
+    Ask { peer: u64, request: u64, what: albatross_light.messages.Request }
+    /// Don't wait for this answer any longer. If it comes nevertheless, it is ignored.
+    Forget { peer: u64, request: u64 }
+    /// Disconnect, and with `ban` don't call this node again for a while. There is nothing more to do for
+    /// this peer, neither to forget its requests nor to call `left`.
+    Drop { peer: u64, ban: bool, why: Fault }
+    /// Tell whoever wants to know that the chain has changed.
+    Changed(albatross_light.chain.Event)
+    /// Tell the user that this client seems to be at fault, and not the nodes.
+    Warn(Doubt)
+}
+
+/// A block that a peer says it has.
+@derive(Copy, Eq)
+priv struct Claim { number: u32, hash: albatross_light.block.BlockHash }
+
+/// An election block that waits until the chain has the one before it.
+priv struct Ready {
+    epoch: u32
+    /// Who sent it. Other peers may have named it as well, but no hash covers its votes.
+    from: u64
+    block: albatross_light.block.MacroBlock
+}
+
+/// Blocks from one peer that wait to be pushed.
+priv struct Batch {
+    from: u64
+    /// The next one last.
+    blocks: Vec<albatross_light.block.Block>
+    /// Whether this is an announced block, and not an answer.
+    announced: bool
+}
+
+/// Where the chain starts.
+priv enum Start {
+    /// The chain has this block, or doesn't need one.
+    Done
+    /// With this election block, which has to be fetched first.
+    At(albatross_light.block.BlockHash)
+    /// With this one, which waits to be pushed.
+    With(albatross_light.block.MacroBlock)
+}
+
+/// Batches of blocks that wait to be pushed. If there are more, blocks aren't taken in any more but have
+/// to be fetched later.
+priv const MAX_WORK: u64 = 64
+
+/// See `Sync.is_stuck`.
+priv const STUCK: u64 = 10 * SECOND
+
+/// A chain and the peers that help to extend it.
+///
+/// All times are nanoseconds of a clock that only goes forward; if it goes back, it counts as standing
+/// still. Peers are named by numbers that the caller never uses twice.
+///
+/// Memory is bounded: some kilobytes and `MAX_NEXT` blocks for each peer, up to `MAX_READY` election blocks and one more of
+/// each peer, and up to `MAX_WORK` batches and one more of each peer.
+pub struct Sync {
+    priv chain: albatross_light.chain.Blockchain
+    priv start: Start
+    /// How often a peer didn't have the block that the chain has to start with.
+    priv missing: u64
+    priv peers: Vec<Peer>
+    priv ready: Vec<Ready>
+    priv work: std.VecDeque<Batch>
+    /// When the latest input came.
+    priv now: u64
+    /// When the head last changed.
+    priv progress: u64
+    /// When the chain last took an announced block.
+    priv heard: u64
+    priv last_request: u64
+    /// Counts requests, to tell which peer had the longest rest.
+    priv uses: u64
+    /// Checks that blocks failed since the head last changed.
+    priv doubts: Vec<Refusals>
+}
+
+/// Starts without peers. If the chain hasn't come as far as `anchor` yet, it goes on from that election
+/// block, on trust.
+pub fn Sync.new(
+    move chain: albatross_light.chain.Blockchain, anchor: Option<albatross_light.block.Checkpoint>, now: u64,
+) -> Sync {
+    let start = start_of(chain, anchor)
+    Sync {
+        chain, start, missing: 0, peers: [], ready: [], work: std.VecDeque.new(), now, progress: now, heard: now
+        last_request: 0, uses: 0, doubts: []
+    }
+}
+
+priv fn start_of(chain: albatross_light.chain.Blockchain, anchor: Option<albatross_light.block.Checkpoint>) -> Start {
+    match anchor {
+        .Some(block) if block.block_number > chain.macro_head().header().block_number => .At(block.hash),
+        _ => .Done,
+    }
+}
+
+/// Goes on from another election block than the one that `Sync.new` was told, for instance after `Doubt.Start`. The
+/// next call of `tick` does what this takes.
+pub fn Sync.restart(mut s: Sync, anchor: Option<albatross_light.block.Checkpoint>) {
+    s.start = start_of(s.chain, anchor)
+    s.missing = 0
+}
+
+/// A peer is connected, and all handshakes are done.
+pub fn Sync.joined(mut s: Sync, peer: u64, now: u64, mut actions: Vec<Action>) {
+    s.advance(now)
+    if place_of(s, peer) is .None { s.peers.push(new_peer(peer, s.now)) }
+    plan(mut s, mut actions)
+}
+
+/// The connection to a peer is gone.
+pub fn Sync.left(mut s: Sync, peer: u64, now: u64, mut actions: Vec<Action>) {
+    s.advance(now)
+    s.peers.retain { p => p.id != peer }
+    plan(mut s, mut actions)
+}
+
+/// A peer has passed on a new block.
+pub fn Sync.announced(
+    mut s: Sync, peer: u64, move block: albatross_light.block.Block, now: u64, mut actions: Vec<Action>,
+) {
+    s.advance(now)
+    if place_of(s, peer) is .Some(i) { take_announcement(mut s, i, block, mut actions) }
+    plan(mut s, mut actions)
+}
+
+/// A peer has answered a request.
+pub fn Sync.answered(
+    mut s: Sync, peer: u64, request: u64, move response: albatross_light.messages.Response, now: u64,
+    mut actions: Vec<Action>,
+) {
+    s.advance(now)
+    if close(mut s, peer, request) is .Some(job) { take_answer(mut s, peer, job, response, mut actions) }
+    plan(mut s, mut actions)
+}
+
+/// A request has ended without an answer.
+pub fn Sync.failed(
+    mut s: Sync, peer: u64, request: u64, failure: albatross_light.messages.Failure, now: u64,
+    mut actions: Vec<Action>,
+) {
+    s.advance(now)
+    if close(mut s, peer, request) is .Some(_) { take_failure(mut s, peer, failure, mut actions) }
+    plan(mut s, mut actions)
+}
+
+/// Time has passed. Has to be called about twice a second.
+pub fn Sync.tick(mut s: Sync, now: u64, mut actions: Vec<Action>) {
+    s.advance(now)
+    give_up_late(mut s, mut actions)
+    plan(mut s, mut actions)
+}
+
+/// Whether blocks wait to be pushed by `step`.
+pub fn Sync.busy(s: Sync) -> bool {
+    s.start is .With(_) || !s.work.is_empty() || next_ready(s) is .Some(_)
+}
+
+/// Whether the chain hasn't grown for so long that other peers may be needed. A new block comes every second.
+pub fn Sync.is_stuck(s: Sync) -> bool { s.now - s.progress >= STUCK }
+
+/// Pushes the next block to the chain, but no more than one: an election block can take two seconds, and
+/// others have to be looked after in between.
+pub fn Sync.step(mut s: Sync, now: u64, mut actions: Vec<Action>) needs { std.sys.Clock } {
+    s.advance(now)
+    push_next(mut s, mut actions)
+    plan(mut s, mut actions)
+}
+
+/// The chain as far as it is known.
+pub fn Sync.chain(s: Sync) -> view albatross_light.chain.Blockchain { s.chain }
+
+/// What to answer nodes that ask where the chain of this client ends.
+pub fn Sync.heads(s: Sync) -> albatross_light.messages.Heads {
+    albatross_light.messages.Heads {
+        number: s.chain.head().block_number(), head: s.chain.head().hash()
+        macro_head: s.chain.macro_head().hash(), election_head: s.chain.election_head().hash()
+    }
+}
+
+priv fn Sync.advance(mut s: Sync, now: u64) { s.now = std.num.max(s.now, now) }

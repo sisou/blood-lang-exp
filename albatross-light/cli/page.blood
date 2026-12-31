@@ -1,0 +1,39 @@
+/// Text for the terminal: pages of facts, with a table of validators.
+namespace albatross_light.cli
+
+priv const LABEL_WIDTH: u64 = 18
+
+/// Adds a line that says one thing.
+priv fn push_fact(mut page: str, label: str, value: str) {
+    page.push(pad_end(label, LABEL_WIDTH))
+    page.push(value)
+    page.push("\n")
+}
+
+priv fn pad_end(text: str, width: u64) -> str { "$text${std.text.repeat(" ", width.saturating_sub(text.len()))}" }
+
+priv fn pad_start(text: str, width: u64) -> str { "${std.text.repeat(" ", width.saturating_sub(text.len()))}$text" }
+
+/// A block's timestamp, which can be any number of milliseconds.
+priv fn time_text(milliseconds: u64) -> str {
+    let max = std.i64.MAX.to_u64() / 1_000_000
+    if milliseconds > max { return "$milliseconds ms after 1970" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: milliseconds.to_i64() * 1_000_000 })
+}
+
+/// Adds a table of the validators, their slots and their addresses.
+priv fn push_validators(mut page: str, validators: albatross_light.block.Validators) {
+    page.push("\nband    slots  count  address\n")
+    let band: u64 = 0
+    for v in validators.view_of() {
+        // Only a block that fails its checks has validators without slots.
+        let count = if v.end_slot > v.first_slot { v.end_slot - v.first_slot } else { 0 }
+        let slots = if count == 0 { "none" } else { "${v.first_slot}-${v.end_slot - 1}" }
+        page.push("${pad_start("$band", 4)}  ${pad_start(slots, 7)}  ${pad_start("$count", 5)}")
+        page.push("  ${address_text(v.address)}\n")
+        band += 1
+    }
+}
+
+/// An address of a block's header or body as people write it.
+priv fn address_text(address: [u8; 20]) -> str { albatross_light.account.Address { bytes: address }.to_text() }

@@ -1,0 +1,57 @@
+namespace albatross_light.chain
+
+test "chains start from the genesis blocks of the networks" {
+    for (network, number, validators) in [
+        (albatross_light.block.NetworkId.MainAlbatross, 3_456_000u32, 30u64),
+        (.TestAlbatross, 3_032_010, 14), (.UnitAlbatross, 200, 1),
+    ] {
+        let .Some(chain) = Blockchain.new(network) else { fail std.NotFound {} }
+        let hash = chain.genesis().hash()
+        assert chain.network() == network && chain.policy() == albatross_light.block.Policy.for_network(network)
+        assert chain.genesis().header().block_number == number
+        assert chain.head().hash() == hash && chain.macro_head().hash() == hash && chain.election_head().hash() == hash
+        assert chain.block_at(number) is .Some(block) && block.hash() == hash
+        assert chain.contains(hash, false)
+        assert chain.validators().view_of().len() == validators
+        // The first proposer is known, but nothing after them.
+        assert (try chain.proposer_at(number + 1, 0)) is .Ok(slot) && slot.number < albatross_light.block.SLOTS
+        assert (try chain.proposer_at(number + 1, std.u32.MAX)).is_ok()
+        assert (try chain.proposer_at(number + 2, 0)) is .Err(.BlockNotFound(missing)) && missing == number + 1
+        assert (try chain.proposer_of(hash)) is .Err(.BlockNotFoundByHash(_))
+        // Bodies are of no use, but the genesis block is given back as it was.
+        assert chain.genesis().body is .Some(_)
+        assert chain.macro_head().body is .None
+    }
+    assert Blockchain.new(.DevAlbatross) is .None
+    assert Blockchain.new(.Main) is .None
+}
+
+/// Whether a chain of the unit test network can start from a block with this header.
+priv fn starts(header: albatross_light.block.MacroHeader) -> bool {
+    let block = albatross_light.block.MacroBlock.new(header.clone(), .None, .None)
+    Blockchain.with_genesis(.UnitAlbatross, albatross_light.block.Policy.unit(), block) is .Some(_)
+}
+
+test "chains start only from valid election blocks" {
+    let .Some(genesis) = albatross_light.block.genesis_block(.UnitAlbatross) else { fail std.NotFound {} }
+    let header = genesis.header().to_owned()
+    assert starts(header)
+    // Any election block will do.
+    header.block_number = 200 + 128
+    assert starts(header)
+    // A checkpoint block won't.
+    header.block_number = 200 + 32
+    assert !starts(header)
+    header.validators = .None
+    assert !starts(header)
+    header.block_number = 200
+    assert !starts(header)
+
+    // y = 2 belongs to no point.
+    let bad_seed = genesis.header().to_owned()
+    for i in 0..32 { bad_seed.seed[i] = if i == 0 { 2 } else { 0 } }
+    assert !starts(bad_seed)
+
+    assert Blockchain.with_genesis(.TestAlbatross, albatross_light.block.Policy.unit(), genesis.clone()) is .None
+    assert Blockchain.with_genesis(.UnitAlbatross, albatross_light.block.Policy.main(), genesis) is .None
+}

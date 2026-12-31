@@ -1,0 +1,109 @@
+namespace albatross_light.curve25519
+
+/// An integer below L, the prime order of the base point, as four little-endian limbs.
+@derive(Copy, Eq)
+priv struct Scalar { limbs: [u64; 4] }
+
+/// L = 2^252 + 27742317777372353535851937790883648493, from RFC 8032.
+priv const ORDER: [u64; 4] = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0, 0x1000000000000000]
+
+/// Reads 32 little-endian bytes, or nothing if they are L or more.
+/// `Scalar::from_canonical_bytes` in curve25519-dalek.
+priv fn scalar_from_canonical(bytes: [u8]) -> Option<Scalar> {
+    let limbs = load_limbs(bytes)
+    let (_, borrow) = sub_limbs(limbs, ORDER)
+    if borrow == 1 { .Some(Scalar { limbs }) } else { .None }
+}
+
+/// A SHA-512 digest modulo L, as `Scalar::from_hash` in curve25519-dalek reads it.
+priv fn scalar_from_digest(digest: [u8; 64]) -> Scalar {
+    let x: [u64; 8] = [0; 8]
+    for i in 0..8 { x[i] = std.bytes.load_u64_le(digest, i * 8) }
+    // With L = 2^252 + c, the part above bit 252 is worth -c times itself. Splitting and
+    // multiplying three times shrinks 512 bits to 385, 258 and 131, with alternating signs.
+    let (a, x) = split_at_order(x)
+    let (b, x) = split_at_order(x)
+    let (c, x) = split_at_order(x)
+    let d = [x[0], x[1], x[2], x[3]]
+    // All four are below 2^252, so below L.
+    let plus = add_mod_order(a, c)
+    let minus = add_mod_order(b, d)
+    let (r, borrow) = sub_limbs(plus, minus)
+    Scalar { limbs: if borrow == 0 { r } else { add_limbs(r, ORDER) } }
+}
+
+/// The low 252 bits of `x`, and the rest times c.
+priv fn split_at_order(x: [u64; 8]) -> ([u64; 4], [u64; 8]) {
+    let low = [x[0], x[1], x[2], x[3] & 0x0fffffffffffffff]
+    let r: [u64; 8] = [0; 8]
+    for i in 0..5 {
+        let above = if i < 4 { x[i + 4] << 4 } else { 0 }
+        let high = x[i + 3] >> 60 | above
+        let carry: u64 = 0
+        for j in 0..2 {
+            let (lo, hi) = mul_add(high, ORDER[j], r[i + j], carry)
+            r[i + j] = lo
+            carry = hi
+        }
+        r[i + 2] = carry
+    }
+    (low, r)
+}
+
+/// `a * b + c + d` as (low, high), which always fits.
+@inline
+priv fn mul_add(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    let w = a.mul_wide(b)
+    let (lo, c1) = std.u64.add_carry(w.lo, c, 0)
+    let (lo, c2) = std.u64.add_carry(lo, d, 0)
+    (lo, w.hi + c1 + c2)
+}
+
+priv fn add_mod_order(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let sum = add_limbs(a, b)
+    let (r, borrow) = sub_limbs(sum, ORDER)
+    if borrow == 0 { r } else { sum }
+}
+
+/// The sum modulo 2^256.
+priv fn add_limbs(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (r0, c) = std.u64.add_carry(a[0], b[0], 0)
+    let (r1, c) = std.u64.add_carry(a[1], b[1], c)
+    let (r2, c) = std.u64.add_carry(a[2], b[2], c)
+    let (r3, _) = std.u64.add_carry(a[3], b[3], c)
+    [r0, r1, r2, r3]
+}
+
+/// The difference modulo 2^256, and 1 if it borrowed.
+priv fn sub_limbs(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (r0, c) = std.u64.sub_borrow(a[0], b[0], 0)
+    let (r1, c) = std.u64.sub_borrow(a[1], b[1], c)
+    let (r2, c) = std.u64.sub_borrow(a[2], b[2], c)
+    let (r3, c) = std.u64.sub_borrow(a[3], b[3], c)
+    ([r0, r1, r2, r3], c)
+}
+
+/// The scalar as a sum of `digit[i] * 2^i`, where each digit is 0 or odd and smaller in size
+/// than 2^(width - 1), and at least `width - 1` zeros follow each nonzero one.
+/// `width` is 2 to 8.
+priv fn signed_digits(s: Scalar, width: u64) -> [i8; 256] {
+    let digits: [i8; 256] = [0; 256]
+    let span = 1u64 << width
+    let i: u64 = 0
+    let carry: u64 = 0
+    while i < 256 {
+        let limb = i >> 6
+        let shift = i & 63
+        let bits = s.limbs[limb] >> shift
+        if shift + width > 64 && limb < 3 { bits |= s.limbs[limb + 1] << (64 - shift) }
+        let window = (bits & (span - 1)) + carry
+        if window & 1 == 0 {
+            i += 1
+        } else {
+            carry = if window < span / 2 { 0 } else { 1 }
+            digits[i] = window.wrapping_sub(carry * span).to_i8()
+            i += width
+        }
+    }
+    digits
+}

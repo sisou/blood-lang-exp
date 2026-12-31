@@ -1,0 +1,42 @@
+namespace albatross_light.account
+
+/// What an address has, apart from its stake. An address without coins has no account.
+/// = `Account` in `primitives/account/src/account/mod.rs`
+@derive(Eq)
+pub enum Account {
+    Basic { balance: u64 }
+    Vesting(VestingContract)
+    Htlc(HashedTimeLock)
+}
+
+/// Reads an account to its last byte. The staking contract is refused: it says nothing about one address.
+pub fn Account.decode(bytes: [u8]) -> Account fails { albatross_light.block.DecodeError } {
+    let r = std.bytes.Reader.new(bytes)
+    // There are no more than four types, so the number fits.
+    let kind = AccountType.of(albatross_light.block.read_variant(mut r, 4)?.to_u8())
+    let account: Account = match kind {
+        .Some(.Basic) => .Basic { balance: albatross_light.block.read_coin(mut r)? },
+        .Some(.Vesting) => .Vesting(read_vesting(mut r)?),
+        .Some(.Htlc) => .Htlc(read_time_lock(mut r)?),
+        _ => fail .BadVariant,
+    }
+    check_end(r)?
+    account
+}
+
+/// All coins that the account has, whether they can be spent now or not.
+pub fn Account.balance(account: Account) -> u64 {
+    match account {
+        .Basic { balance } => balance,
+        .Vesting(contract) => contract.balance,
+        .Htlc(contract) => contract.balance,
+    }
+}
+
+pub fn Account.account_type(account: Account) -> AccountType {
+    match account {
+        .Basic { .. } => .Basic,
+        .Vesting(_) => .Vesting,
+        .Htlc(_) => .Htlc,
+    }
+}

@@ -1,0 +1,65 @@
+namespace albatross_light.account
+
+priv fn vesting(balance: u64, start_time: u64, time_step: u64, step_amount: u64, total_amount: u64) -> VestingContract {
+    VestingContract { balance, owner: STAKING_CONTRACT, start_time, time_step, step_amount, total_amount }
+}
+
+test "a vesting contract releases a step at a time" {
+    let c = vesting(1_000, 5_000, 100, 300, 1_000)
+    for (time, available) in [
+        (0u64, 0u64), (4_999, 0), (5_000, 0), (5_099, 0), (5_100, 300), (5_199, 300), (5_200, 600), (5_300, 900),
+        (5_399, 900), (5_400, 1_000), (std.u64.MAX, 1_000),
+    ] { assert c.available(time) == available }
+}
+
+test "what was spent or added doesn't change what is locked" {
+    // 700 of 1000 are still locked.
+    for (balance, available) in [(0u64, 0u64), (700, 0), (701, 1), (1_000, 300), (5_000, 4_300)] {
+        assert vesting(balance, 0, 10, 300, 1_000).available(19) == available
+    }
+}
+
+test "without steps nothing is locked" {
+    assert vesting(1_000, 5_000, 0, 300, 1_000).available(0) == 1_000
+    assert vesting(1_000, 5_000, 100, 0, 1_000).available(0) == 1_000
+}
+
+test "the largest numbers don't overflow" {
+    let most = std.u64.MAX
+    // The product of steps and amount needs 117 bits, and then exactly 64.
+    assert vesting(MAX_AMOUNT, 0, 1, MAX_AMOUNT, MAX_AMOUNT).available(most) == MAX_AMOUNT
+    assert vesting(MAX_AMOUNT, 0, 1, 2, MAX_AMOUNT).available(1 << 63) == MAX_AMOUNT
+    assert vesting(MAX_AMOUNT, 0, 1, MAX_AMOUNT, MAX_AMOUNT).available(0) == 0
+    assert vesting(MAX_AMOUNT, most, most, MAX_AMOUNT, MAX_AMOUNT).available(most) == 0
+    assert vesting(MAX_AMOUNT, 0, most, MAX_AMOUNT, MAX_AMOUNT).available(most) == MAX_AMOUNT
+    assert vesting(MAX_AMOUNT, 0, most, MAX_AMOUNT, MAX_AMOUNT).available(most - 1) == 0
+}
+
+priv fn time_lock(balance: u64, total_amount: u64, hash_count: u8) -> HashedTimeLock {
+    HashedTimeLock {
+        balance, sender: STAKING_CONTRACT, recipient: STAKING_CONTRACT, hash_algorithm: .Blake2b, hash_root: []
+        hash_count, timeout: 5_000, total_amount
+    }
+}
+
+test "each secret releases its part, the last everything" {
+    let c = time_lock(1_000, 1_000, 4)
+    assert [c.released_by(secret) for secret in 0u8..=4] == [0, 250, 500, 750, 1_000]
+    // One and a half are locked, which is rounded down.
+    assert time_lock(3, 3, 2).released_by(1) == 2
+    // Spending doesn't unlock anything, and what is added isn't locked.
+    assert time_lock(600, 1_000, 4).released_by(1) == 0
+    assert time_lock(1_500, 1_000, 4).released_by(1) == 750
+}
+
+test "more secrets than there are release everything" {
+    assert time_lock(MAX_AMOUNT, MAX_AMOUNT, 4).released_by(255) == MAX_AMOUNT
+    assert time_lock(MAX_AMOUNT, MAX_AMOUNT, 0).released_by(0) == MAX_AMOUNT
+    assert time_lock(MAX_AMOUNT, MAX_AMOUNT, 0).released_by(1) == MAX_AMOUNT
+    assert time_lock(MAX_AMOUNT, MAX_AMOUNT, 255).released_by(0) == 0
+}
+
+test "a contract with a secret expires after its timeout" {
+    let c = time_lock(1, 1, 1)
+    assert !c.has_expired(0) && !c.has_expired(5_000) && c.has_expired(5_001) && c.has_expired(std.u64.MAX)
+}

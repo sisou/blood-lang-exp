@@ -1,0 +1,366 @@
+/// A payment in chains that go on, change their mind and are jumped over at random, among all kinds of nodes. Whatever
+/// is told is compared with the truth, which only the test knows.
+namespace albatross_light.lookup
+
+/// How a node behaves.
+@derive(Copy, Eq)
+priv enum Node {
+    /// It has everything.
+    Honest
+    /// It has everything, but no proofs.
+    NoProofs
+    /// It has proofs, but no blocks.
+    OnlyProofs
+    /// It has forgotten all blocks of finished batches, but not the proofs.
+    Forgetful
+    /// It says something else than what is true.
+    Lies
+    Silent
+    /// It takes longer than one waits.
+    Late
+    Fails(albatross_light.messages.Failure)
+    /// It offers nothing.
+    Useless
+}
+
+priv const NODES: [Node; 11] = [
+    .Honest, .NoProofs, .OnlyProofs, .Forgetful, .Lies, .Lies, .Silent, .Late, .Fails(.Refused), .Fails(.RateLimited)
+    .Useless
+]
+
+priv fn services_of(node: Node) -> u32 {
+    match node {
+        .Useless => 0,
+        .NoProofs => FULL,
+        .OnlyProofs => INDEX,
+        _ => FULL | INDEX,
+    }
+}
+
+priv struct Game {
+    w: World
+    s: Scene
+    rng: std.rand.Rng
+    payment: albatross_light.transaction.Transaction
+    /// The numbers of the first and the last block that can have it.
+    first: u32
+    last: u32
+    /// How many in a hundred blocks take it if they can.
+    luck: u64
+    /// How the peers behave, in the order of their numbers.
+    nodes: Vec<Node>
+    /// The last block that nodes have. The client can be behind.
+    tip: albatross_light.block.BlockHash
+    /// What was told: the block that has the payment, and whether it succeeded there.
+    told_in: Option<(u32, bool, albatross_light.block.BlockHash)> = .None
+    nodes_told: u64 = 0
+    handed: u64 = 0
+    end: Option<PaymentState> = .None
+}
+
+/// Whether something happens that happens so many times out of a hundred.
+priv fn chance(mut g: Game, percent: u64) -> bool { g.rng.below(100) < percent }
+
+/// Makes the next block after this one. It can have the payment if a node has got that.
+priv fn next_block(mut g: Game, parent: albatross_light.block.BlockHash) -> albatross_light.block.BlockHash
+    fails { std.NotFound }
+{
+    let number = made(g.w, parent)?.block.block_number() + 1
+    let is_possible = !g.s.handed.is_empty() && made(g.w, parent)?.paid is .None
+    let make = Make.Plain
+    if is_possible && number >= g.first && number <= g.last && chance(mut g, g.luck) {
+        let succeeded = chance(mut g, 70)
+        make = .Paying(albatross_light.transaction.Executed { succeeded, transaction: g.payment.clone() })
+    } else if chance(mut g, 15) {
+        make = .Skip
+    } else if chance(mut g, 30) {
+        make = .Empty
+    }
+    block_after(mut g.w, parent, make)?
+}
+
+priv fn next_blocks(mut g: Game, start: albatross_light.block.BlockHash, count: u64)
+    -> albatross_light.block.BlockHash fails { std.NotFound }
+{
+    let at = start
+    for _ in 0..count { at = next_block(mut g, at)? }
+    at
+}
+
+/// The client gets all blocks that lead to this one. Mostly the desk looks after each, and answers come in between.
+priv fn receive(mut g: Game, hash: albatross_light.block.BlockHash)
+    fails { std.NotFound, albatross_light.chain.PushError }
+{
+    let is_hasty = chance(mut g, 10)
+    let missing: Vec<albatross_light.block.BlockHash> = []
+    let at = hash
+    while !g.s.chain.contains(at, true) {
+        missing.push(at)
+        at = made(g.w, at)?.block.parent_hash()
+    }
+    missing.reverse()
+    for next in missing {
+        arrive(g.w, mut g.s, next)?
+        if is_hasty { continue }
+        look(mut g.s)
+        check_told(mut g)?
+        if chance(mut g, 50) { wait(mut g, 1500)? }
+    }
+    look(mut g.s)
+    check_told(mut g)?
+}
+
+/// Lets up to so many milliseconds pass.
+priv fn wait(mut g: Game, most: u64) fails { std.NotFound } {
+    let time = (1 + g.rng.below(most)) * MS
+    pass_among(mut g.s, mut g.rng, g.w, g.tip, g.nodes, time)
+    check_told(mut g)?
+}
+
+priv fn pass_among(
+    mut s: Scene, mut rng: std.rand.Rng, w: World, tip: albatross_light.block.BlockHash, nodes: Vec<Node>, time: u64,
+) {
+    pass_with(mut s, time) { mut s, asked => answer_as(mut s, mut rng, w, tip, nodes[asked.peer - 1], asked) }
+}
+
+/// Has a node do what it does.
+priv fn answer_as(
+    mut s: Scene, mut rng: std.rand.Rng, w: World, tip: albatross_light.block.BlockHash, node: Node, asked: Asked,
+) {
+    let (peer, request, quick) = (asked.peer, asked.request, rng.below(1500) * MS)
+    let response = honest_answer(w, tip, asked.what) ?? .Unknown
+    match node {
+        .Silent | .Useless => return,
+        .Fails(failure) => return send_later(mut s, quick, .Fail { peer, request, failure }),
+        .Late => quick += 9 * SECOND,
+        .Lies => response = false_answer(mut rng, w, asked.what, response) ?? .Unknown,
+        .Forgetful => {
+            let macro_number = macro_number(s.chain)
+            if response is .Body { block, .. } && block.block_number() <= macro_number { response = .Unknown }
+            if response is .MissingBlocks(_) { response = .Unknown }
+        }
+        .Honest | .NoProofs | .OnlyProofs => {}
+    }
+    send_later(mut s, quick, .Answer { peer, request, response })
+}
+
+/// Something that a node can send though it isn't the answer. By chance it can be.
+priv fn false_answer(
+    mut rng: std.rand.Rng, w: World, what: albatross_light.messages.Request,
+    move right: albatross_light.messages.Response,
+) -> albatross_light.messages.Response fails { std.NotFound } {
+    let hashes = w.blocks.keys_view()
+    let other = hashes[rng.below(hashes.len())]
+    match what {
+        .Body(_) => if made(w, other)?.block.is_macro() { .Unknown } else { body_of(w, other)? },
+        .MissingBlocks { .. } => {
+            let .MissingBlocks(blocks) = move right else { return .Unknown }
+            let i = rng.below(blocks.len())
+            match rng.below(6) {
+                0 => blocks[i] = made(w, other)?.block.clone(),
+                1 => blocks = blocks[i..].to_vec(),
+                2 => blocks.truncate(i),
+                3 => {
+                    // The hashes stay the same.
+                    for block in mut blocks {
+                        if !block.is_macro() { block = posing_as_skip(w, block)? }
+                    }
+                }
+                4 => blocks.reverse(),
+                _ => blocks.push(made(w, other)?.block.clone()),
+            }
+            .MissingBlocks(blocks)
+        }
+        .Transactions { .. } => proof_of(w, other)?,
+        _ => .Unknown,
+    }
+}
+
+/// Compares what was told since the last call with the truth.
+priv fn check_told(mut g: Game) fails { std.NotFound } {
+    let (head, macro_head) = (head_of(g.s), g.s.chain.macro_head().hash())
+    let final_number = macro_number(g.s.chain)
+    // Nothing is handed out in vain.
+    let next = g.s.chain.head().block_number() + 1
+    if g.s.handed.len() > g.handed { assert next >= g.first && next <= g.last }
+    g.handed = g.s.handed.len()
+    let reached: Set<u64> = Set.new()
+    for h in g.s.handed { let _ = reached.insert(h.peer) }
+    let (is_in, is_early) = (g.told_in is .Some(_), false)
+    for line in std.mem.take(mut g.s.log) {
+        if line.starts_with("publish") { is_early = is_in }
+        if line.contains("Included") { is_in = true }
+        // What there is to tell comes after everything else.
+        if line.contains("Reverted") {
+            is_in = false
+            is_early = false
+        }
+        assert !is_early || line.starts_with("publish") || line.starts_with("ask") || line.starts_with("forget")
+    }
+    assert !is_early
+
+    for finding in take_findings(mut g.s) {
+        assert g.end is .None
+        let .Payment(state) = finding else { fail std.NotFound {} }
+        if finding.is_last() { g.end = .Some(state) }
+        match state {
+            .Sent(nodes) => {
+                assert nodes > g.nodes_told && nodes <= reached.len() && g.told_in is .None
+                g.nodes_told = nodes
+            }
+            .Included { number, succeeded } => {
+                assert number > final_number && made(g.w, head)?.paid == .Some((number, succeeded))
+                assert !(g.told_in is .Some((n, ok, _)) && n == number && ok == succeeded)
+                g.told_in = .Some((number, succeeded, ancestor(g.w, head, number)?))
+            }
+            .Reverted(number) => {
+                assert g.told_in is .Some((n, _, hash)) && n == number && ancestor(g.w, head, number)? != hash
+                g.told_in = .None
+            }
+            .Final { number, succeeded } => {
+                assert number <= final_number && made(g.w, macro_head)?.paid == .Some((number, succeeded))
+            }
+            .Expired(last) => assert last == g.last && final_number >= last && made(g.w, macro_head)?.paid is .None,
+            .Unknown { last, missing } => {
+                assert last == g.last && final_number >= last && missing <= last && missing > 200
+                // With honest nodes, everything can be found out.
+                assert g.nodes[0] != .Honest
+            }
+        }
+    }
+}
+
+/// Something happens to the chain.
+priv fn change(mut g: Game) fails { std.NotFound, albatross_light.chain.PushError } {
+    let head = head_of(g.s)
+    let (number, final_number) = (g.s.chain.head().block_number().to_u64(), macro_number(g.s.chain).to_u64())
+    // The block where branches part.
+    let fork = ancestor(g.w, head, (final_number + g.rng.below(number - final_number + 1)).to_u32())?
+    let height = made(g.w, fork)?.block.block_number().to_u64()
+    let to_macro = g.w.policy.macro_block_after(height.to_u32()).to_u64() - height
+    match g.rng.below(20) {
+        0 | 1 => {
+            // A skip block takes the place of all that follow.
+            if to_macro > 1 { receive(mut g, block_after(mut g.w, fork, .Skip)?)? }
+        }
+        2 | 3 => {
+            // Another branch, which can be longer or shorter.
+            let count = std.num.min(to_macro - 1, 1 + g.rng.below(number - height + 3))
+            receive(mut g, next_blocks(mut g, fork, count)?)?
+        }
+        // The next macro block comes on another branch.
+        4 => receive(mut g, next_blocks(mut g, fork, to_macro)?)?,
+        5 => interrupt(mut g, fork, to_macro)?,
+        6 => receive(mut g, next_blocks(mut g, head, 1 + g.rng.below(40))?)?,
+        _ => receive(mut g, next_block(mut g, head)?)?,
+    }
+    g.tip = head_of(g.s)
+}
+
+/// The client misses some blocks. When it comes back, it gets the macro blocks that it can't do without, and then all
+/// after the last one.
+priv fn interrupt(mut g: Game, fork: albatross_light.block.BlockHash, to_macro: u64)
+    fails { std.NotFound, albatross_light.chain.PushError }
+{
+    // Not every time the same branch goes on.
+    let start = if chance(mut g, 50) { head_of(g.s) } else { fork }
+    let least = if start == fork { to_macro } else { 32 }
+    g.tip = next_blocks(mut g, start, least + g.rng.below([5u64, 40, 200][g.rng.below(3)]))?
+    if chance(mut g, 50) { wait(mut g, 20_000)? }
+    let end = made(g.w, g.tip)?.block.block_number()
+    let at = macro_number(g.s.chain)
+    let final_end = g.w.policy.last_macro_block(end) ?? 0
+    loop {
+        at = g.w.policy.macro_block_after(at)
+        if at > final_end { break }
+        let is_needed = at == final_end || g.w.policy.is_election_block_at(at)
+        if !is_needed && !chance(mut g, 20) { continue }
+        arrive(g.w, mut g.s, ancestor(g.w, g.tip, at)?)?
+        look(mut g.s)
+        check_told(mut g)?
+        if chance(mut g, 50) { wait(mut g, 3000)? }
+    }
+    receive(mut g, g.tip)?
+}
+
+/// Peers come and go, and start and stop to take transactions. The first one always stays.
+priv fn change_peers(mut g: Game) fails { std.NotFound } {
+    if chance(mut g, 40) && g.s.peers.len() < 6 {
+        let node = NODES[g.rng.below(NODES.len())]
+        g.nodes.push(node)
+        let peer = join(mut g.s, services_of(node))
+        if chance(mut g, 70) { g.s.desk.takes(peer, true) }
+    } else if g.s.peers.len() > 1 {
+        let peer = g.s.peers[1 + g.rng.below(g.s.peers.len() - 1)].id
+        match g.rng.below(3) {
+            0 => leave_scene(mut g.s, peer),
+            1 => g.s.desk.takes(peer, chance(mut g, 50)),
+            _ => g.s.full = if g.s.full.contains(peer) { [] } else { [peer] },
+        }
+    }
+    look(mut g.s)
+    check_told(mut g)?
+}
+
+/// Checks that all there is to tell was told.
+priv fn check_complete(g: Game) fails { std.NotFound } {
+    if g.end is .Some(_) { return }
+    let final_number = macro_number(g.s.chain)
+    assert final_number < g.last
+    match made(g.w, head_of(g.s))?.paid {
+        .Some((number, succeeded)) => {
+            assert number > final_number && g.told_in is .Some((n, ok, _)) && n == number && ok == succeeded
+        }
+        .None => {
+            assert g.told_in is .None
+            let next = g.s.chain.head().block_number() + 1
+            if next < g.first || next > g.last { return }
+            for p in g.s.desk.courier.peers {
+                if !p.takes || g.s.full.contains(p.id) { continue }
+                assert g.s.handed.any({ h => h.peer == p.id && g.s.now - h.at <= REPEAT })
+            }
+        }
+    }
+}
+
+test "whatever happens to the chain, what is told about a payment is true, and in the end it's told" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let last = (205 + rng.below(63)).to_u32()
+    let signed = sign_until(last)?
+    let (w, s) = new_world(signed.hash)?
+    let is_honest = rng.below(3) > 0
+    let node: Node = if is_honest { .Honest } else { NODES[1 + rng.below(NODES.len() - 1)] }
+    let g = Game {
+        tip: head_of(s), w, s, rng, payment: executed(signed, true)?.transaction, first: 0, last, luck: 0, nodes: [node]
+    }
+    g.first = albatross_light.transaction.first_block(signed.transfer.validity_start, g.w.policy)
+    g.luck = [0u64, 3, 20, 60][g.rng.below(4)]
+    receive(mut g, next_blocks(mut g, g.tip, g.rng.below(5 + 10 * g.rng.below(3)))?)?
+    let peer = join(mut g.s, services_of(node))
+    g.s.desk.takes(peer, true)
+    let _ = g.s.desk.pay(signed, g.s.chain.head().block_number())
+    look(mut g.s)
+    check_told(mut g)?
+    let steps: u64 = 0
+    while g.end is .None && steps < 400 {
+        steps += 1
+        change(mut g)?
+        wait(mut g, 2000)?
+        if chance(mut g, 20) { change_peers(mut g)? }
+        if is_honest && chance(mut g, 5) {
+            for _ in 0..40 { wait(mut g, 2000)? }
+            check_complete(g)?
+        }
+        // It has done all it wanted to do.
+        g.s.desk.look(g.s.chain, g.s.now, mut g.s.actions)
+        assert g.s.actions.is_empty()
+    }
+    assert macro_number(g.s.chain) >= g.last || g.end is .Some(_)
+    for _ in 0..40 { wait(mut g, 2000)? }
+    if is_honest { check_complete(g)? }
+    // With other nodes it can take longer, but not for ever.
+    for _ in 0..400 {
+        if g.end is .None { wait(mut g, 10_000)? }
+    }
+    assert g.end is .Some(_)
+}

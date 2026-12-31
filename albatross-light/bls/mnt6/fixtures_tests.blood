@@ -1,0 +1,221 @@
+namespace albatross_light.bls.mnt6
+
+/// The bytes that a JSON string holds in hex.
+priv fn hex_of(c: std.json.Cursor) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    std.enc.hex_decode_vec(c.as_str()?)?
+}
+
+priv fn read_fq(bytes: [u8]) -> Fq fails { std.Malformed } {
+    let .Some(x) = Fq.from_bytes(bytes) else { fail std.Malformed { at: 0 } }
+    x
+}
+
+priv fn read_fq3(bytes: [u8]) -> Fq3 fails { std.Malformed } {
+    Fq3 { c0: read_fq(bytes[0..95])?, c1: read_fq(bytes[95..190])?, c2: read_fq(bytes[190..285])? }
+}
+
+priv fn fq_of(c: std.json.Cursor) -> Fq fails { std.json.Bad, std.Malformed } { read_fq(hex_of(c)?)? }
+
+priv fn fq3_of(c: std.json.Cursor) -> Fq3 fails { std.json.Bad, std.Malformed } { read_fq3(hex_of(c)?)? }
+
+priv fn fq6_of(c: std.json.Cursor) -> Fq6 fails { std.json.Bad, std.Malformed } {
+    let bytes = hex_of(c)?
+    Fq6 { c0: read_fq3(bytes[0..285])?, c1: read_fq3(bytes[285..570])? }
+}
+
+priv fn g1_of(c: std.json.Cursor) -> Affine<Fq> fails { std.json.Bad, std.Malformed } {
+    Affine { x: fq_of(c.index(0)?)?, y: fq_of(c.index(1)?)? }
+}
+
+priv fn g2_of(c: std.json.Cursor) -> Affine<Fq3> fails { std.json.Bad, std.Malformed } {
+    Affine { x: fq3_of(c.index(0)?)?, y: fq3_of(c.index(1)?)? }
+}
+
+priv fn integer_of(c: std.json.Cursor) -> [u64; 12] fails { std.json.Bad, std.Malformed } { limbs_of(hex_of(c)?) }
+
+test "the modulus and the order are those of the fixtures" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("mnt6.json")?
+        let doc = std.json.Cursor.new(raw)
+        assert integer_of(doc.field("modulus_fq")?)? == MODULUS
+        let factor: [u64; 12] = [0; 12]
+        for i in 0..6 { factor[i] = FROBENIUS_FACTOR[i] }
+        assert sum(integer_of(doc.field("modulus_fr")?)?, factor) == MODULUS
+    }
+}
+
+test "fq arithmetic matches the fixtures" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("mnt6.json")?
+        let cases = std.json.Cursor.new(raw).field("fq")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let a = fq_of(c.field("a")?)?
+            let b = fq_of(c.field("b")?)?
+            assert a.add(b) == fq_of(c.field("add")?)?
+            assert a.sub(b) == fq_of(c.field("sub")?)?
+            assert a.mul(b) == fq_of(c.field("mul")?)?
+            assert a.sqr() == fq_of(c.field("sqr")?)?
+            assert a.mul_sub_mul(b, b, a).is_zero()
+            let inv = c.field("inv")?
+            if inv.kind()? is .Null { assert a.inverse().is_zero() } else { assert a.inverse() == fq_of(inv)? }
+            let root = a.sqrt()
+            assert root.is_some() == c.field("is_square")?.as_bool()?
+            if root is .Some(r) { assert r.sqr() == a }
+            n += 1
+        }
+        assert n == 17
+    }
+}
+
+test "fq3 arithmetic matches the fixtures" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("mnt6.json")?
+        let cases = std.json.Cursor.new(raw).field("fq3")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let a = fq3_of(c.field("a")?)?
+            let b = fq3_of(c.field("b")?)?
+            assert a.mul(b) == fq3_of(c.field("mul")?)?
+            assert a.sqr() == fq3_of(c.field("sqr")?)?
+            assert a.frobenius() == fq3_of(c.field("frob1")?)?
+            assert a.mul_sub_mul(b, b, a).is_zero()
+            let inv = c.field("inv")?
+            if inv.kind()? is .Null { assert a.inverse().is_zero() } else { assert a.inverse() == fq3_of(inv)? }
+            let root = a.sqrt()
+            assert root.is_some() == c.field("is_square")?.as_bool()?
+            if root is .Some(r) { assert r.sqr() == a }
+            n += 1
+        }
+        assert n == 14
+    }
+}
+
+test "fq6 arithmetic matches the fixtures" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("mnt6.json")?
+        let cases = std.json.Cursor.new(raw).field("fq6")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let a = fq6_of(c.field("a")?)?
+            let b = fq6_of(c.field("b")?)?
+            assert a.mul(b) == fq6_of(c.field("mul")?)?
+            assert a.sqr() == fq6_of(c.field("sqr")?)?
+            assert a.inverse() == fq6_of(c.field("inv")?)?
+            let power = a
+            let maps = c.field("frob")?
+            let m: u64 = 0
+            while maps.next_elem()? is .Some(want) {
+                power = power.frobenius()
+                assert power == fq6_of(want)?
+                m += 1
+            }
+            assert m == 3
+            n += 1
+        }
+        assert n == 6
+    }
+}
+
+/// The points of one case of the `g1` or `g2` section.
+@derive(Copy)
+priv struct PointCase<F> {
+    a: Affine<F>
+    b: Affine<F>
+    sum: Affine<F>
+    double: Affine<F>
+    multiple: Affine<F>
+    small_multiple: Affine<F>
+}
+
+/// Checks the arithmetic of `points.a` against the other points of its case.
+priv fn check_points<F: Field + Copy + Eq>(points: PointCase<F>, k: [u64; 12], small: u64) {
+    let a = points.a.to_point()
+    let b = points.b.to_point()
+    let none = Point.infinity<F>()
+    assert a.add(b).to_affine() == .Some(points.sum)
+    assert b.add(a).to_affine() == .Some(points.sum)
+    assert a.double().to_affine() == .Some(points.double)
+    assert a.add(a).to_affine() == .Some(points.double)
+    assert a.double().add(a.double()).to_affine() == a.double().double().to_affine()
+    assert a.mul(k).to_affine() == .Some(points.multiple)
+    assert a.mul([small]).to_affine() == .Some(points.small_multiple)
+    assert a.add(none).to_affine() == .Some(points.a)
+    assert none.add(a).to_affine() == .Some(points.a)
+    assert a.double().add(a.double().neg()).is_infinity()
+    assert none.double().is_infinity()
+    assert a.mul([0]).is_infinity()
+}
+
+test "g1 arithmetic matches the fixtures" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("mnt6.json")?
+        let doc = std.json.Cursor.new(raw)
+        let generator = g1_of(doc.field("g1_generator")?)?
+        assert Affine.from_x(generator.x, generator.y.is_larger_root()) == .Some(generator)
+        let cases = doc.field("g1")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            check_points(
+                PointCase {
+                    a: g1_of(c.field("a")?)?
+                    b: g1_of(c.field("b")?)?
+                    sum: g1_of(c.field("add")?)?
+                    double: g1_of(c.field("dbl")?)?
+                    multiple: g1_of(c.field("mul")?)?
+                    small_multiple: g1_of(c.field("mul_small")?)?
+                },
+                integer_of(c.field("k")?)?,
+                c.field("small")?.as_u64()?,
+            )
+            n += 1
+        }
+        assert n == 4
+    }
+}
+
+test "g2 arithmetic matches the fixtures" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("mnt6.json")?
+        let doc = std.json.Cursor.new(raw)
+        assert g2_of(doc.field("g2_generator")?)? == G2_GENERATOR
+        let cases = doc.field("g2")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            check_points(
+                PointCase {
+                    a: g2_of(c.field("a")?)?
+                    b: g2_of(c.field("b")?)?
+                    sum: g2_of(c.field("add")?)?
+                    double: g2_of(c.field("dbl")?)?
+                    multiple: g2_of(c.field("mul")?)?
+                    small_multiple: g2_of(c.field("mul_small")?)?
+                },
+                integer_of(c.field("k")?)?,
+                c.field("small")?.as_u64()?,
+            )
+            n += 1
+        }
+        assert n == 4
+    }
+}
+
+test "pairings match the fixtures" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("mnt6.json")?
+        let cases = std.json.Cursor.new(raw).field("pairing")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let p = g1_of(c.field("p")?)?
+            let q = g2_of(c.field("q")?)?
+            let want = fq6_of(c.field("pairing")?)?
+            assert final_exponentiation(miller_loop(p, q, p, [])) == want
+            // Together with the same pairing from kept lines it is the square.
+            assert final_exponentiation(miller_loop(p, q, p, lines_of(q))) == want.sqr()
+            // Upstream's Miller loop scales its lines differently, by factors that vanish here.
+            assert final_exponentiation(fq6_of(c.field("miller_loop")?)?) == want
+            n += 1
+        }
+        assert n == 4
+    }
+}

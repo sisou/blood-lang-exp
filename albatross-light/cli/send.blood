@@ -1,0 +1,300 @@
+/// The command `send`, up to the moment at which the payment is signed. What comes after that is in `payment.blood`.
+///
+/// Whatever is refused here costs nothing, as nobody has the payment yet.
+namespace albatross_light.cli
+
+/// The arguments of `send`.
+@derive(cli.Command)
+priv struct Payout {
+    @cli.Command(positional: true, help: "The network")
+    network: Network
+    wish: Wish
+    reach: Reach
+}
+
+/// What to pay, to whom and with what.
+@derive(cli.Command)
+priv struct Wish {
+    @cli.Command(value_name: "FILE", help: "The key of the address that pays, in a file that keygen made")
+    key: std.path.OsPath
+    @cli.Command(value_name: "ADDRESS", help: "The address that is paid, in quotes if it has spaces")
+    to: str
+    @cli.Command(value_name: "NIM", help: "How much to pay, like 12 or 0.5")
+    amount: str
+    @cli.Command(value_name: "NIM", default: "0", help: "What to pay on top of that, so that others don't go first")
+    fee: str
+    @cli.Command(
+        value_name: "TEXT"
+        help: "A text of up to 64 bytes for the recipient. Everybody can read it, and it stays for ever"
+    )
+    message: Option<str>
+    @cli.Command(help: "Send it without asking")
+    yes: bool
+    @cli.Command(help: "Allow a payment on mainnet, although nobody has audited this program")
+    real_money: bool
+}
+
+/// A payment that the user wants. As far as it can be checked without a network, it's right.
+priv struct Plan {
+    network: Network
+    key: cli.RawOperand
+    sender: albatross_light.account.Address
+    recipient: albatross_light.account.Address
+    /// In luna, like all amounts.
+    value: u64
+    fee: u64
+    message: Vec<u8>
+    /// Whether nobody has to be asked.
+    is_agreed: bool
+    /// How to get into the network again.
+    reach: Reach
+}
+
+/// No transfer needs a higher fee, in luna. That's more than 4000 luna for each of its bytes.
+priv const MAX_FEE: u64 = 10 * albatross_light.account.LUNA_PER_NIM
+
+/// If the user has agreed, but the payment can't be signed for so many nanoseconds or blocks, it isn't sent any more:
+/// by then the user may have paid in another way.
+priv const PROMPT: u64 = 60_000_000_000
+priv const PROMPT_BLOCKS: u32 = 60
+priv const TOO_LATE: str = "it took more than a minute to get up to date again"
+
+/// How many blocks the payment has to get into the chain. Only after them it's known that it never will.
+priv const LEAD: u32 = 600
+
+/// Sends a payment. Returns the exit status: 0 if it has arrived for good, 3 if it isn't known what becomes of it, and
+/// 1 otherwise.
+priv fn send(args: Payout) -> u8 needs { System } fails { std.sys.IoError } {
+    let plan = plan_of(args.network, args.wish, args.reach.clone()) catch {
+        Unusable { reason } => return refuse(reason)
+    }
+    in_session(args.network, args.reach, .Payment(plan))?
+}
+
+priv fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
+    complain(reason)
+    complain("nothing was sent")
+    1
+}
+
+/// Checks all that can be checked without a node.
+priv fn plan_of(network: Network, wish: Wish, move reach: Reach) -> Plan
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Unusable }
+{
+    if network == .Mainnet && !wish.real_money {
+        let why = "coins of mainnet are real money, and nobody has audited this program"
+        fail Unusable { reason: "$why: to send them nevertheless, add --real-money" }
+    }
+    let value = read_amount(wish.amount)?
+    let fee = read_amount(wish.fee)?
+    if fee > MAX_FEE { fail Unusable { reason: "a fee of ${nim(fee)} must be a mistake, as ${nim(MAX_FEE)} is a lot" } }
+    let recipient = read_address(wish.to)?
+    if recipient == NOBODY {
+        fail Unusable { reason: "nobody has the key of ${recipient.to_text()}, so coins that are sent there are lost" }
+    }
+    let message = std.bytes.of_str(wish.message ?? "")
+    let key = cli.RawOperand { path: wish.key.clone() }
+    let seed = open_key(key)?
+    let sender = address_of(seed)
+    seed.wipe()
+    let plan = Plan {
+        network, key, sender, recipient, value, fee, message, is_agreed: wish.yes, reach
+    }
+    transfer_of(plan, 0).check() catch { why => fail Unusable { reason: bad_transfer_text(why) } }
+    if !wish.yes && !can_answer() {
+        fail Unusable { reason: "nobody can be asked, as this isn't a terminal: use --yes to send without a question" }
+    }
+    plan
+}
+
+priv fn transfer_of(plan: Plan, validity_start: u32) -> albatross_light.transaction.Transfer {
+    albatross_light.transaction.Transfer {
+        sender: plan.sender, recipient: plan.recipient, value: plan.value, fee: plan.fee, message: plan.message.clone()
+        validity_start, network: network_id(plan.network)
+    }
+}
+
+priv fn bad_transfer_text(why: albatross_light.transaction.BadTransfer) -> str {
+    match why {
+        .ToSender => "the key belongs to the address that is to be paid, and nobody can pay himself",
+        .ToStakingContract => "the staking contract doesn't take payments like this: it would fail and cost the fee",
+        .WrongNetwork => "this network has no payments",
+        .NoValue => "the amount has to be more than 0",
+        .TooMuch => "there aren't that many coins",
+        .MessageTooLong => "the message has more than ${albatross_light.transaction.MAX_MESSAGE} bytes",
+        .WrongKey => "the file has another key than before",
+        .BadSignature => "the signature came out wrong, so something is broken: this program or the computer",
+    }
+}
+
+/// Sends a payment and finds out what becomes of it. Returns the exit status.
+priv fn make_payment(mut s: Session, plan: Plan) -> u8 needs { System } fails { Stop } {
+    let (signed, head) = prepare_payment(mut s, plan) catch {
+        Unusable { reason } => return refuse(reason)
+        std.sys.IoError { kind, .. } => return refuse("cannot go on: ${kind.message()}")
+        why => {
+            complain("nothing was sent")
+            fail why
+        }
+    }
+    follow_payment(mut s, plan, signed, head)
+}
+
+/// Checks the payment against what the two addresses have, asks the user, and signs it. Returns the number of our last
+/// block at that time as well. Nobody else has the payment yet.
+priv fn prepare_payment(mut s: Session, plan: Plan) -> (albatross_light.transaction.Signed, u32)
+    needs { System }
+    fails { Unusable, Stop, std.sys.IoError }
+{
+    catch_up(mut s)?
+    let parties = look_at_parties(mut s, plan, .None)?
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(plan_text(plan, parties, s.client.chain().policy())))?
+    if !plan.is_agreed {
+        let question = if plan.network == .Mainnet { "This is real money. Send it?" } else { "Send it?" }
+        if ask_user(mut s, "$question Type yes: ")? != "yes" { fail Unusable { reason: "the answer wasn't yes" } }
+    }
+    let (agreed_at, agreed_head) = (std.sys.Clock.now(), head_number(s))
+    // The answer can have taken long, and the program can have been stopped before it. Nodes prove what the two have
+    // for the latest block, so our chain has that one as well after another look.
+    let is_new = plan.is_agreed
+    loop {
+        while s.client.status() != .Synced && still_counts(agreed_at, agreed_head, s) {
+            go_on(mut s, .Some(agreed_at + PROMPT))?
+        }
+        if !still_counts(agreed_at, agreed_head, s) { fail Unusable { reason: TOO_LATE } }
+        if is_new { break }
+        let _ = look_at_parties(mut s, plan, .Some(agreed_at + PROMPT))?
+        is_new = true
+    }
+    let (head, policy) = (head_number(s), s.client.chain().policy())
+    let signed = sign_payment(plan, head, policy)?
+    // This has to be known before anybody else has the payment.
+    std.sys.Stdio.write_out(std.bytes.of_str(signed_text(signed, s.client.chain())))?
+    (signed, head)
+}
+
+/// Whether it isn't too long ago that the user has agreed, which was at this time and block. The clock stands still
+/// while the computer sleeps, but the chain doesn't.
+priv fn still_counts(agreed_at: u64, agreed_head: u32, s: Session) -> bool needs { std.sys.Clock } {
+    std.sys.Clock.now() - agreed_at < PROMPT
+        && std.u32.saturating_sub(head_number(s), agreed_head) <= PROMPT_BLOCKS
+}
+
+priv fn head_number(s: Session) -> u32 { s.client.chain().head().block_number() }
+
+/// What is proven about the sender and the recipient for the block with this number.
+@derive(Copy)
+priv struct Parties {
+    number: u32
+    /// When that block was made, in milliseconds.
+    time: u64
+    /// What the sender has.
+    balance: u64
+    /// Whether there is anything at the recipient's address.
+    is_known: bool
+}
+
+/// Has nodes prove what the two addresses own, and checks that the payment can succeed. Fails if there is no answer
+/// until `until`.
+priv fn look_at_parties(mut s: Session, plan: Plan, until: Option<u64>) -> Parties
+    needs { System }
+    fails { Unusable, Stop, std.sys.IoError }
+{
+    let question = s.client.ask_accounts([plan.sender, plan.recipient])
+    // It doesn't matter when the answer is final.
+    defer s.client.forget_question(question)
+    let .Some(finding) = finding_until(mut s, question, until)? else { fail Unusable { reason: TOO_LATE } }
+    match finding {
+        .Accounts { as_of, holdings } => check_parties(plan, as_of, holdings[0], holdings[1])?
+        .Unanswered(why) => fail Unusable { reason: silence_text(why) }
+        _ => fail Unusable { reason: silence_text(.NoGoodAnswer) }
+    }
+}
+
+priv fn check_parties(
+    plan: Plan, as_of: albatross_light.lookup.AsOf, sender: albatross_light.lookup.Holdings,
+    recipient: albatross_light.lookup.Holdings,
+) -> Parties fails { Unusable } {
+    let balance = match sender.account {
+        .None => 0,
+        .Some(.Basic { balance }) => balance,
+        .Some(_) => fail Unusable { reason: "the key belongs to a contract, which can't pay like this" }
+    }
+    // Both together are no more than all coins that there will ever be.
+    let cost = plan.value + plan.fee
+    if balance < cost {
+        let need = if plan.fee == 0 { nim(cost) } else { "${nim(cost)} with the fee" }
+        fail Unusable { reason: "${plan.sender.to_text()} has only ${nim(balance)}, and this takes $need" }
+    }
+    let kind = match recipient.account {
+        .None | .Some(.Basic { .. }) => ""
+        .Some(.Vesting(_)) => "a vesting contract"
+        .Some(.Htlc(_)) => "a hashed time lock"
+    }
+    if kind != "" {
+        fail Unusable { reason: "the recipient is $kind, which takes no payments: it would fail and cost the fee" }
+    }
+    Parties { number: as_of.number, time: as_of.time, balance, is_known: recipient.account is .Some(_) }
+}
+
+/// What the user has to know before agreeing.
+priv fn plan_text(plan: Plan, parties: Parties, policy: albatross_light.block.Policy) -> str {
+    let page = ""
+    let kind = match plan.network {
+        .Mainnet => "mainnet: this is real money"
+        .Testnet => "testnet: its coins are worth nothing"
+        .Unit => "unit: its coins are worth nothing"
+    }
+    push_fact(mut page, "network", kind)
+    push_fact(mut page, "from", plan.sender.to_text())
+    push_fact(mut page, "to", plan.recipient.to_text())
+    if !parties.is_known { push_fact(mut page, "", "nothing is at this address so far") }
+    push_fact(mut page, "amount", nim(plan.value))
+    push_fact(mut page, "fee", if plan.fee == 0 { "none" } else { nim(plan.fee) })
+    if !plan.message.is_empty() {
+        push_fact(mut page, "message", message_text(plan.message))
+        push_fact(mut page, "", "everybody can read it, and it stays for ever")
+    }
+    let left = parties.balance - plan.value - plan.fee
+    push_fact(mut page, "balance", "${nim(parties.balance)}, and ${nim(left)} after that")
+    let wait = std.u32.saturating_sub(last_after(parties.number, policy), parties.number)
+    push_fact(mut page, "time limit", "it gets into one of the next $wait blocks, or never")
+    page
+}
+
+/// The number of the last block that can have a payment that is signed after block `head`.
+priv fn last_after(head: u32, policy: albatross_light.block.Policy) -> u32 {
+    // Nodes don't take what only later blocks can have.
+    let lead = std.num.min(LEAD, policy.transaction_validity_window() * 5 / 8)
+    let start = albatross_light.transaction.start_for(std.u32.saturating_add(head, lead), policy)
+    albatross_light.transaction.last_block(start, policy)
+}
+
+/// Signs the payment, so that it can get into the blocks after `head`, but not much later. The key is only read now,
+/// and forgotten at once.
+priv fn sign_payment(plan: Plan, head: u32, policy: albatross_light.block.Policy) -> albatross_light.transaction.Signed
+    needs { std.sys.Fs }
+    fails { Unusable }
+{
+    let start = albatross_light.transaction.start_for(last_after(head, policy), policy)
+    let secret = open_key(plan.key)?
+    defer secret.wipe()
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let _ = std.slice.copy_bytes(mut seed, secret.expose_bytes())
+    transfer_of(plan, start).sign(seed) catch { why => fail Unusable { reason: bad_transfer_text(why) } }
+}
+
+/// What the user has to keep, in case that this program doesn't get to the end.
+priv fn signed_text(signed: albatross_light.transaction.Signed, chain: albatross_light.chain.Blockchain) -> str {
+    let last = albatross_light.transaction.last_block(signed.transfer.validity_start, chain.policy())
+    let page = ""
+    push_fact(mut page, "hash", signed.hash.to_hex())
+    let head: view albatross_light.block.Block = chain.head()
+    let when = about_when(last, head.block_number(), head.timestamp())
+    push_fact(mut page, "last block", "$last, $when or later")
+    push_fact(mut page, "", "if this program stops early, look up the hash once that block is final,")
+    push_fact(mut page, "", "and don't send it again before that")
+    page
+}

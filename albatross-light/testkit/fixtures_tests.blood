@@ -1,0 +1,24 @@
+namespace albatross_light.testkit
+
+test "fixtures can be read" {
+    provide { std.sys.SystemFs } {
+        let raw = load("bls.json")?
+        let cases = std.json.Cursor.new(raw).field("verify")?
+        let n: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            assert std.enc.hex_str(unhex_32(c.field("hash")?.as_str()?)?) == c.field("hash")?.as_str()?
+            n += 1
+        }
+        assert n == 36
+    }
+}
+
+test "hex of another length than expected is refused" {
+    for s in ["", "00", "000", "00000000"] {
+        let out: [u8; 3] = [0; 3]
+        assert (try unhex_into(s, mut out)).is_err()
+    }
+    let out: [u8; 3] = [0; 3]
+    unhex_into("0aB0ff", mut out)?
+    assert out == [0x0a, 0xb0, 0xff]
+}

@@ -1,0 +1,440 @@
+namespace albatross_light.transport
+
+/// A server in the simulated network that the test moves by hand.
+priv struct Server { listener: std.os.Fd, fd: Option<std.os.Fd>, inbox: std.bytes.Bytes }
+
+priv fn server(port: u16) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(.v4(std.sys.Ipv4Addr.LOCALHOST, port), std.sys.ListenOptions {})?
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    Server { listener, fd: .None, inbox: std.bytes.Bytes.new() }
+}
+
+priv fn Server.accept(mut s: Server) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept_nonblocking(s.listener)?
+    match move std.mem.replace(mut s.fd, .Some(fd)) {
+        .Some(old) => std.sys.Net.close_quiet(move old),
+        .None => {}
+    }
+}
+
+/// Reads what there is. Returns whether the client is still there.
+priv fn Server.read(mut s: Server) -> bool needs { std.sys.Net } {
+    let .Some(fd) = s.fd else { return false }
+    while true {
+        let n = std.sys.Net.recv_upto(fd, mut s.inbox, 65536) catch { std.sys.IoError { .. } => return true }
+        if n == 0 { return false }
+    }
+    true
+}
+
+priv fn Server.write(s: Server, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    if s.fd is .Some(fd) { std.sys.Net.send(fd, bytes)? }
+}
+
+priv fn Server.hang_up(mut s: Server) needs { std.sys.Net } {
+    match move std.mem.take(mut s.fd) {
+        .Some(old) => std.sys.Net.close_quiet(move old),
+        .None => {}
+    }
+}
+
+priv fn Server.stop(move s: Server) needs { std.sys.Net } {
+    s.hang_up()
+    let Server { listener, fd, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    match move fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => {}
+    }
+}
+
+/// Answers the request to upgrade that was read, and forgets it.
+priv fn Server.agree(mut s: Server) needs { std.sys.Net } fails { std.sys.IoError } {
+    s.write(albatross_light.testkit.agreement(s.inbox))?
+    s.inbox.clear()
+}
+
+/// The unmasked payload of the only frame that was read, which has to be a short one.
+priv fn Server.frame(s: Server) -> Vec<u8> {
+    let b = s.inbox.view_of()
+    let out: Vec<u8> = []
+    for i in 6..b.len() { out.push(b[i] ^ b[2 + ((i - 6) & 3)]) }
+    out
+}
+
+priv fn client() -> Transport needs { Services } fails { std.sys.IoError } { Transport.open(tls.TrustStore.new())? }
+
+priv fn local(port: u16) -> Address { Address { host: "127.0.0.1", port, secure: false } }
+
+/// Everything that happens until the clock says so.
+priv fn run(mut t: Transport, duration: u64) -> Vec<Event> needs { Services } fails { std.sys.IoError } {
+    let all: Vec<Event> = []
+    let events: Vec<Event> = []
+    let end = std.sys.Clock.now() + duration
+    while true {
+        t.poll(mut events, .Some(end))?
+        let done = events.is_empty() && std.sys.Clock.now() >= end
+        all.append_move(move events)
+        events = []
+        if done { return all }
+    }
+    all
+}
+
+priv bundle Network = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom
+    std.sys.Dns.Memory, Names.Blocking, std.sys.Signals.Test
+}
+
+test "a WebSocket from the first to the last event" {
+    provide { Network } {
+        let s = server(9000)?
+        defer s.stop()
+        let t = client()?
+        defer t.shutdown()
+        let id = t.dial(local(9000))
+        assert run(mut t, 1)?.is_empty()
+        s.accept()?
+        assert run(mut t, 1)?.is_empty()
+        assert !t.send(id, "early")?
+        assert s.read()
+        s.agree()?
+        assert run(mut t, 1)? == [.Opened { id }]
+        assert t.send(id, "hello")?
+        assert run(mut t, 1)?.is_empty()
+        assert s.read()
+        assert std.bytes.eq(s.frame(), "hello")
+        s.inbox.clear()
+        // A ping is answered without the caller, and nothing ends while the server is silent.
+        s.write(b"\x89\x02hi\x82\x03abc")?
+        assert run(mut t, 3600 * SECOND)? == [.Data { id, bytes: b"abc" }]
+        assert s.read()
+        assert s.inbox.byte(0) == 0x8a && std.bytes.eq(s.frame(), "hi")
+        s.inbox.clear()
+        t.close(id)?
+        assert !t.send(id, "late")?
+        assert run(mut t, 1)?.is_empty()
+        assert s.read()
+        assert s.inbox.byte(0) == 0x88 && std.bytes.eq(s.frame(), b"\x03\xe8")
+        s.write(b"\x88\x02\x03\xe8")?
+        assert run(mut t, 1)? == [.Closed { id, why: .Local }]
+        assert !s.read()
+    }
+}
+
+/// A connection that the server agreed to.
+priv fn joined(mut t: Transport, mut s: Server, port: u16) -> u64 needs { Services } fails { std.sys.IoError } {
+    let id = t.dial(local(port))
+    run(mut t, 1)?
+    s.accept()?
+    run(mut t, 1)?
+    s.read()
+    s.agree()?
+    assert run(mut t, 1)? == [.Opened { id }]
+    id
+}
+
+test "each address of a host is tried" {
+    provide { Network } {
+        let s = server(9000)?
+        defer s.stop()
+        let t = client()?
+        defer t.shutdown()
+        std.sys.DnsTable.set("seed.example", ["::1", "127.0.0.9", "not an address", "127.0.0.1"])
+        let id = t.dial(Address { host: "seed.example", port: 9000, secure: false })
+        assert run(mut t, 1)?.is_empty()
+        s.accept()?
+        run(mut t, 1)?
+        assert s.read()
+        assert std.text.from_utf8_lossy(s.inbox.view_of()).contains("Host: seed.example:9000\r\n")
+        s.agree()?
+        assert run(mut t, 1)? == [.Opened { id }]
+        // Without a listener, a name or an address there is one event, and it says why.
+        let refused = t.dial(local(9001))
+        let unknown = t.dial(Address { host: "other.example", port: 9000, secure: false })
+        assert run(mut t, 1)? == [
+            .Closed { id: refused, why: .Unreachable { kind: .Other { code: std.os.ECONNREFUSED } } },
+            .Closed { id: unknown, why: .NoAddress },
+        ]
+    }
+}
+
+test "a silent server is given up" {
+    provide { Network } {
+        let s = server(9000)?
+        defer s.stop()
+        let t = client()?
+        defer t.shutdown()
+        let plain = t.dial(local(9000))
+        let secure = t.dial(Address { host: "127.0.0.1", port: 9000, secure: true })
+        assert run(mut t, 10 * SECOND - 1)?.is_empty()
+        assert run(mut t, SECOND)? == [
+            .Closed { id: plain, why: .TimedOut { stage: .Upgrade } },
+            .Closed { id: secure, why: .TimedOut { stage: .Tls } },
+        ]
+    }
+}
+
+test "an address without an answer is given up" {
+    provide { Network } {
+        let s = server(9000)?
+        defer s.stop()
+        let t = client()?
+        defer t.shutdown()
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 3600 * SECOND })
+        let id = t.dial(local(9000))
+        assert run(mut t, 5 * SECOND - 1)?.is_empty()
+        assert run(mut t, SECOND)? == [.Closed { id, why: .TimedOut { stage: .Connect } }]
+    }
+}
+
+test "servers that end a connection" {
+    provide { Network } {
+        let s = server(9000)?
+        defer s.stop()
+        let t = client()?
+        defer t.shutdown()
+        let id = joined(mut t, mut s, 9000)?
+        s.write(b"\x82\x02hi\x88\x02\x03\xe9")?
+        assert run(mut t, 1)? == [.Data { id, bytes: b"hi" }, .Closed { id, why: .Goodbye { code: .Some(1001) } }]
+        assert s.read() == false
+        // It got an answer to its goodbye.
+        assert s.inbox.byte(0) == 0x88
+        s.inbox.clear()
+
+        id = joined(mut t, mut s, 9000)?
+        s.write(b"\x82\x02hi")?
+        s.hang_up()
+        assert run(mut t, 1)? == [.Data { id, bytes: b"hi" }, .Closed { id, why: .Ended }]
+
+        id = joined(mut t, mut s, 9000)?
+        s.write(b"\x81\x02hi")?
+        assert run(mut t, 1)? == [.Closed { id, why: .WebSocket { fault: .BadFrame } }]
+
+        id = t.dial(local(9000))
+        run(mut t, 1)?
+        s.accept()?
+        s.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")?
+        assert run(mut t, 1)? == [.Closed { id, why: .WebSocket { fault: .Refused { status: 502 } } }]
+    }
+}
+
+test "a server that reads slowly or not at all" {
+    provide { Network } {
+        let s = server(9000)?
+        defer s.stop()
+        let t = client()?
+        defer t.shutdown()
+        let id = joined(mut t, mut s, 9000)?
+        let block = Vec.filled<u8>(100000, 7)
+        let taken: u64 = 0
+        // The simulated network takes everything, so nothing is written in between.
+        while t.send(id, block)? { taken += 1 }
+        assert taken == 11
+        assert run(mut t, 1)? == [.Drained { id }]
+        assert t.send(id, block)?
+    }
+}
+
+test "a transport can be shut down while its connections are at different stages" {
+    provide { Network } {
+        let s = server(9000)?
+        defer s.stop()
+        let t = client()?
+        defer t.shutdown()
+        let _ = joined(mut t, mut s, 9000)?
+        for _ in 0..3 { let _ = t.dial(local(9000)) }
+        assert !t.disconnect()
+        assert t.conns.is_empty()
+    }
+}
+
+test "Ctrl-C is an event" {
+    provide { Network } {
+        let t = client()?
+        defer t.shutdown()
+        std.sys.Signals.Test.inject(.Int)
+        assert run(mut t, 1)? == [.Interrupted(.Int)]
+    }
+}
+
+/// Sends random messages to a server that echoes the bytes of its input, whatever the network does.
+test "a bad network changes nothing but the time" (seed: u64) {
+    provide { Network } {
+        std.sim.Env.seed(seed)
+        let s = server(9000)?
+        defer s.stop()
+        let t = client()?
+        defer t.shutdown()
+        let id = joined(mut t, mut s, 9000)?
+        std.sim.Env.set_net_faults(std.sim.NetFaults {
+            short_io: true, eagain_one_in: 3, base_delay_ns: 1000, max_jitter_ns: 1000000
+        })
+        // The server is another WebSocket that takes the client's frames without their masks.
+        let sent: Vec<u8> = []
+        let parts: u64 = 0
+        while sent.len() < 200000 {
+            let len = (std.crypto.sha1("$seed/$parts")[0].to_u64() + 1) * (if parts % 5 == 0 { 300 } else { 3 })
+            let part: Vec<u8> = []
+            for i in 0..len { part.push((i * 7 + parts).to_u8()) }
+            if t.send(id, part)? {
+                sent.push_bytes(part)
+                parts += 1
+            }
+            assert run(mut t, 1000000)?.len() <= 1
+        }
+        let rounds: u64 = 0
+        while !frames_equal(s.inbox.view_of(), sent) && rounds < 10000 {
+            run(mut t, 1000000)?
+            s.read()
+            rounds += 1
+        }
+        assert frames_equal(s.inbox.view_of(), sent)
+        // Back, in frames that are cut anywhere.
+        let back = std.bytes.Bytes.new()
+        for at in 0..200u64 {
+            back.push_bytes([if at == 0 { 2 } else if at == 199 { 0x80 } else { 0 }, 126, 3, 232])
+            back.push_bytes(sent.view_of()[at * 1000..at * 1000 + 1000])
+            if at == 100 { back.push_bytes(b"\x89\x00") }
+        }
+        let got: Vec<u8> = []
+        let from: u64 = 0
+        while got.len() < 200000 && rounds < 100000 {
+            if s.fd is .Some(fd) && from < back.len() { from += std.sys.Net.send_from(fd, back, from) ?? 0 }
+            for event in run(mut t, 100000)? {
+                match event {
+                    .Data { bytes, .. } => got.push_bytes(bytes)
+                    _ => assert event is .Drained { .. }
+                }
+            }
+            rounds += 1
+        }
+        assert std.bytes.eq(got, sent.view_of()[0..200000])
+    }
+}
+
+/// Whether masked binary frames carry exactly this payload.
+priv fn frames_equal(frames: [u8], payload: [u8]) -> bool {
+    let at: u64 = 0
+    let done: u64 = 0
+    while at + 8 <= frames.len() {
+        let len = (frames[at + 1] & 127).to_u64()
+        let head: u64 = 2
+        if len == 126 {
+            len = frames[at + 2].to_u64() << 8 | frames[at + 3].to_u64()
+            head = 4
+        } else if len == 127 {
+            len = 0
+            for i in 2..10 { len = len << 8 | frames[at + i].to_u64() }
+            head = 10
+        }
+        let body = at + head + 4
+        if body + len > frames.len() || done + len > payload.len() { return false }
+        for i in 0..len {
+            if frames[body + i] ^ frames[at + head + (i & 3)] != payload[done + i] { return false }
+        }
+        done += len
+        at = body + len
+    }
+    at == frames.len() && done == payload.len()
+}
+
+/// The key and the certificate of an authority, both made here.
+priv const CA_KEY: [u8; 32] = [1; 32]
+priv const LEAF_KEY: [u8; 32] = [2; 32]
+priv const YEAR_2026: i64 = 1_767_225_600
+
+/// A certificate is good from the start of 2026 for this many days.
+priv fn validity(days: i64) -> tls.CertValidity {
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: YEAR_2026 * 1_000_000_000 }
+        not_after: std.time.Timestamp { ns: (YEAR_2026 + days * 86400) * 1_000_000_000 }
+    }
+}
+
+priv fn authority() -> Vec<u8> fails { tls.CertWriteError } {
+    tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Test CA", key: CA_KEY, serial: [3; 16], validity: validity(3650)
+    })?
+}
+
+/// Lets a client talk to a TLS server with a certificate for `seed.example` until something happens.
+priv fn meet(roots: Vec<Vec<u8>>, host: str, days: i64) -> Vec<Event>
+    needs { Services, std.sys.DnsTable, std.sim.ClockCtrl }
+    fails {
+        std.sys.IoError, tls.CertWriteError, tls.CertRejected, tls.ServerConfigError, tls.Error, NotFound
+    }
+{
+    std.sim.ClockCtrl.set_wall_base((YEAR_2026 + 100 * 86400) * 1_000_000_000)
+    let ca = authority()?
+    let leaf = tls.cert_leaf_p256("seed.example", validity(days), ca, CA_KEY, LEAF_KEY, [4; 16])?
+    let key = tls.ServerKey.p256(LEAF_KEY)?
+    let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
+    identities.push_linear(tls.ServerIdentity { chain: [leaf], key, names: ["seed.example"] })
+    let tls_server = tls.TlsServer.from_config(tls.ServerConfig { identities, fallback: .Some(0) })?
+    defer tls_server.close()
+    std.sys.DnsTable.set(host, ["127.0.0.1"])
+    let s = server(443)?
+    defer s.stop()
+    let store = tls.TrustStore.new()
+    for der in roots { store.insert_der(der)? }
+    let t = Transport.open(move store)?
+    defer t.shutdown()
+    let id = t.dial(Address { host: host.clone(), port: 443, secure: true })
+    run(mut t, 1)?
+    s.accept()?
+    let handshake: Vec<tls.ServerHandshake> = Vec.new_linear()
+    let session: Vec<tls.Session> = Vec.new_linear()
+    defer {
+        Vec.drain_with(move handshake) { move hs => { let _ = hs.abort() } }
+        Vec.drain_with(move session) { move s => s.abort() }
+    }
+    handshake.push_linear(tls_server.handshake([5; 32]))
+    let plain = std.bytes.Bytes.new()
+    let all: Vec<Event> = []
+    for _ in 0..20 {
+        for event in run(mut t, 1000)? {
+            if event is .Opened { .. } { assert t.send(id, "hello")? }
+            if event is .Data { .. } { t.close(id)? }
+            all.push(event.clone())
+        }
+        if !s.read() { break }
+        let out = std.bytes.Bytes.new()
+        if session.is_empty() {
+            match move handshake.pop_linear()?.step(mut s.inbox, mut out)? {
+                .NeedMore { hs } => handshake.push_linear(move hs)
+                .Established { session: made, peer: _ } => session.push_linear(move made)
+            }
+        }
+        while !session.is_empty() && session[0].open(mut s.inbox, mut plain, mut out)? is .Data | .Handled {}
+        if !plain.is_empty() {
+            // First comes the request to upgrade, and then a frame.
+            let answer = if plain.byte(0) == 'G' { albatross_light.testkit.agreement(plain) } else { "\x02\x05world" }
+            plain.clear()
+            out.reserve(tls.sealed_len(answer.len()))
+            assert session[0].seal(answer, mut out).is_ok()
+        }
+        s.write(out.view_of())?
+    }
+    all
+}
+
+test "a WebSocket inside of TLS" {
+    provide { Network } {
+        let events = meet([authority()?], "seed.example", 365)?
+        assert events == [.Opened { id: 1 }, .Data { id: 1, bytes: b"world" }, .Closed { id: 1, why: .Local }]
+    }
+}
+
+/// All that happens if the certificate isn't accepted.
+priv fn refused(fault: tls.CertError) -> Vec<Event> {
+    [.Closed { id: 1, why: .Tls { error: .Cert { fault, depth: 0 } } }]
+}
+
+test "certificates that prove nothing" {
+    provide { Network } {
+        assert meet([], "seed.example", 365)? == refused(.UnknownIssuer)
+        assert meet([authority()?], "other.example", 365)? == refused(.NameMismatch)
+        assert meet([authority()?], "seed.example", 90)? == refused(.Expired)
+    }
+}

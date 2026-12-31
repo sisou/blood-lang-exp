@@ -1,0 +1,14 @@
+namespace albatross_light.block
+
+test "fork proofs put the lower hash first" {
+    provide { std.sys.SystemFs } {
+        let .Micro(a) = sample_block(1)? else { fail std.NotFound {} }
+        let .Micro(b) = sample_block(2)? else { fail std.NotFound {} }
+        let one = ForkProof.new([3; 20], a.header().to_owned(), [1; 64], b.header().to_owned(), [2; 64])
+        let other = ForkProof.new([3; 20], b.header().to_owned(), [2; 64], a.header().to_owned(), [1; 64])
+        assert one.encode() == other.encode()
+        assert std.bytes.cmp(one.header1_hash().bytes, one.header2_hash().bytes) == .Less
+        assert one.header1_hash() == a.hash() || one.header1_hash() == b.hash()
+        assert one.header1_hash() == other.header1_hash() && one.header2_hash() == other.header2_hash()
+    }
+}

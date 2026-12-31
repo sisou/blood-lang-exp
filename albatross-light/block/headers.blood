@@ -1,0 +1,210 @@
+/// Block headers: what they say, their encoding and their hashes.
+/// See `primitives/block/src/{micro,macro}_block.rs`.
+namespace albatross_light.block
+
+/// The header of a micro block or skip block.
+pub struct MicroHeader {
+    pub network: NetworkId
+    pub version: u16
+    pub block_number: u32
+    /// Unix time in milliseconds.
+    pub timestamp: u64
+    pub parent_hash: BlockHash
+    pub seed: [u8; 96]
+    pub extra_data: Vec<u8>
+    pub state_root: [u8; 32]
+    pub body_root: [u8; 32]
+    pub diff_root: [u8; 32]
+    pub history_root: [u8; 32]
+}
+
+/// The header of a macro block: a checkpoint block, or an election block if it ends an epoch.
+pub struct MacroHeader {
+    pub network: NetworkId
+    pub version: u16
+    pub block_number: u32
+    /// The Tendermint round in which the block was proposed.
+    pub round: u32
+    /// Unix time in milliseconds.
+    pub timestamp: u64
+    pub parent_hash: BlockHash
+    /// The hash of the election block before this block.
+    pub parent_election_hash: BlockHash
+    /// Hashes of earlier election blocks. Light clients don't check them.
+    pub interlink: Option<Vec<BlockHash>>
+    pub seed: [u8; 96]
+    pub extra_data: Vec<u8>
+    pub state_root: [u8; 32]
+    pub body_root: [u8; 32]
+    pub diff_root: [u8; 32]
+    pub history_root: [u8; 32]
+    /// The validators of the next epoch, in election blocks only.
+    pub validators: Option<Validators>
+    /// The slots that may not propose blocks in the next batch.
+    pub next_batch_initial_punished_set: BitSet
+}
+
+/// The validators of the next epoch, if this is the header of an election block.
+pub fn MacroHeader.elected(h: MacroHeader) -> Option<view Validators> {
+    match h.validators { .Some(set) => .Some(set), .None => .None }
+}
+
+priv fn read_block_hash(mut r: std.bytes.Reader) -> BlockHash fails { DecodeError } {
+    BlockHash { bytes: read_hash(mut r)? }
+}
+
+priv fn read_seed(mut r: std.bytes.Reader) -> [u8; 96] fails { DecodeError } {
+    let seed: [u8; 96] = [0; 96]
+    read_bytes(mut r, mut seed)?
+    seed
+}
+
+priv fn read_extra_data(mut r: std.bytes.Reader) -> Vec<u8> fails { DecodeError } {
+    let len = read_u64(mut r)?
+    let .Some(bytes) = r.take(len) else { fail .UnexpectedEnd }
+    bytes.to_vec()
+}
+
+priv fn read_interlink(mut r: std.bytes.Reader) -> Vec<BlockHash> fails { DecodeError } {
+    let len = read_u64(mut r)?
+    let hashes = claimed_vec<BlockHash>(r, len, 32)
+    for _ in 0..len { hashes.push(read_block_hash(mut r)?) }
+    hashes
+}
+
+priv fn push_interlink(mut out: Vec<u8>, hashes: Vec<BlockHash>) {
+    push_varint(mut out, hashes.len())
+    for hash in hashes { out.push_bytes(hash.bytes) }
+}
+
+priv fn read_micro_header(mut r: std.bytes.Reader) -> MicroHeader fails { DecodeError } {
+    // Fields are read in the order in which they are written here.
+    MicroHeader {
+        network: read_network(mut r)?
+        version: read_u16(mut r)?
+        block_number: read_u32(mut r)?
+        timestamp: read_u64(mut r)?
+        parent_hash: read_block_hash(mut r)?
+        seed: read_seed(mut r)?
+        extra_data: read_extra_data(mut r)?
+        state_root: read_hash(mut r)?
+        body_root: read_hash(mut r)?
+        diff_root: read_hash(mut r)?
+        history_root: read_hash(mut r)?
+    }
+}
+
+priv fn push_micro_header(mut out: Vec<u8>, h: MicroHeader) {
+    out.push(h.network.to_u8())
+    push_varint(mut out, h.version.to_u64())
+    push_varint(mut out, h.block_number.to_u64())
+    push_varint(mut out, h.timestamp)
+    out.push_bytes(h.parent_hash.bytes)
+    out.push_bytes(h.seed)
+    push_byte_vec(mut out, h.extra_data)
+    out.push_bytes(h.state_root)
+    out.push_bytes(h.body_root)
+    out.push_bytes(h.diff_root)
+    out.push_bytes(h.history_root)
+}
+
+/// The hash that names the block: the Blake2b hash of the encoded header.
+pub fn MicroHeader.hash(h: MicroHeader) -> BlockHash {
+    let out = Vec.with_capacity<u8>(320)
+    push_micro_header(mut out, h)
+    BlockHash { bytes: blake2b_256(out) }
+}
+
+priv fn read_macro_header(mut r: std.bytes.Reader) -> MacroHeader fails { DecodeError } {
+    // Fields are read in the order in which they are written here.
+    MacroHeader {
+        network: read_network(mut r)?
+        version: read_u16(mut r)?
+        block_number: read_u32(mut r)?
+        round: read_u32(mut r)?
+        timestamp: read_u64(mut r)?
+        parent_hash: read_block_hash(mut r)?
+        parent_election_hash: read_block_hash(mut r)?
+        interlink: if read_option(mut r)? { .Some(read_interlink(mut r)?) } else { .None }
+        seed: read_seed(mut r)?
+        extra_data: read_extra_data(mut r)?
+        state_root: read_hash(mut r)?
+        body_root: read_hash(mut r)?
+        diff_root: read_hash(mut r)?
+        history_root: read_hash(mut r)?
+        validators: if read_option(mut r)? { .Some(read_validators(mut r)?) } else { .None }
+        next_batch_initial_punished_set: read_bit_set(mut r)?
+    }
+}
+
+priv fn push_macro_header(mut out: Vec<u8>, h: MacroHeader) {
+    out.push(h.network.to_u8())
+    push_varint(mut out, h.version.to_u64())
+    push_varint(mut out, h.block_number.to_u64())
+    push_varint(mut out, h.round.to_u64())
+    push_varint(mut out, h.timestamp)
+    out.push_bytes(h.parent_hash.bytes)
+    out.push_bytes(h.parent_election_hash.bytes)
+    push_option(mut out, h.interlink, push_interlink)
+    out.push_bytes(h.seed)
+    push_byte_vec(mut out, h.extra_data)
+    out.push_bytes(h.state_root)
+    out.push_bytes(h.body_root)
+    out.push_bytes(h.diff_root)
+    out.push_bytes(h.history_root)
+    push_option(mut out, h.validators, push_validators)
+    push_bit_set(mut out, h.next_batch_initial_punished_set)
+}
+
+/// The Blake2s hash of the validators, the punished set and the body root.
+/// = `MacroHeader::payload_commitment_root`
+priv fn payload_root(h: MacroHeader) -> [u8; 32] {
+    let state = std.crypto.Blake2s.new()
+    if h.validators is .Some(set) {
+        state.update(if h.version >= VERSION_2 { commitment(set) } else { voting_keys_root(set) })
+    } else {
+        state.update([0u8])
+    }
+    // The set as it was sent: trailing zero limbs count.
+    let punished: Vec<u8> = []
+    push_bit_set(mut punished, h.next_batch_initial_punished_set)
+    state.update(std.crypto.blake2s_256(punished))
+    state.update(h.body_root)
+    state.finish()
+}
+
+/// Hashes the header. `digest` is the hash function to use, except for the validators, the punished
+/// set and the body, which always go through Blake2s. = `SerializeContent for MacroHeader`
+priv fn hash_macro_header(h: MacroHeader, digest: [u8] -> [u8; 32]) -> [u8; 32] {
+    let interlink: Vec<u8> = []
+    push_option(mut interlink, h.interlink, push_interlink)
+    let extra_data: Vec<u8> = []
+    push_byte_vec(mut extra_data, h.extra_data)
+
+    let out = Vec.with_capacity<u8>(384)
+    out.push(h.network.to_u8())
+    out.push_u16_be(h.version)
+    out.push_u32_be(h.block_number)
+    out.push_u32_be(h.round)
+    out.push_u64_be(h.timestamp)
+    out.push_bytes(h.parent_hash.bytes)
+    out.push_bytes(h.parent_election_hash.bytes)
+    out.push_bytes(digest(interlink))
+    out.push_bytes(h.seed)
+    out.push_bytes(digest(extra_data))
+    out.push_bytes(h.state_root)
+    out.push_bytes(payload_root(h))
+    out.push_bytes(h.history_root)
+    if h.version >= VERSION_2 { out.push_bytes(h.diff_root) }
+    digest(out)
+}
+
+/// The hash that names the block.
+pub fn MacroHeader.hash(h: MacroHeader) -> BlockHash {
+    BlockHash { bytes: hash_macro_header(h) { data => blake2b_256(data) } }
+}
+
+/// The Blake2s hash of the header, which is what validators sign.
+pub fn MacroHeader.hash_blake2s(h: MacroHeader) -> [u8; 32] {
+    hash_macro_header(h) { data => std.crypto.blake2s_256(data) }
+}

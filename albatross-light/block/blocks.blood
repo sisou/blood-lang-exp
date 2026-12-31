@@ -1,0 +1,215 @@
+/// Whole blocks. See `primitives/block/src/{block,micro_block,macro_block}.rs`.
+namespace albatross_light.block
+
+/// A micro block without its body, or a skip block. The header can't be changed, so the hash that is
+/// kept with it can't go stale.
+pub struct MicroBlock {
+    priv header: MicroHeader
+    priv hash: BlockHash
+    pub justification: Option<MicroJustification>
+}
+
+/// A block with this header.
+pub fn MicroBlock.new(move header: MicroHeader, move justification: Option<MicroJustification>) -> MicroBlock {
+    let hash = header.hash()
+    MicroBlock { header, hash, justification }
+}
+
+/// The block's header.
+pub fn MicroBlock.header(b: MicroBlock) -> view MicroHeader { b.header }
+
+/// The hash that names the block.
+pub fn MicroBlock.hash(b: MicroBlock) -> BlockHash { b.hash }
+
+/// Whether the validators agreed to skip the proposer.
+pub fn MicroBlock.is_skip(b: MicroBlock) -> bool { b.justification is .Some(.Skip(_)) }
+
+/// A checkpoint or election block. The header can't be changed, so the hash that is kept with it
+/// can't go stale.
+pub struct MacroBlock {
+    priv header: MacroHeader
+    priv hash: BlockHash
+    pub body: Option<MacroBody>
+    pub justification: Option<TendermintProof>
+}
+
+/// A block with this header.
+pub fn MacroBlock.new(
+    move header: MacroHeader, move body: Option<MacroBody>, move justification: Option<TendermintProof>,
+) -> MacroBlock {
+    let hash = header.hash()
+    MacroBlock { header, hash, body, justification }
+}
+
+/// The block's header.
+pub fn MacroBlock.header(b: MacroBlock) -> view MacroHeader { b.header }
+
+/// The hash that names the block.
+pub fn MacroBlock.hash(b: MacroBlock) -> BlockHash { b.hash }
+
+/// Whether the block's number is that of an election block.
+pub fn MacroBlock.is_election(b: MacroBlock, policy: Policy) -> bool {
+    policy.is_election_block_at(b.header.block_number)
+}
+
+/// A block of either kind.
+pub enum Block { Macro(MacroBlock), Micro(MicroBlock) }
+
+/// The hash that names the block.
+pub fn Block.hash(b: Block) -> BlockHash {
+    match b { .Macro(m) => m.hash, .Micro(m) => m.hash }
+}
+
+/// The network the block says it is from.
+pub fn Block.network(b: Block) -> NetworkId {
+    match b { .Macro(m) => m.header.network, .Micro(m) => m.header.network }
+}
+
+/// The version of the protocol by which the block was made.
+pub fn Block.version(b: Block) -> u16 {
+    match b { .Macro(m) => m.header.version, .Micro(m) => m.header.version }
+}
+
+/// The block's height in the chain.
+pub fn Block.block_number(b: Block) -> u32 {
+    match b { .Macro(m) => m.header.block_number, .Micro(m) => m.header.block_number }
+}
+
+/// Unix time in milliseconds.
+pub fn Block.timestamp(b: Block) -> u64 {
+    match b { .Macro(m) => m.header.timestamp, .Micro(m) => m.header.timestamp }
+}
+
+/// The hash of the block before this one.
+pub fn Block.parent_hash(b: Block) -> BlockHash {
+    match b { .Macro(m) => m.header.parent_hash, .Micro(m) => m.header.parent_hash }
+}
+
+/// The hash of the root of all accounts and stakes as they are after the block. See `albatross_light.trie`.
+pub fn Block.state_root(b: Block) -> [u8; 32] {
+    match b { .Macro(m) => m.header.state_root, .Micro(m) => m.header.state_root }
+}
+
+/// The root of what has happened in the block's epoch until then, including the block itself. See
+/// `albatross_light.history`.
+pub fn Block.history_root(b: Block) -> [u8; 32] {
+    match b { .Macro(m) => m.header.history_root, .Micro(m) => m.header.history_root }
+}
+
+/// The seed that the next block's proposer is drawn from.
+pub fn Block.seed(b: Block) -> [u8; 96] {
+    match b { .Macro(m) => m.header.seed, .Micro(m) => m.header.seed }
+}
+
+/// Whether this is a checkpoint or election block.
+pub fn Block.is_macro(b: Block) -> bool { b is .Macro(_) }
+
+/// The checkpoint or election block, if this is one.
+pub fn Block.as_macro(b: Block) -> Option<view MacroBlock> {
+    match b { .Macro(m) => .Some(m), .Micro(_) => .None }
+}
+
+/// Whether this is an election block.
+pub fn Block.is_election(b: Block, policy: Policy) -> bool {
+    match b { .Macro(m) => m.is_election(policy), .Micro(_) => false }
+}
+
+/// Whether this is a skip block.
+pub fn Block.is_skip(b: Block) -> bool {
+    match b { .Macro(_) => false, .Micro(m) => m.is_skip() }
+}
+
+/// The offset for `compute_slot_number` that gives this block's proposer.
+pub fn Block.vrf_offset(b: Block) -> u32 {
+    match b { .Macro(m) => m.header.round, .Micro(m) => m.header.block_number }
+}
+
+/// Reads a micro block up to the place of its body, and whether there is one. If so, it follows in `r`. The byte that
+/// tells the kind of block has to be read already.
+pub fn read_micro_block_start(mut r: std.bytes.Reader) -> (MicroBlock, bool) fails { DecodeError } {
+    let header = read_micro_header(mut r)?
+    let justification: Option<MicroJustification> =
+        if read_option(mut r)? { .Some(read_micro_justification(mut r)?) } else { .None }
+    let has_body = read_option(mut r)?
+    (MicroBlock.new(header, justification), has_body)
+}
+
+priv fn read_micro_block(mut r: std.bytes.Reader) -> MicroBlock fails { DecodeError } {
+    let (block, has_body) = read_micro_block_start(mut r)?
+    if has_body { fail .MicroBody }
+    block
+}
+
+/// Reads a macro block without the byte that tells the kind of block, as it is where there can only be macro blocks.
+pub fn read_macro_block(mut r: std.bytes.Reader) -> MacroBlock fails { DecodeError } {
+    let header = read_macro_header(mut r)?
+    let body: Option<MacroBody> = if read_option(mut r)? { .Some(read_macro_body(mut r)?) } else { .None }
+    let justification: Option<TendermintProof> =
+        if read_option(mut r)? { .Some(read_tendermint_proof(mut r)?) } else { .None }
+    MacroBlock.new(header, body, justification)
+}
+
+/// Reads the block at the start of `bytes` and tells how many bytes it took. Upstream's network
+/// layer reads gossiped blocks like this and ignores the rest. = `Block::deserialize_take`
+pub fn Block.decode_prefix(bytes: [u8]) -> (Block, u64) fails { DecodeError } {
+    let r = std.bytes.Reader.new(bytes)
+    let block: Block = match read_variant(mut r, 2)? {
+        0 => .Macro(read_macro_block(mut r)?),
+        _ => .Micro(read_micro_block(mut r)?),
+    }
+    (block, r.pos())
+}
+
+/// Reads a block that takes up all of `bytes`. = `Block::deserialize_all`
+pub fn Block.decode(bytes: [u8]) -> Block fails { DecodeError } {
+    let (block, used) = Block.decode_prefix(bytes)?
+    if used != bytes.len() { fail .TrailingBytes }
+    block
+}
+
+/// Reads the header of a new block as nodes announce it: with the justification that belongs to it, and
+/// without anything that tells of a body. Ignores bytes after it, like upstream's network layer.
+/// = `BlockHeaderMessage` in `consensus/src/messages/mod.rs`
+pub fn Block.decode_announcement(bytes: [u8]) -> Block fails { DecodeError } {
+    let r = std.bytes.Reader.new(bytes)
+    match read_variant(mut r, 2)? {
+        0 => {
+            let header = read_macro_header(mut r)?
+            let proof = read_tendermint_proof(mut r)?
+            .Macro(MacroBlock.new(header, .None, .Some(proof)))
+        }
+        _ => {
+            let header = read_micro_header(mut r)?
+            let justification = read_micro_justification(mut r)?
+            .Micro(MicroBlock.new(header, .Some(justification)))
+        }
+    }
+}
+
+/// Reads a block from Base64 text, which may be broken into lines. `None` if it does not hold one.
+pub fn Block.from_base64(text: str) -> Option<Block> {
+    let .Ok(bytes) = try std.enc.base64_decode_vec(text.replace("\n", ""), .Standard) else { return .None }
+    let .Ok(block) = try Block.decode(bytes) else { return .None }
+    .Some(block)
+}
+
+/// The block's bytes on the wire. = `Block::serialize_to_vec`
+pub fn Block.encode(b: Block) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(512)
+    match b {
+        .Macro(m) => {
+            out.push(0)
+            push_macro_header(mut out, m.header)
+            push_option(mut out, m.body, push_macro_body)
+            push_option(mut out, m.justification, push_tendermint_proof)
+        }
+        .Micro(m) => {
+            out.push(1)
+            push_micro_header(mut out, m.header)
+            push_option(mut out, m.justification, push_micro_justification)
+            // There is no body.
+            out.push(0)
+        }
+    }
+    out
+}

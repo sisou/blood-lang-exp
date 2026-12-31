@@ -1,0 +1,198 @@
+/// The command `sync`.
+namespace albatross_light.cli
+
+/// The arguments of `sync`.
+@derive(cli.Command)
+priv struct Follow {
+    @cli.Command(positional: true, default: "mainnet", help: "The network")
+    network: Network
+    reach: Reach
+    @cli.Command(help: "Stop as soon as the client is up to date")
+    once: bool
+    @cli.Command(help: "Show only blocks that are final")
+    quiet: bool
+}
+
+/// Follows the chain of a network until the user ends it. Returns the exit status.
+priv fn follow(plan: Follow) -> u8
+    needs { System }
+    fails { std.sys.IoError }
+{
+    let start = prepare(plan.network, plan.reach) catch {
+        Unusable { reason } => {
+            complain(reason)
+            return 1
+        }
+    }
+    let first = start.found ?? start.trusted
+    let nodes = counted(start.nodes.len(), "known node")
+    say("${network_id(plan.network).name()} from block ${first.block_number}, $nodes")?
+    let session = open_session(move start)?
+    let status = watch(mut session, plan) catch {
+        std.sys.IoError { kind, .. } => {
+            complain("cannot go on: ${kind.message()}")
+            1
+        }
+    }
+    close_session(move session, status)
+}
+
+/// Tells what the client does until it's time to stop. Returns the exit status.
+priv fn watch(mut s: Session, plan: Follow) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, albatross_light.transport.Services }
+    fails { std.sys.IoError }
+{
+    let log = Log { quiet: plan.quiet, from: s.start.block_number }
+    let news: Vec<albatross_light.client.News> = []
+    loop {
+        s.client.poll(mut news, .None)?
+        // Whether the nodes don't have the block that the client has started from.
+        let is_lost = false
+        for item in news {
+            match item {
+                .Interrupted(_) => {
+                    write_down(mut s.saved, s.client.chain(), false, std.u64.MAX)
+                    say("stopped at ${head_text(s.client.chain())}")?
+                    return if plan.once { 1 } else { 0 }
+                }
+                .Chain(.CheckpointMismatch(hash)) => {
+                    end_early(mut s, .WrongChain(hash))
+                    return 1
+                }
+                .Doubt(.Start) if s.start != s.trusted => is_lost = true
+                _ => for line in news_lines(mut log, item, s.client.chain()) { say(line)? }
+            }
+        }
+        if is_lost {
+            for line in start_again(mut s) { say(line)? }
+            log.from = s.start.block_number
+        }
+        let now = std.sys.Clock.now()
+        for line in status_lines(mut log, s.client.status(), s.client.chain(), now) { say(line)? }
+        write_down(mut s.saved, s.client.chain(), !(log.last is .Connecting | .Syncing), now)
+        if plan.once && log.last == .Synced { return 0 }
+    }
+}
+
+/// Keeps what the next run needs. If that fails, it isn't tried again.
+priv fn write_down(mut saved: Vec<Saved>, chain: albatross_light.chain.Blockchain, has_caught_up: bool, now: u64)
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    if saved.is_empty() { return }
+    keep(mut saved[0], chain, has_caught_up, now) catch {
+        std.sys.IoError { kind, .. } => {
+            complain("the next run will start from an earlier block: ${saved[0].path}: ${kind.message()}")
+            saved.clear()
+        }
+    }
+}
+
+/// Writes a line with the time, in UTC.
+priv fn say(line: str) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let time = std.time.format_rfc3339(std.sys.Clock.wall())
+    std.sys.Stdio.write_out("${time[11..19]} $line\n")?
+}
+
+/// Decides what is worth a line.
+priv struct Log {
+    /// Whether to leave out micro blocks.
+    quiet: bool
+    /// The number of the block that the client starts from. It has to fetch it first.
+    from: u32 = 0
+    last: albatross_light.sync.Status = .Connecting
+    /// Whether the client had caught up before.
+    has_followed: bool = false
+    /// When the last line about the progress was written.
+    progress_at: u64 = 0
+    /// The head that it named.
+    progress: u32 = 0
+    /// The last slots, up to `MAX_FORKS`, for which the user was told that there are two blocks: the height and the
+    /// validator's address.
+    forks: Vec<(u32, [u8; 20])> = []
+}
+
+priv const MAX_FORKS: u64 = 100
+
+/// The time between two lines about the progress.
+priv const PROGRESS: u64 = 1_000_000_000
+
+/// Something that happened, in a few words.
+priv fn news_lines(
+    mut log: Log, item: albatross_light.client.News, chain: albatross_light.chain.Blockchain,
+) -> Vec<str> {
+    match item {
+        .Connected { address, nodes, .. } => ["connected to ${address.name()}, ${counted(nodes, "node")}"],
+        .Lost { address, why, nodes } => ["lost ${address.name()}, ${counted(nodes, "node")} left: ${end_text(why)}"],
+        .Unreachable { address, why } => ["no connection to ${address.name()}: ${end_text(why)}"],
+        .Doubt(doubt) => ["warning: ${doubt_text(doubt)}"],
+        .Interrupted(_) | .Found { .. } => [],
+        .Chain(event) => match event {
+            .Fork(proof) => {
+                // There can be any number of blocks, but one line says it all.
+                let slot = (proof.block_number(), proof.validator_address())
+                if log.forks.contains(slot) { return [] }
+                if log.forks.len() == MAX_FORKS { let _ = log.forks.remove(0) ?? return [] }
+                log.forks.push(slot)
+                ["the validator ${address_text(proof.validator_address())} made two blocks for one slot"]
+            }
+            // While the client catches up for the first time, that happened long ago.
+            .ProtocolUpgrade { version, .. } if log.has_followed =>
+                ["the chain uses version $version of the protocol from now on"],
+            .Extended(hash) => block_line(log, chain, hash, ""),
+            .Rebranched { reverted, adopted } => {
+                let .Some(hash) = adopted.get_cloned(adopted.len() - 1) else { return [] }
+                block_line(log, chain, hash, ", replaces ${counted(reverted.len(), "block")}")
+            }
+            _ => [],
+        }
+    }
+}
+
+/// A new head.
+priv fn block_line(
+    log: Log, chain: albatross_light.chain.Blockchain, hash: albatross_light.block.BlockHash, note: str,
+) -> Vec<str> {
+    let .Some(block) = chain.block(hash) else { return [] }
+    // While the client catches up, `status_lines` tells how far it is. But whoever waits for final blocks wants
+    // to see those as well that came a little late.
+    let is_behind = log.last is .Connecting | .Syncing
+    if is_behind && !(log.has_followed && block.is_macro()) { return [] }
+    let number = block.block_number()
+    if block.is_election(chain.policy()) {
+        let epoch = chain.policy().epoch_at(number) + 1
+        return ["block $number ${hash.to_hex()} final, elects the validators of epoch $epoch$note"]
+    }
+    if block.is_macro() { return ["block $number ${hash.to_hex()} final$note"] }
+    if log.quiet { [] } else { ["block $number ${hash.to_hex()}$note"] }
+}
+
+/// What to say if the client's status has changed, or while it catches up.
+priv fn status_lines(
+    mut log: Log, now: albatross_light.sync.Status, chain: albatross_light.chain.Blockchain, time: u64,
+) -> Vec<str> {
+    let number = chain.head().block_number()
+    let changed = now != log.last
+    log.last = now
+    log.has_followed = log.has_followed || !(now is .Connecting | .Syncing)
+    if now is .Syncing | .Connecting {
+        if !changed && (number == log.progress || time - log.progress_at < PROGRESS) { return [] }
+        log.progress = number
+        log.progress_at = time
+        if now is .Connecting { return ["waiting for nodes"] }
+        return [if number < log.from { "catching up" } else { "catching up: ${head_text(chain)}" }]
+    }
+    if !changed { return [] }
+    match now {
+        .Synced => ["synced: ${head_text(chain)}"],
+        // Either the chain stands still, or the clock is wrong.
+        .Stalled => ["the latest block is more than a minute old by the clock of this computer: ${head_text(chain)}"],
+        _ => ["agrees with too few nodes to be sure: ${head_text(chain)}"],
+    }
+}
+
+priv fn head_text(chain: albatross_light.chain.Blockchain) -> str {
+    let number = chain.head().block_number()
+    "block $number in epoch ${chain.policy().epoch_at(number)}"
+}
+
+priv fn counted(count: u64, what: str) -> str { if count == 1 { "1 $what" } else { "$count ${what}s" } }

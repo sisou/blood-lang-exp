@@ -1,0 +1,161 @@
+/// The commands `genesis` and `block`.
+namespace albatross_light.cli
+
+/// Shows the genesis block of a network. Returns the exit status.
+priv fn show_genesis(network: Network) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let id = network_id(network)
+    let .Some(genesis) = albatross_light.block.genesis_block(id) else {
+        complain("${id.name()} has no built-in genesis block")
+        return 1
+    }
+    let header = genesis.header()
+    let page = "genesis block of ${id.name()}\n\n"
+    push_fact(mut page, "number", "${header.block_number}")
+    push_fact(mut page, "hash", genesis.hash().to_hex())
+    push_fact(mut page, "version", "${header.version}")
+    push_fact(mut page, "time", time_text(header.timestamp))
+    let checkpoint = match albatross_light.block.election_checkpoint(id) {
+        .Some(c) => "${c.block_number} ${c.hash.to_hex()}",
+        .None => "none",
+    }
+    push_fact(mut page, "checkpoint", checkpoint)
+    if header.elected() is .Some(validators) {
+        push_fact(mut page, "validators", "${validators.view_of().len()}")
+        push_validators(mut page, validators)
+    }
+    std.sys.Stdio.write_out(page)?
+    0
+}
+
+/// Shows the block in a file. Returns the exit status, which says whether there is a block, not
+/// whether it passes the checks.
+priv fn show_block(file: cli.RawOperand) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let block = try { read_block(read_input(file)?)? } catch {
+        Unusable { reason } => {
+            complain("${title(file)}: $reason")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out(block_page(block, albatross_light.chain.latest_timestamp()))?
+    0
+}
+
+/// Reads a block from its bytes or from hex digits, with spaces and line breaks anywhere.
+priv fn read_block(input: [u8]) -> albatross_light.block.Block fails { Unusable } {
+    if input.is_empty() { fail Unusable { reason: "not a block: it is empty" } }
+    // The first byte of a block tells its kind, 0 or 1. No text starts like that.
+    let bytes = if input[0] <= 1 { input.to_vec() } else { hex_digits(input)? }
+    albatross_light.block.Block.decode(bytes) catch { e => fail Unusable { reason: "not a block: ${describe(e)}" } }
+}
+
+priv fn hex_digits(text: [u8]) -> Vec<u8> fails { Unusable } {
+    let digits = [byte for byte in text if !std.text.is_ascii_space(byte)]
+    std.enc.hex_decode_vec(std.text.from_utf8_lossy(digits)) catch {
+        _ => fail Unusable { reason: "not a block: it is neither the bytes of one nor whole bytes in hex" }
+    }
+}
+
+priv fn describe(e: albatross_light.block.DecodeError) -> str {
+    match e {
+        .UnexpectedEnd => "it stops in the middle of a value",
+        .BadVarint => "it has a number that is too large or takes too many bytes",
+        .BadOption => "it has an optional value that is neither there nor left out",
+        .BadVariant => "it has a kind of block or justification that does not exist",
+        .UnknownNetwork => "it is from an unknown network",
+        .BadCoin => "it has a reward larger than any amount of NIM can be",
+        .TooManySlots => "its validators have more than ${albatross_light.block.SLOTS} slots",
+        .BadFlags => "it has a transaction with unknown flags",
+        .DataTooLong => "it has a transaction with too much data",
+        .BadSignature => "it has a transaction with a key or signature that can't be one",
+        .BadText => "it has a text that is not UTF-8",
+        .TooMany => "it has a list that is too long",
+        .TrailingBytes => "it goes on after the end of the block",
+        .MicroBody => "it is a micro block with a body, and only those without one are read here",
+        .WrongAddress => "it belongs to another address",
+    }
+}
+
+/// Everything about a block that is not a signature or a key. `latest_timestamp` is the latest time
+/// that it may have now.
+priv fn block_page(block: albatross_light.block.Block, latest_timestamp: u64) -> str {
+    let network = block.network()
+    let policy = albatross_light.block.Policy.for_network(network)
+    let number = block.block_number()
+    let page = "${kind_of(block, policy)} of ${network.name()}\n\n"
+    push_fact(mut page, "number", "$number (epoch ${policy.epoch_at(number)}, batch ${policy.batch_at(number)})")
+    push_fact(mut page, "hash", block.hash().to_hex())
+    push_fact(mut page, "version", "${block.version()}")
+    push_fact(mut page, "time", time_text(block.timestamp()))
+    push_fact(mut page, "parent", block.parent_hash().to_hex())
+    match block {
+        .Macro(m) => push_macro_facts(mut page, m),
+        .Micro(m) => push_micro_facts(mut page, m),
+    }
+    let checks = match try block.verify(network, policy, latest_timestamp) {
+        .Ok(_) => "passed, but signatures need the chain",
+        .Err(e) => "failed: ${e.name()}",
+    }
+    push_fact(mut page, "checks", checks)
+    if block is .Macro(m) && m.header().elected() is .Some(validators) { push_validators(mut page, validators) }
+    page
+}
+
+priv fn kind_of(block: albatross_light.block.Block, policy: albatross_light.block.Policy) -> str {
+    if block.is_skip() { return "skip block" }
+    if !block.is_macro() { return "micro block" }
+    if block.is_election(policy) { "election block" } else { "checkpoint block" }
+}
+
+priv fn push_micro_facts(mut page: str, block: albatross_light.block.MicroBlock) {
+    let h = block.header()
+    push_contents(mut page, h.seed, h.extra_data, [h.state_root, h.body_root, h.diff_root, h.history_root])
+    let justification = match block.justification {
+        .None => "none",
+        .Some(.Micro(_)) => "signature of the proposer",
+        .Some(.Skip(sig)) => "${signers(sig)} to skip the proposer",
+    }
+    push_fact(mut page, "justification", justification)
+}
+
+priv fn push_macro_facts(mut page: str, block: albatross_light.block.MacroBlock) {
+    let h = block.header()
+    push_fact(mut page, "parent election", h.parent_election_hash.to_hex())
+    push_fact(mut page, "interlink hashes", if h.interlink is .Some(hashes) { "${hashes.len()}" } else { "none" })
+    push_fact(mut page, "round", "${h.round}")
+    push_contents(mut page, h.seed, h.extra_data, [h.state_root, h.body_root, h.diff_root, h.history_root])
+    push_fact(mut page, "punished slots", count_slots(h.next_batch_initial_punished_set))
+    push_fact(mut page, "validators", if h.elected() is .Some(set) { "${set.view_of().len()}" } else { "none" })
+    push_fact(mut page, "rewards", if block.body is .Some(body) { "${body.transactions.len()}" } else { "no body" })
+    let justification = match block.justification {
+        .None => "none",
+        .Some(proof) => "${signers(proof.sig)} in round ${proof.round}",
+    }
+    push_fact(mut page, "justification", justification)
+}
+
+/// What the headers of both kinds have in common after the parent.
+priv fn push_contents(mut page: str, seed: [u8; 96], extra_data: Vec<u8>, roots: [[u8; 32]; 4]) {
+    push_fact(mut page, "seed", std.enc.hex_str(seed[..32]))
+    push_fact(mut page, "", std.enc.hex_str(seed[32..64]))
+    push_fact(mut page, "", std.enc.hex_str(seed[64..]))
+    let extra = match extra_data.len() {
+        0 => "none",
+        len if len <= 32 => std.enc.hex_str(extra_data),
+        len => "$len bytes",
+    }
+    push_fact(mut page, "extra data", extra)
+    let labels = ["state root", "body root", "diff root", "history root"]
+    for i in 0u64..4 { push_fact(mut page, labels[i], std.enc.hex_str(roots[i])) }
+}
+
+priv fn signers(sig: albatross_light.block.MultiSignature) -> str {
+    "signature of ${count_slots(sig.signers)} of ${albatross_light.block.SLOTS} slots"
+}
+
+priv fn count_slots(set: albatross_light.block.BitSet) -> str {
+    // Blocks that fail their checks can have others.
+    if set.slots() is .Some(slots) { "${slots.len()}" } else { "${set.len()} (some do not exist)" }
+}

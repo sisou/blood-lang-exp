@@ -1,0 +1,339 @@
+/// Helpers for tests with made-up chains: blocks that nobody has signed, in any order, with any content.
+///
+/// A `World` has all blocks that were ever made. `block_after` makes one, and `arrive` gives it to the client of a
+/// scene.
+namespace albatross_light.lookup
+
+/// A made-up block.
+priv struct Made {
+    block: albatross_light.block.Block
+    transactions: Vec<albatross_light.transaction.Executed>
+    /// The number of the block that has the payment, and whether it succeeded there. This is this block or one before
+    /// it.
+    paid: Option<(u32, bool)>
+}
+
+priv struct World {
+    policy: albatross_light.block.Policy
+    genesis: albatross_light.block.MacroBlock
+    blocks: Map<albatross_light.block.BlockHash, Made>
+    payment: albatross_light.transaction.TransactionHash
+    /// So many blocks were made. No two are the same.
+    count: u64
+}
+
+/// What is special about a block.
+priv enum Make {
+    /// Nothing. It has a transaction, but not the payment.
+    Plain
+    /// It has no transactions.
+    Empty
+    /// It has the payment.
+    Paying(albatross_light.transaction.Executed)
+    Skip
+}
+
+/// The transfer that all tests here pay with, except for its last block. Its sender has the key [1; 32].
+priv fn transfer_until(value: u64, last: u32) -> albatross_light.transaction.Transfer {
+    albatross_light.transaction.Transfer {
+        sender: albatross_light.account.Address.of_key(std.crypto.ed25519_public([1; 32]))
+        recipient: albatross_light.account.Address { bytes: [0xaa; 20] }
+        value, fee: 0, message: [], network: .UnitAlbatross
+        validity_start: albatross_light.transaction.start_for(last, albatross_light.block.Policy.unit())
+    }
+}
+
+/// A payment that no block after `last` can have.
+priv fn sign_until(last: u32) -> albatross_light.transaction.Signed
+    fails { albatross_light.transaction.BadTransfer }
+{
+    transfer_until(150_000, last).sign([1; 32])?
+}
+
+/// The transaction in a block.
+priv fn executed(signed: albatross_light.transaction.Signed, succeeded: bool) -> albatross_light.transaction.Executed
+    fails { albatross_light.block.DecodeError }
+{
+    let r = std.bytes.Reader.new(signed.bytes)
+    albatross_light.transaction.Executed {
+        succeeded, transaction: albatross_light.transaction.Transaction.decode(mut r)?
+    }
+}
+
+/// A world in which there is nothing but the first block of the unit network, number 200, and a client that knows it.
+priv fn new_world(payment: albatross_light.transaction.TransactionHash) -> (World, Scene) fails { std.NotFound } {
+    let .Some(genesis) = albatross_light.block.genesis_block(.UnitAlbatross) else { fail std.NotFound {} }
+    let .Some(chain) = albatross_light.chain.Blockchain.new(.UnitAlbatross) else { fail std.NotFound {} }
+    let w = World { policy: chain.policy(), genesis: genesis.clone(), blocks: Map.new(), payment, count: 0 }
+    w.blocks.insert(genesis.hash(), Made { block: .Macro(genesis), transactions: [], paid: .None })
+    (w, scene_of(chain))
+}
+
+priv fn made(w: World, hash: albatross_light.block.BlockHash) -> view Made fails { std.NotFound } {
+    let .Some(found) = w.blocks.get_view(hash) else { fail std.NotFound {} }
+    found
+}
+
+/// Makes a block that follows this one, and returns its hash. If its number is that of a macro block, it becomes one.
+priv fn block_after(mut w: World, parent: albatross_light.block.BlockHash, make: Make)
+    -> albatross_light.block.BlockHash fails { std.NotFound }
+{
+    w.count += 1
+    let number = made(w, parent)?.block.block_number() + 1
+    let paid = made(w, parent)?.paid
+    let transactions: Vec<albatross_light.transaction.Executed> = []
+    let block: albatross_light.block.Block = if w.policy.is_macro_block_at(number) {
+        .Macro(macro_after(w, parent, number)?)
+    } else {
+        match make {
+            .Paying(payment) => {
+                transactions.push(payment.clone())
+                paid = .Some((number, payment.succeeded))
+            }
+            _ => {}
+        }
+        .Micro(micro_after(w, parent, number, make))
+    }
+    let hash = block.hash()
+    w.blocks.insert(hash, Made { block, transactions, paid })
+    hash
+}
+
+priv fn micro_after(w: World, parent: albatross_light.block.BlockHash, number: u32, make: Make)
+    -> albatross_light.block.MicroBlock
+{
+    let header = albatross_light.block.MicroHeader {
+        network: .UnitAlbatross, version: 1, block_number: number, timestamp: 1000 * number.to_u64()
+        parent_hash: parent, seed: [0; 96], extra_data: [], state_root: made_up_hash(w.count).bytes
+        diff_root: [0; 32], history_root: [0; 32]
+        body_root: if make is .Empty | .Skip { albatross_light.transaction.EMPTY_BODY_ROOT } else { [7; 32] }
+    }
+    let votes = albatross_light.block.MultiSignature {
+        signature: [0; 95], signers: w.genesis.header().next_batch_initial_punished_set.clone()
+    }
+    albatross_light.block.MicroBlock.new(header, .Some(if make is .Skip { .Skip(votes) } else { .Micro([0; 64]) }))
+}
+
+priv fn macro_after(w: World, parent: albatross_light.block.BlockHash, number: u32) -> albatross_light.block.MacroBlock
+    fails { std.NotFound }
+{
+    let header = w.genesis.header().to_owned()
+    header.block_number = number
+    header.timestamp = 1000 * number.to_u64()
+    header.parent_hash = parent
+    header.state_root = made_up_hash(w.count).bytes
+    // The last election block before it.
+    let at = parent
+    while !made(w, at)?.block.is_election(w.policy) { at = made(w, at)?.block.parent_hash() }
+    header.parent_election_hash = at
+    if !w.policy.is_election_block_at(number) { header.validators = .None }
+    albatross_light.block.MacroBlock.new(header, .None, .None)
+}
+
+/// Makes so many plain blocks after this one, and returns the hash of the last one.
+priv fn blocks_after(mut w: World, start: albatross_light.block.BlockHash, count: u64)
+    -> albatross_light.block.BlockHash fails { std.NotFound }
+{
+    let at = start
+    for _ in 0..count { at = block_after(mut w, at, .Plain)? }
+    at
+}
+
+/// The block with this number on the way back from another one.
+priv fn ancestor(w: World, from: albatross_light.block.BlockHash, number: u32) -> albatross_light.block.BlockHash
+    fails { std.NotFound }
+{
+    let at = from
+    while made(w, at)?.block.block_number() > number { at = made(w, at)?.block.parent_hash() }
+    at
+}
+
+/// Has a block come to the client, without the desk being told.
+priv fn arrive(w: World, mut s: Scene, hash: albatross_light.block.BlockHash)
+    fails { std.NotFound, albatross_light.chain.PushError }
+{
+    let _ = albatross_light.chain.trust(mut s.chain, made(w, hash)?.block.clone())?
+}
+
+/// Has all blocks come that lead to this one from a block that the client has, and lets the desk look after each.
+priv fn arrive_all(w: World, mut s: Scene, hash: albatross_light.block.BlockHash)
+    fails { std.NotFound, albatross_light.chain.PushError }
+{
+    let missing: Vec<albatross_light.block.BlockHash> = []
+    let at = hash
+    while !s.chain.contains(at, true) {
+        missing.push(at)
+        at = made(w, at)?.block.parent_hash()
+    }
+    missing.reverse()
+    for next in missing {
+        arrive(w, mut s, next)?
+        look(mut s)
+    }
+}
+
+/// Has this macro block on the way back from `tip` come without those before it.
+priv fn jump_to(w: World, mut s: Scene, tip: albatross_light.block.BlockHash, number: u32)
+    fails { std.NotFound, albatross_light.chain.PushError }
+{
+    arrive(w, mut s, ancestor(w, tip, number)?)?
+    look(mut s)
+    assert s.chain.head().block_number() == number
+}
+
+/// The end of the client's chain.
+priv fn head_of(s: Scene) -> albatross_light.block.BlockHash { s.chain.head().hash() }
+
+/// What an honest node answers that has all blocks, and `tip` as its last one.
+priv fn honest_answer(
+    w: World, tip: albatross_light.block.BlockHash, what: albatross_light.messages.Request,
+) -> albatross_light.messages.Response fails { std.NotFound } {
+    match what {
+        .Body(hash) => {
+            if !w.blocks.contains(hash) { return .Unknown }
+            body_of(w, hash)?
+        }
+        .MissingBlocks { target, locators } => {
+            let blocks: Vec<albatross_light.block.Block> = []
+            let at = target
+            while !locators.contains(at) {
+                if !w.blocks.contains(at) { return .Unknown }
+                let block = made(w, at)?.block
+                blocks.push(block.clone())
+                if block.is_macro() { break }
+                at = block.parent_hash()
+            }
+            blocks.reverse()
+            .MissingBlocks(blocks)
+        }
+        .Transactions { hashes, block_number: .None } => {
+            let .Some((number, _)) = made(w, tip)?.paid else { return .Unknown }
+            if hashes != [w.payment] { return .Unknown }
+            // The end of its epoch, or the last macro block, or its own block.
+            let height = made(w, tip)?.block.block_number()
+            let election = w.policy.election_block_after(number)
+            let last_macro = w.policy.last_macro_block(height) ?? 0
+            let proving = if election <= height { election } else if number <= last_macro { last_macro } else { number }
+            proof_of(w, ancestor(w, tip, proving)?)?
+        }
+        _ => .Unknown,
+    }
+}
+
+/// The answer with the body of this block.
+priv fn body_of(w: World, hash: albatross_light.block.BlockHash) -> albatross_light.messages.Response
+    fails { std.NotFound }
+{
+    let found = made(w, hash)?
+    .Body {
+        block: found.block.clone()
+        body: albatross_light.transaction.MicroBody { transactions: found.transactions.clone() }
+    }
+}
+
+/// The proof that the payment is in this block or before it. If it isn't, there are no entries.
+priv fn proof_of(w: World, block: albatross_light.block.BlockHash) -> albatross_light.messages.Response
+    fails { std.NotFound }
+{
+    let entries: Vec<albatross_light.history.Entry> = []
+    if made(w, block)?.paid is .Some((number, _)) {
+        for payment in made(w, ancestor(w, block, number)?)?.transactions {
+            entries.push(albatross_light.history.Entry {
+                network: .UnitAlbatross, block_number: number, block_time: 1000 * number.to_u64()
+                what: .Transaction(payment.clone())
+            })
+        }
+    }
+    .Transactions { block: made(w, block)?.block.clone(), entries }
+}
+
+/// Checks what a payment holds: no errands but its own, and no more blocks than it needs.
+priv fn check_payment(s: Scene, question: u64, about: PaymentQuestion) {
+    let errands = [e.number for e in s.desk.courier.errands if e.question == question]
+    let own = [fetch.errand for fetch in about.bodies]
+    if about.headers is .Some(fetch) { own.push(fetch.errand) }
+    if about.proof is .Some(errand) { own.push(errand) }
+    assert own.len() == errands.len() && !own.any({ errand => !errands.contains(errand) })
+    let now = s.desk.courier.now
+    assert about.bodies.count({ fetch => now - fetch.since < GIVE_UP }) <= MAX_BODIES
+    let trail = about.trail
+    assert trail.pages.len() <= trail.last.saturating_sub(trail.floor).to_u64() + MAX_BESIDE
+    assert about.proofs.len() <= MAX_UNDECIDED
+}
+
+/// The open requests about blocks and proofs in words, with the numbers of the blocks.
+priv fn open_requests(w: World, s: Scene) -> str fails { std.NotFound } {
+    let words: Vec<str> = []
+    // Bodies of blocks that follow each other are one entry.
+    let (first, end) = (0u32, 0u32)
+    for asked in s.asked {
+        match asked.what {
+            .Body(hash) => {
+                let number = made(w, hash)?.block.block_number()
+                if number == end { let _ = try words.pop() } else { first = number }
+                end = number + 1
+                words.push(if first == number { "body $number" } else { "bodies $first to $number" })
+            }
+            .MissingBlocks { target, locators } => {
+                assert locators.is_empty()
+                words.push("back from ${made(w, target)?.block.block_number()}")
+            }
+            .Transactions { hashes, block_number: .None } => {
+                assert hashes == [w.payment]
+                words.push("proof")
+            }
+            _ => words.push("something else"),
+        }
+    }
+    std.text.join(words, ", ")
+}
+
+/// Has the oldest request of a peer answered honestly.
+priv fn answer_one(w: World, mut s: Scene, peer: u64) fails { std.NotFound } {
+    let answer = honest_answer(w, head_of(s), asked_of(s, peer)?.what)?
+    reply(mut s, peer, answer)?
+}
+
+/// Has all open requests answered honestly, also those that come from the answers.
+priv fn serve(w: World, mut s: Scene) fails { std.NotFound } { serve_but(w, mut s, 0)? }
+
+/// The same, but nobody answers for the body of the block with this number.
+priv fn serve_but(w: World, mut s: Scene, spared: u32) fails { std.NotFound } {
+    loop {
+        let next: Option<Asked> = .None
+        for asked in s.asked {
+            let is_spared = asked.what is .Body(hash) && made(w, hash)?.block.block_number() == spared
+            if next is .None && !is_spared { next = .Some(asked.clone()) }
+        }
+        let .Some(asked) = next else { return }
+        let answer = honest_answer(w, head_of(s), asked.what)?
+        deliver_mail(mut s, .Answer { peer: asked.peer, request: asked.request, response: answer })
+    }
+}
+
+/// Lets time pass, while all peers answer honestly after half a second.
+priv fn pass_served(w: World, mut s: Scene, time: u64) {
+    let tip = head_of(s)
+    pass_with(mut s, time) { mut s, asked =>
+        if (try honest_answer(w, tip, asked.what)) is .Ok(response) {
+            send_later(mut s, SECOND / 2, .Answer { peer: asked.peer, request: asked.request, response })
+        }
+    }
+}
+
+/// What was told about payments since the last call, in words.
+priv fn told(mut s: Scene) -> str fails { std.NotFound } {
+    let words: Vec<str> = []
+    for finding in take_findings(mut s) {
+        let .Payment(state) = finding else { fail std.NotFound {} }
+        words.push(match state {
+            .Sent(nodes) => "sent to $nodes",
+            .Included { number, succeeded } => "in $number ${if succeeded { "fine" } else { "failed" }}",
+            .Reverted(number) => "no longer in $number",
+            .Final { number, succeeded } => "final in $number ${if succeeded { "fine" } else { "failed" }}",
+            .Expired(last) => "expired after $last",
+            .Unknown { last, missing } => "unknown up to $last because of $missing",
+        })
+    }
+    std.text.join(words, ", ")
+}

@@ -1,0 +1,211 @@
+/// What announcements and answers change.
+namespace albatross_light.sync
+
+/// Upstream's nodes name no more election blocks in one answer, see `consensus/src/messages/handlers.rs`.
+priv const MAX_EPOCHS: u64 = 255
+/// A peer may be so many batches behind.
+priv const LAG: u64 = 2
+/// Further behind it may be for this time, for instance while it syncs itself.
+priv const LAG_TIME: u64 = 600 * SECOND
+/// So many announced blocks of a peer wait for the one before them.
+priv const MAX_NEXT: u64 = 8
+
+/// Takes in a block that peer `i` has announced. If it doesn't connect, its number and hash are kept, and the block
+/// itself only if the one before it is on its way.
+priv fn take_announcement(
+    mut s: Sync, i: u64, move block: albatross_light.block.Block, mut actions: Vec<Action>,
+) {
+    let now = s.now
+    if !s.peers[i].announced.spend(now) { return }
+    let claim = Claim { number: block.block_number(), hash: block.hash() }
+    if claim.number < macro_number(s) { return }
+    if s.chain.contains(claim.hash, true) { return agree(mut s, i, claim.number) }
+    if claim.number == macro_number(s) { return }
+    // Only `step` knows the time, so the timestamp has to wait.
+    if (try block.verify(s.chain.network(), s.chain.policy(), std.u64.MAX)) is .Err(why) {
+        refuse(mut s, s.peers[i].id, why, mut actions)
+        return
+    }
+    let parent = block.parent_hash()
+    // The votes for a macro block are enough to take it without the blocks before it.
+    let connects = s.chain.contains(parent, true) || is_waiting(s, parent)
+        || block.is_macro() && claim.number <= next_election(s)
+    if connects && !is_waiting(s, claim.hash) && s.work.len() < MAX_WORK {
+        s.work.push_back(Batch { from: s.peers[i].id, blocks: [block], announced: true })
+        return
+    }
+    // If the same block waits already, this claim is for the case that the other peer's signatures are bad.
+    s.peers[i].tip = .Some(claim)
+    if connects { return }
+    s.peers[i].agrees = .Some(false)
+    // Without these, a client whose answers take longer than a new block would always be one request behind.
+    let count = s.peers[i].next.len()
+    if count > 0 && !is_asked_for(s, s.peers[i].next[0].parent_hash()) {
+        s.peers[i].next = []
+        count = 0
+    }
+    let fits = if count == 0 { is_asked_for(s, parent) } else { s.peers[i].next[count - 1].hash() == parent }
+    if fits && count < MAX_NEXT { s.peers[i].next.push(block) }
+}
+
+/// Notes that peer `i` has announced a block of the chain with this number.
+priv fn agree(mut s: Sync, i: u64, number: u32) {
+    // It may have said that it has more.
+    if s.peers[i].tip is .Some(tip) && tip.number > number { return }
+    s.peers[i].tip = .None
+    s.peers[i].agrees = .Some(true)
+}
+
+/// Whether the answer to an open request ends with this block.
+priv fn is_asked_for(s: Sync, hash: albatross_light.block.BlockHash) -> bool {
+    s.peers.any { p => p.open.any({ o => o.job is .Fill(claim) && claim.hash == hash }) }
+}
+
+/// Lets the blocks that were announced early follow the one before them, which waits to be pushed now.
+priv fn take_next(mut s: Sync, hash: albatross_light.block.BlockHash) {
+    for i in 0..s.peers.len() {
+        if s.peers[i].next.is_empty() || s.peers[i].next[0].parent_hash() != hash { continue }
+        let blocks = std.mem.take(mut s.peers[i].next)
+        if s.work.len() >= MAX_WORK || is_waiting(s, blocks[blocks.len() - 1].hash()) { continue }
+        blocks.reverse()
+        s.work.push_back(Batch { from: s.peers[i].id, blocks, announced: true })
+    }
+}
+
+/// Whether a block waits to be pushed.
+priv fn is_waiting(s: Sync, hash: albatross_light.block.BlockHash) -> bool {
+    for i in 0..s.work.len() {
+        if s.work.get(i) is .Some(batch) && batch.blocks.any({ b => b.hash() == hash }) { return true }
+    }
+    false
+}
+
+/// Takes in the answer of a peer to a request that was open until now. It may be any kind of response.
+priv fn take_answer(
+    mut s: Sync, peer: u64, job: Job, move response: albatross_light.messages.Response, mut actions: Vec<Action>,
+) {
+    let .Some(i) = place_of(s, peer) else { return }
+    match job {
+        .Head => {
+            let .Head(heads) = response else { return strike(mut s, peer, .EmptyPromise, mut actions) }
+            take_head(mut s, i, heads, mut actions)
+        }
+        .Epochs { first } => take_epochs(mut s, i, first, response, mut actions),
+        .Start(hash) => take_start(mut s, i, hash, response, mut actions),
+        .Election { hash, epoch } => take_election(mut s, i, hash, epoch, response, mut actions),
+        .Fill(claim) => take_fill(mut s, i, claim, response, mut actions),
+    }
+}
+
+/// Notes a request that ended without an answer.
+priv fn take_failure(
+    mut s: Sync, peer: u64, failure: albatross_light.messages.Failure, mut actions: Vec<Action>,
+) {
+    if failure != .RateLimited { return strike(mut s, peer, .Failed(failure), mut actions) }
+    // No fault: the node may count in another way than this client.
+    if place_of(s, peer) is .Some(i) { s.peers[i].rest_until = s.now.saturating_add(REST) }
+}
+
+priv fn take_head(mut s: Sync, i: u64, heads: albatross_light.messages.Heads, mut actions: Vec<Action>) {
+    s.peers[i].tip = .Some(Claim { number: heads.number, hash: heads.head })
+    s.peers[i].agrees = .Some(false)
+    let allowed = LAG * s.chain.policy().blocks_per_batch().to_u64()
+    if heads.number.to_u64() + allowed >= s.chain.head().block_number().to_u64() {
+        s.peers[i].behind_since = .None
+    } else if s.peers[i].behind_since is .Some(since) {
+        if s.now - since >= LAG_TIME { expel(mut s, s.peers[i].id, false, .Behind, mut actions) }
+    } else {
+        s.peers[i].behind_since = .Some(s.now)
+    }
+}
+
+/// `first` is the epoch after the last election block at the time of the question.
+priv fn take_epochs(
+    mut s: Sync, i: u64, first: u32, move response: albatross_light.messages.Response, mut actions: Vec<Action>,
+) {
+    let peer = s.peers[i].id
+    let epochs = match move response { .MacroChain { epochs, .. } => epochs, _ => [] }
+    if epochs.is_empty() {
+        // Its head was said to be in a later epoch.
+        s.peers[i].tip = .None
+        return strike(mut s, peer, .EmptyPromise, mut actions)
+    }
+    if epochs.len() > MAX_EPOCHS { return expel(mut s, peer, true, .WrongAnswer, mut actions) }
+    s.peers[i].epochs = epochs
+    s.peers[i].first_epoch = first
+}
+
+/// Takes the block that the chain has to start with. Its hash is trusted, so any peer can bring it.
+priv fn take_start(
+    mut s: Sync, i: u64, hash: albatross_light.block.BlockHash,
+    move response: albatross_light.messages.Response, mut actions: Vec<Action>,
+) {
+    let peer = s.peers[i].id
+    let is_wanted = s.start is .At(wanted) && wanted == hash
+    let .Block(block) = response else {
+        if is_wanted {
+            // It doesn't matter if they are all from one peer: there may be no other.
+            s.missing += 1
+            if s.missing == DOUBTFUL { actions.push(.Warn(.Start)) }
+        }
+        return strike(mut s, peer, .EmptyPromise, mut actions)
+    }
+    if block.hash() != hash { return expel(mut s, peer, true, .WrongAnswer, mut actions) }
+    if !is_wanted { return }
+    match move block {
+        .Macro(election) => s.start = .With(election),
+        .Micro(_) => {
+            s.start = .Done
+            actions.push(.Warn(.Rules(.InvalidBlockType)))
+        }
+    }
+}
+
+/// Takes an election block that peer `i` itself has named.
+priv fn take_election(
+    mut s: Sync, i: u64, hash: albatross_light.block.BlockHash, epoch: u32,
+    move response: albatross_light.messages.Response, mut actions: Vec<Action>,
+) {
+    let peer = s.peers[i].id
+    let .Block(block) = response else {
+        s.peers[i].epochs = []
+        return strike(mut s, peer, .EmptyPromise, mut actions)
+    }
+    let policy = s.chain.policy()
+    if block.hash() != hash || !block.is_election(policy) || policy.epoch_at(block.block_number()) != epoch {
+        return expel(mut s, peer, true, .WrongAnswer, mut actions)
+    }
+    if move block is .Macro(election) && !is_ready(s, hash) {
+        s.ready.push(Ready { epoch, from: peer, block: election })
+    }
+}
+
+/// Takes the blocks that lead to one that peer `i` has claimed.
+priv fn take_fill(
+    mut s: Sync, i: u64, claim: Claim, move response: albatross_light.messages.Response, mut actions: Vec<Action>,
+) {
+    let peer = s.peers[i].id
+    let blocks = match move response { .MissingBlocks(blocks) => blocks, _ => [] }
+    if blocks.is_empty() {
+        if s.peers[i].tip == .Some(claim) { s.peers[i].tip = .None }
+        return strike(mut s, peer, .EmptyPromise, mut actions)
+    }
+    if blocks.len() > s.chain.policy().blocks_per_batch().to_u64() || !leads_to(blocks, claim) {
+        return expel(mut s, peer, true, .WrongAnswer, mut actions)
+    }
+    blocks.reverse()
+    s.work.push_back(Batch { from: peer, blocks, announced: false })
+    take_next(mut s, claim.hash)
+}
+
+/// Whether each block follows the one before it, and the last one is the claimed one.
+priv fn leads_to(blocks: Vec<albatross_light.block.Block>, claim: Claim) -> bool {
+    for i in 1..blocks.len() {
+        let before = blocks[i - 1]
+        let block = blocks[i]
+        if block.parent_hash() != before.hash() { return false }
+        if block.block_number().to_u64() != before.block_number().to_u64() + 1 { return false }
+    }
+    let last = blocks[blocks.len() - 1]
+    last.hash() == claim.hash && last.block_number() == claim.number
+}

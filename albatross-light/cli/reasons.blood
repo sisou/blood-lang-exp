@@ -1,0 +1,89 @@
+/// What to tell the user if something went wrong with a node.
+namespace albatross_light.cli
+
+/// Why there is no connection to a node, as the end of a sentence.
+priv fn end_text(why: albatross_light.client.End) -> str {
+    match why {
+        .Broken(cause) => broken_text(cause),
+        .Unfit(cause) => unfit_text(cause),
+        .Dropped(fault) => fault_text(fault),
+        .Banned => "it sent false blocks a while ago",
+        .Duplicate => "it is connected under another address",
+    }
+}
+
+priv fn broken_text(why: albatross_light.transport.Why) -> str {
+    match why {
+        .Local => "closed",
+        .NoAddress => "its address can't be found",
+        .Unreachable { kind } => kind.message(),
+        .TimedOut { .. } => "it took too long",
+        .Tls { error } => "TLS failed: ${tls_text(error)}",
+        .WebSocket { fault: .Refused { status } } => "the server answered with HTTP status $status",
+        .WebSocket { .. } => "the server doesn't speak WebSocket correctly",
+        .Goodbye { .. } | .Ended => "the node ended the connection",
+        .Broken { kind } => kind.message(),
+        .Stalled => "it doesn't take any data",
+    }
+}
+
+priv fn tls_text(error: tls.Error) -> str {
+    match error {
+        .Cert { fault: .Expired, .. } => "the certificate has expired",
+        .Cert { fault: .NotYetValid, .. } => "the certificate isn't valid yet: is the clock of this computer right?",
+        .Cert { fault: .NameMismatch, .. } => "the certificate is for another name",
+        .Cert { fault: .UnknownIssuer, .. } => "nobody that this computer trusts vouches for the certificate",
+        .Cert { .. } => "the certificate isn't valid",
+        .Alert { code, .. } => "the server sent alert $code",
+        .Protocol { .. } => "the server broke a rule of the protocol",
+        .Truncated { .. } => "the server hung up",
+        .Io { fault } => fault.kind.message(),
+    }
+}
+
+priv fn unfit_text(why: albatross_light.peer.Why) -> str {
+    match why {
+        .Discovery(.WrongNetwork) => "it belongs to another network",
+        .Discovery(.BadContact) | .Discovery(.BadSignature) | .Channel(.BadIdentity) => "it didn't prove who it is",
+        .Channel(.OwnPeer) => "it is this program itself",
+        .Channel(.NoNoise) | .Channel(.NoYamux) | .NoDiscovery => "it doesn't speak the protocols of Nimiq's nodes",
+        .Channel(.BadHandshake) | .Channel(.BadFrame) => "it sent something that can't be decrypted",
+        .SetupTooSlow => "it took too long to introduce itself",
+        .Silent => "nothing comes from it any more",
+        .Streams(.GoAway(_)) => "the node ended the connection",
+        .Streams(_) | .Discovery(_) => "it broke a rule of the protocol",
+    }
+}
+
+priv fn fault_text(fault: albatross_light.sync.Fault) -> str {
+    match fault {
+        .TimedOut => "it answers too slowly",
+        .Failed(.RateLimited) => "it doesn't want to be asked that often",
+        .Failed(_) => "it doesn't answer requests",
+        .EmptyPromise => "it doesn't have the blocks that it said it had",
+        .LooseBlocks => "its blocks don't follow any known one",
+        .WrongAnswer => "it sent something other than what it was asked for",
+        .OtherChain => "it follows another chain",
+        .Behind => "it is far behind the others",
+        .Refused(.InvalidTimestamp) => "the time of its block can't be right, or the clock of this computer isn't"
+        .Refused(error) => "its block is invalid (${error.name()})",
+    }
+}
+
+/// What the user can do if the client may be wrong and not the nodes.
+priv fn doubt_text(doubt: albatross_light.sync.Doubt) -> str {
+    match doubt {
+        .Clock => "the blocks of several nodes seem to be from the future: is the clock of this computer right?",
+        .Version => "the blocks of several nodes have a version that this program doesn't know: it may be too old",
+        .Rules(error) => "the blocks of several nodes are invalid (${error.name()}): is this the right network?",
+        .Start => "the nodes don't have the block that this client starts from: is this the right network?",
+    }
+}
+
+/// Why nodes couldn't help with a question.
+priv fn silence_text(why: albatross_light.lookup.Silence) -> str {
+    match why {
+        .NoFitNode => "no answer: none of the connected nodes can prove this",
+        .NoGoodAnswer => "no answer: the nodes didn't answer, or didn't prove what they said",
+    }
+}

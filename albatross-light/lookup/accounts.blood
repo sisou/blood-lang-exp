@@ -1,0 +1,219 @@
+/// What addresses own.
+namespace albatross_light.lookup
+
+/// The most addresses that one question can be about. An address needs up to four keys.
+pub const MAX_ADDRESSES: u64 = 63
+
+/// So many keys can be in a request.
+priv const MAX_KEYS: u64 = 255
+
+/// A block that is further behind our head than this is too old to tell what somebody owns now.
+priv const MAX_AGE: u64 = 10
+
+/// What belongs to an address.
+@derive(Eq)
+pub struct Holdings {
+    pub address: albatross_light.account.Address
+    /// If there is none, the balance is 0.
+    pub account: Option<albatross_light.account.Account>
+    pub staker: Option<albatross_light.account.Staker>
+    /// The validator with this address.
+    pub validator: Option<albatross_light.account.Validator>
+    /// The validator that the stake is delegated to. If there is none although `staker` names one, it's gone.
+    pub delegate: Option<albatross_light.account.Validator>
+}
+
+/// The question what some addresses own.
+///
+/// One answer has to have everything, so that it's all true for the same block. To whom stake is delegated is only
+/// known from an answer, so for the validators of these stakes all has to be asked again.
+priv struct AccountsQuestion {
+    /// In the order in which they are told.
+    addresses: Vec<albatross_light.account.Address>
+    /// The same without repetitions.
+    distinct: Vec<albatross_light.account.Address>
+    /// Validators to ask for besides, which are none of these addresses.
+    delegates: Vec<albatross_light.account.Address>
+    /// The number of the errand, while an answer is wanted.
+    errand: Option<u64>
+    /// Answers for blocks whose standing isn't good enough yet.
+    held: Vec<Proof>
+    /// What was told, until the block is final.
+    told: Option<Report>
+}
+
+/// What was told about the accounts, and for which block.
+priv struct Report { as_of: AsOf, holdings: Vec<Holdings> }
+
+/// What an answer says about the accounts.
+priv struct Proof {
+    peer: u64
+    block: albatross_light.block.BlockHash
+    /// The state root that the block has to have.
+    root: [u8; 32]
+    holdings: Vec<Holdings>
+    /// Whether stake is only delegated to validators that were asked for.
+    is_complete: bool
+}
+
+priv fn new_accounts_question(addresses: Vec<albatross_light.account.Address>) -> AccountsQuestion {
+    let distinct: Vec<albatross_light.account.Address> = []
+    for address in addresses {
+        if !distinct.contains(address) { distinct.push(address) }
+    }
+    AccountsQuestion { addresses: addresses.clone(), distinct, delegates: [], errand: .None, held: [], told: .None }
+}
+
+/// Three keys for each address, and then the delegates. `read_holdings` counts on this order.
+priv fn keys_of(q: AccountsQuestion) -> Vec<albatross_light.trie.Key> {
+    let keys: Vec<albatross_light.trie.Key> = []
+    for address in q.distinct {
+        keys.push(albatross_light.trie.Key.account(address))
+        keys.push(albatross_light.trie.Key.staker(address))
+        keys.push(albatross_light.trie.Key.validator(address))
+    }
+    for address in q.delegates { keys.push(albatross_light.trie.Key.validator(address)) }
+    keys
+}
+
+/// Does what the question needs now, and adds to `found` what there is to tell.
+priv fn look_at_accounts(
+    mut q: AccountsQuestion, mut c: Courier, chain: albatross_light.chain.Blockchain, mut found: Vec<Finding>,
+) {
+    if q.told is .Some(told) {
+        let AsOf { number, hash, .. } = told.as_of
+        match fate_of(chain, Place { number, hash }) {
+            .Waiting => return
+            .Final => {
+                let as_of = as_of(chain, hash) ?? AsOf { is_final: true, ..told.as_of }
+                return found.push(.Accounts { as_of, holdings: told.holdings.clone() })
+            }
+            .Replaced => found.push(.Revoked { number, is_replaced: true })
+            .Missed => found.push(.Revoked { number, is_replaced: false })
+        }
+        q.told = .None
+    }
+    let errand = q.errand ?? ask_for_accounts(mut q, mut c)
+    for answer in take_answers(mut c, errand) {
+        let proof: Option<Proof> = try read_holdings(q, answer)
+        if proof is .Some(readable) { q.held.push(readable) } else { blame(mut c, errand, answer.peer) }
+    }
+    q.held.retain { proof => is_undecided(c, errand, proof.peer) }
+    let i: u64 = 0
+    while i < q.held.len() {
+        let verdict = judge(chain, q.held[i])
+        if verdict is .Later {
+            i += 1
+            continue
+        }
+        let .Some(proof) = q.held.try_remove(i) else { return }
+        if verdict is .Good { return accept(mut q, mut c, chain, proof, mut found) }
+        blame(mut c, errand, proof.peer)
+    }
+    if silence_of(c, errand) is .Some(why) { found.push(.Unanswered(why)) }
+}
+
+priv fn ask_for_accounts(mut q: AccountsQuestion, mut c: Courier) -> u64 {
+    let errand = give(mut c, Order { what: .Accounts(keys_of(q)), services: albatross_light.messages.ACCOUNTS_PROOF })
+    q.errand = .Some(errand)
+    errand
+}
+
+@derive(Copy, Eq)
+priv enum Verdict { Good, Bad, Later }
+
+priv fn judge(chain: albatross_light.chain.Blockchain, proof: Proof) -> Verdict {
+    let standing = standing_of(chain, proof.block)
+    let .Some(block) = chain.block(proof.block) else {
+        // The node can be ahead. But final blocks that aren't stored are old.
+        return if standing is .Final { .Bad } else { .Later }
+    }
+    let number = block.block_number()
+    if block.state_root() != proof.root { return .Bad }
+    if chain.head().block_number().to_u64() > number.to_u64() + MAX_AGE { return .Bad }
+    if standing is .Final | .Open { return .Good }
+    // Nothing changes any more at the heights up to the macro head.
+    if number <= macro_number(chain) { .Bad } else { .Later }
+}
+
+/// Takes an answer that is true, and tells it if nothing is missing.
+priv fn accept(
+    mut q: AccountsQuestion, mut c: Courier, chain: albatross_light.chain.Blockchain, move proof: Proof,
+    mut found: Vec<Finding>,
+) {
+    if q.errand is .Some(errand) {
+        praise(mut c, errand, proof.peer)
+        finish(mut c, errand)
+    }
+    q.errand = .None
+    q.held = []
+    if proof.is_complete {
+        let .Some(as_of) = as_of(chain, proof.block) else { return }
+        found.push(.Accounts { as_of, holdings: proof.holdings.clone() })
+        q.told = .Some(Report { as_of, holdings: proof.holdings.clone() })
+        return
+    }
+    let delegates: Vec<albatross_light.account.Address> = []
+    for h in proof.holdings {
+        if h.staker is .Some(staker) && staker.delegation is .Some(validator) {
+            if !q.distinct.contains(validator) && !delegates.contains(validator) { delegates.push(validator) }
+        }
+    }
+    // The next answer can be for another block, in which a stake is still or again delegated to one of these.
+    let room = MAX_KEYS - 3 * q.distinct.len()
+    for validator in q.delegates {
+        if delegates.len() < room && !delegates.contains(validator) { delegates.push(validator) }
+    }
+    q.delegates = delegates
+    let _ = ask_for_accounts(mut q, mut c)
+}
+
+/// Something else was asked for.
+@derive(Copy)
+priv struct WrongShape {}
+
+/// Reads an answer to the last errand.
+priv fn read_holdings(q: AccountsQuestion, answer: Answer) -> Proof
+    fails { WrongShape, albatross_light.block.DecodeError }
+{
+    let .Accounts { block, root, values } = answer.response else { fail WrongShape {} }
+    let first_delegate = 3 * q.distinct.len()
+    if values.len() != first_delegate + q.delegates.len() { fail WrongShape {} }
+    let found: Vec<Holdings> = []
+    let validators: Vec<(albatross_light.account.Address, Option<albatross_light.account.Validator>)> = []
+    for i in 0..q.distinct.len() {
+        let address = q.distinct[i]
+        let h = Holdings { address, account: .None, staker: .None, validator: .None, delegate: .None }
+        if values[3 * i] is .Some(bytes) { h.account = .Some(albatross_light.account.Account.decode(bytes)?) }
+        if values[3 * i + 1] is .Some(bytes) {
+            h.staker = .Some(albatross_light.account.Staker.decode(bytes, address)?)
+        }
+        h.validator = read_validator(values[3 * i + 2], address)?
+        validators.push((address, h.validator))
+        found.push(h)
+    }
+    for i in 0..q.delegates.len() {
+        let address = q.delegates[i]
+        validators.push((address, read_validator(values[first_delegate + i], address)?))
+    }
+    let is_complete = true
+    for h in mut found {
+        let .Some(staker) = h.staker else { continue }
+        let .Some(delegation) = staker.delegation else { continue }
+        let known = validators.find_index { v => v.0 == delegation }
+        if known is .Some(i) { h.delegate = validators[i].1 } else { is_complete = false }
+    }
+    let holdings: Vec<Holdings> = []
+    for address in q.addresses {
+        if found.find_index({ h => h.address == address }) is .Some(i) { holdings.push(found[i].clone()) }
+    }
+    Proof { peer: answer.peer, block, root, holdings, is_complete }
+}
+
+priv fn read_validator(value: Option<Vec<u8>>, address: albatross_light.account.Address)
+    -> Option<albatross_light.account.Validator>
+    fails { albatross_light.block.DecodeError }
+{
+    let .Some(bytes) = value else { return .None }
+    .Some(albatross_light.account.Validator.decode(bytes, address)?)
+}

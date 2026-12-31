@@ -1,0 +1,117 @@
+/// What the staking contract has about an address: its stake, and the validator that it may be.
+/// See `primitives/account/src/account/staking_contract/`.
+namespace albatross_light.account
+
+/// How many epochs a validator stays in jail. = `Policy::JAIL_EPOCHS`
+priv const JAIL_EPOCHS: u32 = 8
+
+/// The stake of an address. It isn't part of the balance of the address's account.
+@derive(Copy, Eq)
+pub struct Staker {
+    pub address: Address
+    /// Stake that counts for the validator it is delegated to.
+    pub active: u64
+    /// Stake that has stopped to count. Once it is released, it can be retired.
+    pub inactive: u64
+    /// The election block from which on the inactive stake doesn't count, which can be still to come.
+    pub inactive_from: Option<u32>
+    /// Stake that can only be paid out, at any time.
+    pub retired: u64
+    /// The validator that the stake is for. There may be none with this address any more.
+    pub delegation: Option<Address>
+}
+
+/// Reads the stake of `address` to its last byte.
+pub fn Staker.decode(bytes: [u8], address: Address) -> Staker fails { albatross_light.block.DecodeError } {
+    let r = std.bytes.Reader.new(bytes)
+    check_address(mut r, address)?
+    // Fields are read in the order in which they are written here.
+    let staker = Staker {
+        address
+        active: albatross_light.block.read_coin(mut r)?
+        inactive: albatross_light.block.read_coin(mut r)?
+        inactive_from: read_optional_block(mut r)?
+        retired: albatross_light.block.read_coin(mut r)?
+        delegation: if albatross_light.block.read_option(mut r)? { .Some(read_address(mut r)?) } else { .None }
+    }
+    check_end(r)?
+    staker
+}
+
+/// The first block in which the inactive stake can be retired. `validator` is the one that the stake is delegated to,
+/// if it still exists.
+///
+/// There is no such block if there is no inactive stake, and also if there is nothing to wait for, because the stake
+/// isn't delegated. = `Staker::is_inactive_stake_released`
+pub fn Staker.release(s: Staker, validator: Option<Validator>, policy: albatross_light.block.Policy) -> Option<u32> {
+    if s.inactive == 0 || s.delegation is .None { return .None }
+    let after_lock = s.inactive_from.map { move from => block_after(from, policy.blocks_per_epoch()) }
+    let after_jail: Option<u32> = if validator is .Some(v) { v.end_of_jail(policy) } else { .None }
+    match (after_lock, after_jail) {
+        (.Some(a), .Some(b)) => .Some(std.num.max(a, b)),
+        (.Some(a), .None) => .Some(a),
+        (.None, b) => b,
+    }
+}
+
+/// A validator, whether it is elected at the moment or not.
+@derive(Copy, Eq)
+pub struct Validator {
+    pub address: Address
+    /// Where its rewards go.
+    pub reward_address: Address
+    /// Its deposit and the active stake that is delegated to it.
+    pub total_stake: u64
+    pub deposit: u64
+    /// How many stakers delegate to it.
+    pub stakers: u64
+    /// The election block from which on it can't be elected any more, which can be still to come. Validators that can
+    /// be elected have none.
+    pub inactive_from: Option<u32>
+    /// The block in which it last went to jail. This stays when it is free again.
+    pub jailed_from: Option<u32>
+    /// Whether it has given up for good.
+    pub retired: bool
+}
+
+/// The keys of a validator, which are left out here.
+priv const SIGNING_AND_VOTING_KEY: u64 = 32 + 285
+
+/// Reads the validator with this address to its last byte.
+pub fn Validator.decode(bytes: [u8], address: Address) -> Validator fails { albatross_light.block.DecodeError } {
+    let r = std.bytes.Reader.new(bytes)
+    check_address(mut r, address)?
+    let .Some(_) = r.skip(SIGNING_AND_VOTING_KEY) else { fail .UnexpectedEnd }
+    let reward_address = read_address(mut r)?
+    // A field in which validators can say what they like.
+    if albatross_light.block.read_option(mut r)? { let _ = albatross_light.block.read_hash(mut r)? }
+    // Fields are read in the order in which they are written here.
+    let validator = Validator {
+        address
+        reward_address
+        total_stake: albatross_light.block.read_coin(mut r)?
+        deposit: albatross_light.block.read_coin(mut r)?
+        stakers: albatross_light.block.read_u64(mut r)?
+        inactive_from: read_optional_block(mut r)?
+        jailed_from: read_optional_block(mut r)?
+        // The two values of a `bool` are written like those of an `Option`'s tag.
+        retired: albatross_light.block.read_option(mut r)?
+    }
+    check_end(r)?
+    validator
+}
+
+/// The first block in which the validator is out of jail, if it ever was in. = `Validator::is_jailed`
+pub fn Validator.end_of_jail(v: Validator, policy: albatross_light.block.Policy) -> Option<u32> {
+    v.jailed_from.map { move from => block_after(from, policy.blocks_per_epoch() * JAIL_EPOCHS) }
+}
+
+/// The first block after `count` blocks that follow `number`, at most the largest `u32`.
+priv fn block_after(number: u32, count: u32) -> u32 {
+    std.u32.saturating_add(std.u32.saturating_add(number, count), 1)
+}
+
+/// Reads the address at the start of a stake or a validator, which has to be the one that was asked for.
+priv fn check_address(mut r: std.bytes.Reader, address: Address) fails { albatross_light.block.DecodeError } {
+    if read_address(mut r)? != address { fail .WrongAddress }
+}

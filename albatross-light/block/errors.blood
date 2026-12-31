@@ -1,0 +1,44 @@
+namespace albatross_light.block
+
+/// Why a light client refuses a block. These are the variants of upstream's `BlockError` that one
+/// can run into; the rest are about block bodies and fork proofs.
+/// See `primitives/block/src/lib.rs`.
+@derive(Copy, Eq, Show)
+pub enum BlockError {
+    NetworkMismatch
+    InvalidBlockType
+    UnsupportedVersion
+    InvalidBlockNumber
+    InvalidTimestamp
+    InvalidParentHash
+    InvalidParentElectionHash
+    InvalidSeed
+    ExtraDataTooLarge
+    BodyHashMismatch
+    MissingJustification
+    InvalidJustification
+    InvalidSkipBlockProof
+    InvalidValidators
+    InvalidPunishedSet
+}
+
+/// The variant's name, which is the same upstream.
+pub fn BlockError.name(e: BlockError) -> str {
+    match e {
+        .NetworkMismatch => "NetworkMismatch",
+        .InvalidBlockType => "InvalidBlockType",
+        .UnsupportedVersion => "UnsupportedVersion",
+        .InvalidBlockNumber => "InvalidBlockNumber",
+        .InvalidTimestamp => "InvalidTimestamp",
+        .InvalidParentHash => "InvalidParentHash",
+        .InvalidParentElectionHash => "InvalidParentElectionHash",
+        .InvalidSeed => "InvalidSeed",
+        .ExtraDataTooLarge => "ExtraDataTooLarge",
+        .BodyHashMismatch => "BodyHashMismatch",
+        .MissingJustification => "MissingJustification",
+        .InvalidJustification => "InvalidJustification",
+        .InvalidSkipBlockProof => "InvalidSkipBlockProof",
+        .InvalidValidators => "InvalidValidators",
+        .InvalidPunishedSet => "InvalidPunishedSet",
+    }
+}

@@ -1,0 +1,84 @@
+namespace albatross_light.bls.mnt6
+
+/// `c0 + c1 W`: `Fq6` is `Fq3[W] / (W^2 - X)`.
+@derive(Copy, Eq)
+pub struct Fq6 { pub c0: Fq3, pub c1: Fq3 }
+
+/// `W^MODULUS = GAMMA W`. It is `FROBENIUS_COEFF_FP6_C1[1]` upstream.
+priv const GAMMA: Fq = Fq.from_limbs([
+    0x781b72fbc99a1965, 0xac4965ba6d347570, 0x269e9ebd7f381482, 0xc25f088bdeaa96e6,
+    0xfb5ec688b3bdef7a, 0xe8269e0cc7305197, 0x9681c44e39552f77, 0xee4c4c1ed83019ea,
+    0xc36b0487a10b6591, 0x153e614fa02bc7cc, 0xccf7630018181216, 0x000104bfca50c155,
+])
+
+/// The element one.
+priv const FQ6_ONE: Fq6 = Fq6 { c0: Field.one<Fq3>(), c1: Field.zero<Fq3>() }
+
+/// Adds `b X` to `a`.
+priv fn add_times_x(mut a: Product3, b: Product3) {
+    add_nonresidue_product(mut a.c0, b.c2)
+    add_product(mut a.c1, b.c0)
+    add_product(mut a.c2, b.c1)
+}
+
+/// `a b`, with Karatsuba's trick and one reduction per coefficient.
+pub fn Fq6.mul(a: Fq6, b: Fq6) -> Fq6 {
+    let c0 = multiply3(sum_of(a.c0), sum_of(b.c0))
+    let v1 = multiply3(sum_of(a.c1), sum_of(b.c1))
+    let c1 = multiply3(sum3(a.c0, a.c1), sum3(b.c0, b.c1))
+    sub3(mut c1, c0)
+    sub3(mut c1, v1)
+    add_times_x(mut c0, v1)
+    Fq6 { c0: reduce3(c0), c1: reduce3(c1) }
+}
+
+/// `a^2`.
+pub fn Fq6.sqr(a: Fq6) -> Fq6 {
+    let c0 = square3(a.c0)
+    let v1 = square3(a.c1)
+    let c1 = multiply3(sum_of(a.c0), sum3(a.c1, a.c1))
+    add_times_x(mut c0, v1)
+    Fq6 { c0: reduce3(c0), c1: reduce3(c1) }
+}
+
+/// `c0 - c1 W`. This inverts elements of norm one, such as all powers that the final
+/// exponentiation computes after its first step.
+pub fn Fq6.conjugate(a: Fq6) -> Fq6 { Fq6 { c0: a.c0, c1: a.c1.neg() } }
+
+/// `1 / a`, and zero for zero.
+pub fn Fq6.inverse(a: Fq6) -> Fq6 {
+    let n = a.c0.sqr().sub(a.c1.sqr().times_x()).inverse()
+    Fq6 { c0: a.c0.mul(n), c1: a.c1.mul(n).neg() }
+}
+
+/// `a^MODULUS`.
+pub fn Fq6.frobenius(a: Fq6) -> Fq6 { Fq6 { c0: a.c0.frobenius(), c1: a.c1.frobenius().scale(GAMMA) } }
+
+/// `a^k` for an element of norm one, where squares and inverses are cheaper.
+priv fn unitary_pow(a: Fq6, k: [u64]) -> Fq6 {
+    let digits = window_digits(k, 5, true)
+    let aa = unitary_sqr(a)
+    // a, a^3, .., a^15
+    let odd: Vec<Fq6> = Vec.with_capacity(8)
+    odd.push(a)
+    for i in 1..8 { odd.push(odd[i - 1].mul(aa)) }
+    let r = FQ6_ONE
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        r = unitary_sqr(r)
+        let d = digits[i]
+        if d > 0 { r = r.mul(odd[d.to_u64() / 2]) }
+        if d < 0 { r = r.mul(odd[(- d).to_u64() / 2].conjugate()) }
+    }
+    r
+}
+
+/// `a^2` for an element of norm one: there `c0^2 - c1^2 X = 1`.
+priv fn unitary_sqr(a: Fq6) -> Fq6 {
+    let v = a.c0.sqr()
+    Fq6 {
+        c0: v.add(v).sub(Field.one<Fq3>())
+        c1: reduce3(multiply3(sum_of(a.c0), sum3(a.c1, a.c1)))
+    }
+}

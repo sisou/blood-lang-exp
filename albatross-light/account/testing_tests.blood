@@ -1,0 +1,78 @@
+/// Helpers for the tests in this folder.
+namespace albatross_light.account
+
+priv fn text_of(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } { c.field(key)?.as_str()? }
+
+priv fn number_of(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } { c.field(key)?.as_u64()? }
+
+/// The bytes that a JSON field holds in hex.
+priv fn bytes_of(c: std.json.Cursor, key: str) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    std.enc.hex_decode_vec(text_of(c, key)?)?
+}
+
+priv fn address_of(hex: str) -> Address fails { std.Malformed } {
+    let address = Address { bytes: [0; 20] }
+    albatross_light.testkit.unhex_into(hex, mut address.bytes)?
+    address
+}
+
+priv fn block_in(c: std.json.Cursor, key: str) -> Option<u32> fails { std.json.Bad } {
+    match c.opt_u64(key)? { .Some(number) => .Some(number.to_u32()), .None => .None }
+}
+
+/// Everything that is in the state of `accounts.json`: keys and values.
+priv fn state() -> Vec<(str, Vec<u8>)>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed }
+{
+    let raw = albatross_light.testkit.load("accounts.json")?
+    let rows = std.json.Cursor.new(raw).field("entries")?
+    let out: Vec<(str, Vec<u8>)> = []
+    while rows.next_elem()? is .Some(row) { out.push((text_of(row, "key")?, bytes_of(row, "bytes")?)) }
+    out
+}
+
+/// The value with this key.
+priv fn value_at(state: Vec<(str, Vec<u8>)>, key: str) -> Vec<u8> fails { std.NotFound } {
+    let .Some(i) = state.find_index({ entry => entry.0 == key }) else { fail std.NotFound {} }
+    state[i].1.clone()
+}
+
+/// What a key of the state leads to.
+@derive(Copy, Eq)
+priv enum Place {
+    Account
+    Staker(Address)
+    Validator(Address)
+    /// The staking contract itself, and what it keeps of validators that are gone. Nothing here reads these.
+    Other
+}
+
+priv fn place_of(key: str) -> Place fails { std.Malformed } {
+    if key.len() == 40 { return if address_of(key)? == STAKING_CONTRACT { .Other } else { .Account } }
+    let address = address_of(key[42..])?
+    match key[40..42] {
+        "00" => .Validator(address),
+        "01" => .Staker(address),
+        _ => .Other,
+    }
+}
+
+priv enum Value {
+    Account(Account)
+    Staker(Staker)
+    Validator(Validator)
+}
+
+priv fn read_value(place: Place, bytes: [u8]) -> Option<Value> fails { albatross_light.block.DecodeError } {
+    match place {
+        .Account => .Some(.Account(Account.decode(bytes)?)),
+        .Staker(address) => .Some(.Staker(Staker.decode(bytes, address)?)),
+        .Validator(address) => .Some(.Validator(Validator.decode(bytes, address)?)),
+        .Other => .None,
+    }
+}
+
+/// Why a value can't be read, if it can't.
+priv fn refusal(place: Place, bytes: [u8]) -> Option<albatross_light.block.DecodeError> {
+    (try read_value(place, bytes)).err()
+}

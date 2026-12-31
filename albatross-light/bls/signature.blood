@@ -1,0 +1,34 @@
+/// Nimiq's BLS signatures over the curve MNT6-753, as `nimiq/core-rs-albatross/bls` has them.
+///
+/// To check an aggregate of signatures, add up the keys of those who signed, starting from `no_keys`,
+/// and ask a `Verifier`.
+namespace albatross_light.bls
+
+/// A signature, possibly an aggregate of several: a point of G1.
+@derive(Copy)
+pub struct Signature { priv point: mnt6.Point<mnt6.Fq> }
+
+/// Decompresses a signature, as `CompressedSignature::uncompress` does.
+pub fn decode_signature(bytes: [u8; 95]) -> Option<Signature> {
+    let .Some(point) = mnt6.decode_g1(bytes) else { return .None }
+    .Some(Signature { point })
+}
+
+/// Maps a hash to a point of G1 with an unknown discrete logarithm.
+///
+/// This is `Signature::hash_to_g1`: 94 bytes of Blake2X output are an `x` below the modulus, and
+/// the top bit of the last of 96 picks the `y`. If no point has that `x`, the next one may.
+priv fn hash_to_g1(hash: [u8; 32]) -> mnt6.Affine<mnt6.Fq> {
+    let bytes: [u8; 96] = [0; 96]
+    for i in 0..3 {
+        let block = blake2x_block(hash, i.to_u32())
+        for j in 0..32 { bytes[32 * i + j] = block[j] }
+    }
+    let larger = bytes[95] >> 7 == 1
+    let x = mnt6.Fq.from_limbs(mnt6.limbs_of(bytes[0..94]))
+    let one = mnt6.Field.one<mnt6.Fq>()
+    loop {
+        if mnt6.Affine.from_x(x, larger) is .Some(p) { return p }
+        x = x.add(one)
+    }
+}

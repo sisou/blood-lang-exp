@@ -1,0 +1,124 @@
+namespace albatross_light.transport
+
+/// The nonce of the example in section 1.3 of RFC 6455.
+priv const NONCE: [u8; 16] = b"the sample nonce"
+priv const AGREED: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+
+priv fn asking() -> WebSocket {
+    let out = std.bytes.Bytes.new()
+    WebSocket.open(Address { host: "server.example.com", port: 80, secure: false }, NONCE, mut out)
+}
+
+priv fn opened() -> WebSocket {
+    let ws = asking()
+    let data: Vec<u8> = []
+    ws.receive(AGREED, mut data) ?? ()
+    ws
+}
+
+/// What an open WebSocket makes of these bytes, or the fault.
+priv fn read(bytes: [u8]) -> Result<Vec<u8>, WsFault> {
+    let ws = opened()
+    let data: Vec<u8> = []
+    try {
+        ws.receive(bytes, mut data)?
+        .Ok(data)
+    } catch { fault => .Err(fault) }
+}
+
+test "asks for the upgrade like RFC 6455 shows it" {
+    let out = std.bytes.Bytes.new()
+    let ws = WebSocket.open(Address { host: "server.example.com", port: 80, secure: false }, NONCE, mut out)
+    assert out.to_str()? == "GET / HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    assert std.bytes.eq(ws.accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert !ws.is_open()
+}
+
+test "opens, however the answer is cut" {
+    let input = std.bytes.of_str(AGREED)
+    input.push_bytes(b"\x82\x03abc\x89\x02hi\x02\x01d\x80\x00\x82\x7e\x00\x80")
+    for i in 0..128u64 { input.push(i.to_u8()) }
+    input.push_bytes(b"\x88\x02\x03\xe9after")
+    for step in 1..=input.len() {
+        let ws = asking()
+        let data: Vec<u8> = []
+        let at: u64 = 0
+        while at < input.len() {
+            let to = std.num.min(at + step, input.len())
+            ws.receive(input.view_of()[at..to], mut data)?
+            at = to
+        }
+        assert data.len() == 132
+        assert std.bytes.eq(data.view_of()[0..5], "abcd\0")
+        assert ws.ping == .Some(b"hi")
+        assert ws.is_closed()
+        assert ws.close_code == .Some(1001)
+    }
+}
+
+test "an answer that isn't the agreed one is a fault" {
+    let cases: Vec<(str, WsFault)> = [
+        ("HTTP/1.1 403 Forbidden\r\n\r\n", .Refused { status: 403 }),
+        ("HTTP/1.1 301 Moved\r\nLocation: wss://x/\r\n\r\n", .Refused { status: 301 }),
+        ("HTTP/1.0 101 Switching Protocols\r\n\r\n", .BadReply),
+        ("SSH-2.0-OpenSSH_9.6\r\n\r\n", .BadReply),
+        ("\r\n\r\n", .BadReply),
+        ("HTTP/1.1 101 x\r\n\r\n", .BadReply),
+        ("HTTP/1.1 101 x\r\nnonsense\r\n\r\n", .BadReply),
+        (AGREED.replace("s3p", "S3p"), .BadReply),
+        (AGREED.replace("Connection: Upgrade", "Connection: close"), .BadReply),
+        (AGREED.replace("Upgrade: websocket", "Upgrade: h2c"), .BadReply),
+        (AGREED.replace("\r\n\r\n", "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"), .BadReply),
+    ]
+    for (text, fault) in cases {
+        let ws = asking()
+        let data: Vec<u8> = []
+        assert (try ws.receive(text, mut data)) == .Err(fault)
+    }
+    let ws = asking()
+    let data: Vec<u8> = []
+    ws.receive(AGREED.replace("Connection: Upgrade", "connection: keep-alive, uPgrade"), mut data)?
+    assert ws.is_open()
+}
+
+test "an endless answer is a fault" {
+    let ws = asking()
+    let data: Vec<u8> = []
+    let chunk = Vec.filled<u8>(1000, 'a')
+    let rounds: u64 = 0
+    while (try ws.receive(chunk, mut data)).is_ok() { rounds += 1 }
+    assert rounds == 16
+}
+
+test "frames that RFC 6455 forbids are faults" {
+    assert read(b"\x82\x01a") == .Ok(b"a")
+    // Text, a masked frame, reserved bits, unknown types.
+    for bytes in [b"\x81\x01", b"\x82\x81", b"\xc2\x01", b"\x83\x00", b"\x8b\x00"] {
+        assert read(bytes) == .Err(.BadFrame)
+    }
+    // Lengths in more bytes than they need, and a negative one.
+    assert read(b"\x82\x7e\x00\x7d") == .Err(.BadFrame)
+    assert read(b"\x82\x7f\x00\x00\x00\x00\x00\x00\xff\xff") == .Err(.BadFrame)
+    assert read(b"\x82\x7f\x80\x00\x00\x00\x00\x00\x00\x00") == .Err(.BadFrame)
+    // Control frames that are cut or too long, a Close frame with half a status.
+    assert read(b"\x09\x00") == .Err(.BadFrame)
+    assert read(b"\x89\x7e\x00\x7e") == .Err(.BadFrame)
+    assert read(b"\x88\x01\x03") == .Err(.BadFrame)
+    // A continuation of nothing, and a message inside of another.
+    assert read(b"\x80\x01a") == .Err(.BadFrame)
+    assert read(b"\x02\x01a\x82\x01b") == .Err(.BadFrame)
+}
+
+test "frames are masked and as short as possible" {
+    let mask: [u8; 4] = b"\x37\xfa\x21\x3d"
+    let out = std.bytes.Bytes.new()
+    push_frame(mut out, OP_BINARY, "Hello", mask)
+    // The masked example of section 5.7, with another type.
+    assert std.bytes.eq(out.view_of(), b"\x82\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58")
+    for (len, header) in [(0u64, 2u64), (125, 2), (126, 4), (65535, 4), (65536, 10)] {
+        out.clear()
+        push_frame(mut out, OP_BINARY, Vec.filled<u8>(len, 7), mask)
+        assert out.len() == header + 4 + len
+        assert out.byte(1) == (if header == 2 { 128 + len.to_u8() } else if header == 4 { 254 } else { 255 })
+    }
+}

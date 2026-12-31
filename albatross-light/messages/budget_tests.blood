@@ -1,0 +1,29 @@
+namespace albatross_light.messages
+
+test "a budget allows so many at once, and then one after the other" {
+    for (most, pause) in [(40u64, 250_000_000u64), (15, 666_666_666), (150, 66_666_666), (20, 500_000_000)] {
+        let b = Budget.new(most, 7)
+        for _ in 0..3 {
+            let now = b.at + SPAN
+            for _ in 0..most {
+                assert b.ready_at() <= now
+                assert b.spend(now)
+            }
+            // Division can leave some nanoseconds over.
+            assert !b.spend(now) && b.ready_at() > now + pause - 1000 && b.ready_at() <= now + pause
+            let next = b.ready_at()
+            assert !b.spend(next - 1) && b.ready_at() == next
+            assert b.spend(next) && !b.spend(next)
+        }
+        let late = std.u64.MAX
+        for _ in 0..most { assert b.spend(late) }
+        assert !b.spend(late) && b.ready_at() == late
+    }
+}
+
+test "a clock that goes back doesn't add to a budget" {
+    let b = Budget.new(10, 5_000_000_000)
+    for _ in 0..10 { assert b.spend(5_000_000_000) }
+    assert !b.spend(0) && !b.spend(5_000_000_000) && !b.spend(5_999_999_999)
+    assert b.ready_at() == 6_000_000_000 && b.spend(6_000_000_000)
+}

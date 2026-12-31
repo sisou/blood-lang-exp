@@ -1,0 +1,171 @@
+/// Questions about the history if one node wants to hide what others have named.
+namespace albatross_light.lookup
+
+/// Something that has never happened. The node has the whole of it, so that it can seem to prove it.
+priv fn never(n: u64) -> albatross_light.history.Entry {
+    entry_in(if n < 18 { 1167 } else { 1161 }, transfer(900_000 + n, 1, 4))
+}
+
+/// Something of the first 22 of those, and then what this list has.
+priv fn padded(list: albatross_light.messages.Response) -> albatross_light.messages.Response {
+    let .Receipts(real) = list else { return .Unknown }
+    let .Receipts(all) = receipts_for([never(n) for n in 0u64..22]) else { return .Unknown }
+    all.append_copy(real.slice(0, std.num.min(18, real.len())))
+    .Receipts(all)
+}
+
+/// How a node answers that wants to hide things, and after how long. What it has made up seems to be in a block that
+/// we don't have. Of several true things it only proves the first one, and a single one it doesn't know.
+priv fn hide(
+    s: Scene, truth: albatross_light.messages.Response, what: albatross_light.messages.Request,
+) -> (u64, albatross_light.messages.Response) {
+    if truth is .Receipts(_) { return (20 * MS, padded(truth)) }
+    let .Transactions { hashes, block_number } = what else { return (20 * MS, truth.clone()) }
+    if truth is .Transactions { block, entries } {
+        if entries.len() == 1 { return (20 * MS, .Unknown) }
+        return (20 * MS, .Transactions { block: block.clone(), entries: entries.slice(0, 1) })
+    }
+    let entries = [never(n) for n in 0u64..22 if hashes.contains(never(n).hash())]
+    let block = fake_micro(s.chain.head(), block_number ?? 1168) catch {
+        std.NotFound {} => return (20 * MS, .Unknown)
+    }
+    (9900 * MS, .Transactions { block, entries })
+}
+
+/// What happens after the lists have come, and before anything is proven.
+@derive(Copy, Eq)
+priv enum Break {
+    None
+    /// The connection to the honest node ends, and so many new ones begin, one of them to the same node.
+    Honest(u64)
+    /// Nobody can prove anything at first, and then all connections end and begin again.
+    All
+}
+
+/// Asks two nodes for 20 entries, with this break. The first one hides things if `is_rival`. Returns the last finding.
+priv fn rival_history(is_rival: bool, how: Break) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError, std.NotFound }
+{
+    let (s, past) = quiet_scene(1167)?
+    for _ in 0..2 { let _ = join(mut s, OLD_INDEX) }
+    let _ = ask_history_of(mut s, 20)
+    let list = answer_at(past, s.chain.head().hash(), s.asked[0].what)
+    reply(mut s, 1, if is_rival { padded(list) } else { list })?
+    answer_truly(mut s, past, 2)?
+    let rival = 1u64
+    match how {
+        .None => {}
+        .Honest(others) => {
+            leave_scene(mut s, 2)
+            pass(mut s, 100 * MS)
+            for _ in 0..others { let _ = join(mut s, OLD_INDEX) }
+        }
+        .All => {
+            while s.asked.len() > 0 { reply(mut s, s.asked[0].peer, .Unknown)? }
+            pass(mut s, SECOND)
+            for peer in [1u64, 2] { leave_scene(mut s, peer) }
+            pass(mut s, SECOND)
+            for _ in 0..2 { let _ = join(mut s, OLD_INDEX) }
+            rival = 3
+        }
+    }
+    // Everything of before the break is over.
+    s.last_seen = 0
+    pass_with(mut s, 200 * SECOND) { mut s, asked =>
+        let (peer, request) = (asked.peer, asked.request)
+        let truth = answer_at(past, s.chain.head().hash(), asked.what)
+        let (delay, response) = if is_rival && peer == rival { hide(s, truth, asked.what) } else { (100 * MS, truth) }
+        send_later(mut s, delay, .Answer { peer, request, response })
+    }
+    let told = told_histories(mut s)?
+    told[told.len() - 1].clone()
+}
+
+test "nothing that one node names or proves hides what another one has named" {
+    provide { std.sys.SystemFs } {
+        let all = "1165? 1162? 1160 1133 1128 1101 1096 1000 980 968 850 840 720 712 590 584 460 456 330 328 by 2"
+        for how in [Break.None, .Honest(1), .Honest(4), .All] {
+            assert rival_history(false, how)? == "$all and more"
+            // What it has made up is left out.
+            assert rival_history(true, how)? == "$all without 22 and more"
+        }
+    }
+}
+
+test "what one node proves first is still what others have named, too, if its block is replaced" {
+    provide { std.sys.SystemFs } {
+        for number in [203u32, 202] {
+            let s = scene_at("forks", 203)?
+            let past = past_of(s, "forks")?
+            for block in past.blocks.values_view() { past.fixed.insert(block.hash(), []) }
+            for _ in 0..2 { let _ = join(mut s, INDEX) }
+            let (stays, moves) = (transfer(1, 1, 2), transfer(2, 1, 2))
+            fix(mut past, s, 201, entry_in(201, stays))?
+            past.fixed.insert(hash_at(s, 203)?, [entry_in(203, moves)])
+            let _ = ask_history_of(mut s, 5)
+            // The first one may name a wrong block for it, but proves it before the other one can.
+            reply(mut s, 1, receipts_for([entry_in(number, moves)]))?
+            answer_truly(mut s, past, 2)?
+            reply(mut s, 1, proof_at(past, hash_at(s, 203)?, [entry_in(203, moves).hash()], .Some(203)))?
+            answer_all(mut s, past, 2)?
+            play_until(mut s, "b1")?
+            play_until(mut s, "b2 makes")?
+            fix(mut past, s, 204, entry_in(204, moves))?
+            // Then it doesn't want to know it any more.
+            pass_with(mut s, 60 * SECOND) { mut s, asked =>
+                let (peer, request) = (asked.peer, asked.request)
+                let truth = answer_at(past, s.chain.head().hash(), asked.what)
+                let response = if peer == 1 { albatross_light.messages.Response.Unknown } else { truth }
+                send_later(mut s, 100 * MS, .Answer { peer, request, response })
+            }
+            let told = told_histories(mut s)?
+            assert told[told.len() - 1] == "204? 201? by 2"
+        }
+    }
+}
+
+/// Asks for the last 20 things or for a single one while a node is connected that shows everything with made-up blocks.
+/// Others like that come and go, one after each `pause`. The only honest node comes after the first ones. Returns the
+/// last finding.
+priv fn found_among_guests(is_history: bool, pause: u64) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError, std.NotFound }
+{
+    let (s, past) = quiet_scene(1167)?
+    let _ = join(mut s, OLD_INDEX)
+    let _ = if is_history { ask_history_of(mut s, 20) } else { ask_for(mut s, old_entry(past, 1101)?.hash()) }
+    let start = s.now
+    let honest = 0u64
+    let guest = 0u64
+    for step in 0u64..120 {
+        let time = step * SECOND / 2
+        if time % pause == 0 { guest = join(mut s, OLD_INDEX) }
+        if time % pause == SECOND { leave_scene(mut s, guest) }
+        if time == 9 * SECOND / 2 { honest = join(mut s, OLD_INDEX) }
+        pass_with(mut s, start + time + SECOND / 2 - s.now) { mut s, asked =>
+            let (peer, request) = (asked.peer, asked.request)
+            let truth = answer_at(past, s.chain.head().hash(), asked.what)
+            if peer != honest && truth is .Transactions { entries, .. } {
+                let block = fake_micro(s.chain.head(), 1168) catch { std.NotFound {} => return }
+                truth = .Transactions { block, entries: entries.clone() }
+            }
+            send_later(mut s, 50 * MS, .Answer { peer, request, response: truth })
+        }
+    }
+    if is_history {
+        let told = told_histories(mut s)?
+        return told[told.len() - 1].clone()
+    }
+    finding_name(s.findings[s.findings.len() - 1].1)
+}
+
+test "nodes that come and go with made-up blocks don't keep others from being asked" {
+    provide { std.sys.SystemFs } {
+        let all = "1165? 1162? 1160 1133 1128 1101 1096 1000 980 968 850 840 720 712 590 584 460 456 330 328"
+        for pause in [3 * SECOND / 2, 2 * SECOND, 3 * SECOND, 5 * SECOND] {
+            assert found_among_guests(false, pause)? == "transaction in 1101, final"
+            assert found_among_guests(true, pause)? == "$all by 2 and more"
+        }
+    }
+}

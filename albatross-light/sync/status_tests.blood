@@ -1,0 +1,80 @@
+namespace albatross_light.sync
+
+test "the status tells how far the client has come" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 458)?
+        let time = block_at(net, 458).timestamp()
+        assert net.sync.status(time, 1) == .Connecting
+        let _ = join(mut net, .Honest)
+        assert net.sync.status(time, 1) == .Connecting
+        net.pushes = false
+        pass(mut net, 0)
+        assert net.sync.status(time, 1) == .Syncing
+        net.pushes = true
+        settle(mut net)
+        assert net.sync.status(time, 1) == .Synced && net.sync.status(time, 2) == .Waiting
+        assert net.sync.status(time + 59_999, 1) == .Synced && net.sync.status(time + 60_000, 1) == .Stalled
+        assert net.sync.status(time - 1000, 1) == .Synced && net.sync.status(0, 1) == .Synced
+        // One peer in three may say something else, but not one in two.
+        let _ = join(mut net, .MadeUpHead)
+        pass(mut net, 0)
+        assert net.sync.status(time, 1) == .Syncing
+        let _ = join(mut net, .Honest)
+        pass(mut net, 0)
+        assert net.sync.status(time, 1) == .Synced && net.sync.status(time, 3) == .Synced
+    }
+}
+
+test "a macro block that comes before the ones that lead to it is agreement enough" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 487)?
+        for _ in 0..3 {
+            let peer = join(mut net, .Silent)
+            let head = head_at(net, 487)
+            reply(mut net, peer, head)
+        }
+        let time = block_at(net, 488).timestamp()
+        assert net.sync.status(time, 3) == .Syncing
+        for (peer, status) in [(1u64, Status.Waiting), (2, .Waiting), (3, .Synced)] {
+            let block = block_at(net, 488)
+            announce(mut net, peer, block)
+            assert net.sync.status(time, 3) == status
+        }
+    }
+}
+
+test "a peer that has more blocks doesn't agree because it announces an old one" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 489)?
+        let _ = join(mut net, .Honest)
+        pass(mut net, 0)
+        let peers = [join(mut net, .Silent) for _ in 0..2]
+        let time = block_at(net, 489).timestamp()
+        for peer in peers {
+            let head = head_at(net, 510)
+            reply(mut net, peer, head)
+        }
+        assert net.sync.heads().number == 489 && net.sync.status(time, 3) == .Syncing
+        for number in [456u32, 488, 489] {
+            for peer in peers {
+                let block = block_at(net, number)
+                announce(mut net, peer, block)
+            }
+            assert net.sync.status(time, 3) == .Syncing
+        }
+    }
+}
+
+test "peers from before the last macro block don't count" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 488)?
+        let _ = join(mut net, .Honest)
+        let _ = join_node(mut net, Node { peer: 0, manner: .Honest, lag: 1, delay: 0 })
+        pass(mut net, 0)
+        assert net.sync.heads().number == 488 && net.sync.peers[1].agrees == .None
+        let time = block_at(net, 488).timestamp()
+        assert net.sync.status(time, 1) == .Synced && net.sync.status(time, 2) == .Waiting
+        leave(mut net, 1)
+        assert net.sync.status(time, 1) == .Connecting
+    }
+}

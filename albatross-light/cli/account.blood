@@ -1,0 +1,268 @@
+/// The command `account`.
+namespace albatross_light.cli
+
+/// The arguments of `account`.
+@derive(cli.Command)
+priv struct Owned {
+    @cli.Command(positional: true, help: "The network")
+    network: Network
+    owners: Owners
+    reach: Reach
+}
+
+/// Whom to look up.
+@derive(cli.Command)
+priv struct Owners {
+    @cli.Command(
+        positional: true, value_name: "ADDRESS"
+        help: "An address, with or without spaces and quotes. Nodes learn that you ask for it"
+    )
+    first: str
+    @cli.Command(positional: true, value_name: "ADDRESS", help: "More of it, or other addresses, up to 20 altogether")
+    more: Vec<str>
+}
+
+priv const MAX_SHOWN: u64 = 20
+
+/// Shows what addresses own. Returns the exit status.
+priv fn show_accounts(plan: Owned) -> u8 needs { System } fails { std.sys.IoError } {
+    let addresses = chosen_addresses(plan.owners) catch {
+        Unusable { reason } => {
+            complain(reason)
+            return 1
+        }
+    }
+    in_session(plan.network, plan.reach, .Accounts(addresses))?
+}
+
+priv fn chosen_addresses(owners: Owners) -> Vec<albatross_light.account.Address> fails { Unusable } {
+    let operands: Vec<str> = [owners.first.clone()]
+    operands.append_cloned(owners.more)
+    let addresses = read_addresses(operands)?
+    if addresses.is_empty() { fail Unusable { reason: "there is no address" } }
+    if addresses.len() > MAX_SHOWN {
+        let count = addresses.len()
+        fail Unusable { reason: "these are $count addresses, but only $MAX_SHOWN can be looked up at a time" }
+    }
+    if addresses.contains(albatross_light.account.STAKING_CONTRACT) {
+        fail Unusable {
+            reason: "the staking contract holds the stakes of everybody: look up the owner of a stake instead"
+        }
+    }
+    addresses
+}
+
+/// Tells what addresses own as soon as it is proven, and then waits until that is final if `waits`. Returns the exit
+/// status.
+priv fn tell_accounts(mut s: Session, addresses: Vec<albatross_light.account.Address>, waits: bool) -> u8
+    needs { System }
+    fails { Stop, std.sys.IoError }
+{
+    catch_up(mut s)?
+    let question = s.client.ask_accounts(addresses)
+    defer s.client.forget_question(question)
+    let told: Option<Told> = .None
+    // Whether its block was replaced, if it isn't sure any more that the block is in the chain.
+    let was_replaced: Option<bool> = .None
+    loop {
+        let finding = next_finding(mut s, question) catch {
+            Stop.Interrupted if told is .Some(_) && was_replaced is .None => return 0
+            other => {
+                doubt(told, was_replaced)
+                fail other
+            }
+        }
+        match finding {
+            .Accounts { as_of, holdings } => {
+                let now = Told { as_of, holdings }
+                let policy = s.client.chain().policy()
+                std.sys.Stdio.write_out(accounts_text(now, told, was_replaced == .Some(true), policy))?
+                if as_of.is_final || !waits { return 0 }
+                told = .Some(now)
+                was_replaced = .None
+            }
+            .Revoked { is_replaced, .. } => was_replaced = .Some(is_replaced)
+            .Unanswered(why) => {
+                doubt(told, was_replaced)
+                complain(silence_text(why))
+                return 1
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What was proven about addresses, and for which block.
+priv struct Told { as_of: albatross_light.lookup.AsOf, holdings: Vec<albatross_light.lookup.Holdings> }
+
+/// Says so if what was shown doesn't count any more.
+priv fn doubt(told: Option<Told>, was_replaced: Option<bool>) needs { std.sys.Stdio } {
+    let .Some(before) = told else { return }
+    let .Some(is_replaced) = was_replaced else { return }
+    complain("${fate_text(before.as_of.number, is_replaced)}, so what was shown for it may be wrong")
+}
+
+/// What has become of a block if what was shown for it doesn't count any more.
+priv fn fate_text(number: u32, was_replaced: bool) -> str {
+    if was_replaced { return "block $number was replaced" }
+    "this program has missed some blocks and can't tell whether block $number is still in the chain"
+}
+
+/// The same, as the first line of a page that shows what is proven instead.
+priv fn turn_text(number: u32, was_replaced: bool) -> str {
+    "${fate_text(number, was_replaced)}${if was_replaced { ", and now this is true" } else { ". This is proven now:" }}"
+}
+
+/// What there is to say if this is proven `now` and that was told `before`. `was_replaced` is about the block of the
+/// latter.
+priv fn accounts_text(
+    now: Told, before: Option<Told>, was_replaced: bool, policy: albatross_light.block.Policy,
+) -> str {
+    let page = ""
+    if before is .Some(old) {
+        page.push("\n")
+        if old.as_of.hash == now.as_of.hash {
+            // It was replaced for a moment, but is back.
+            if !now.as_of.is_final { return "" }
+            push_fact(mut page, "final", "block ${now.as_of.number} can't be replaced any more")
+            return page
+        }
+        let number = old.as_of.number
+        if old.holdings == now.holdings {
+            page.push("${fate_text(number, was_replaced)}, but all is as before\n\n")
+            push_as_of(mut page, now.as_of)
+            return page
+        }
+        page.push("${turn_text(number, was_replaced)}\n\n")
+    }
+    for h in now.holdings {
+        push_holdings(mut page, h, now.as_of, policy)
+        page.push("\n")
+    }
+    push_as_of(mut page, now.as_of)
+    page
+}
+
+/// Adds for which block something is proven, and how sure that is.
+priv fn push_as_of(mut page: str, as_of: albatross_light.lookup.AsOf) {
+    push_fact(mut page, "as of", "block ${as_of.number}, ${moment_text(as_of.time)}")
+    push_fact(mut page, "", certainty_text(as_of))
+}
+
+priv fn certainty_text(as_of: albatross_light.lookup.AsOf) -> str {
+    if as_of.is_final { return "final" }
+    match as_of.backers {
+        0 => "not final yet, no other validator has built on it so far",
+        1 => "not final yet, 1 validator has built on it",
+        count => "not final yet, $count validators have built on it",
+    }
+}
+
+/// Adds what an address owns.
+priv fn push_holdings(
+    mut page: str, h: albatross_light.lookup.Holdings, as_of: albatross_light.lookup.AsOf,
+    policy: albatross_light.block.Policy,
+) {
+    page.push("${h.address.to_text()}\n")
+    match h.account {
+        .None => {
+            push_fact(mut page, "account", "none")
+            push_fact(mut page, "balance", nim(0))
+        }
+        .Some(.Basic { balance }) => {
+            push_fact(mut page, "account", "basic")
+            push_fact(mut page, "balance", nim(balance))
+        }
+        .Some(.Vesting(contract)) => push_vesting(mut page, contract, as_of.time)
+        .Some(.Htlc(contract)) => push_time_lock(mut page, contract, as_of.time)
+    }
+    if h.staker is .Some(staker) { push_stake(mut page, staker, h.delegate, as_of, policy) }
+    if h.validator is .Some(validator) {
+        push_fact(mut page, "validator", validator_state(validator, as_of, policy))
+        push_fact(mut page, "its stake", "${nim(validator.total_stake)}, with its deposit of ${nim(validator.deposit)}")
+        push_fact(mut page, "stakers", "${validator.stakers}")
+        push_fact(mut page, "rewards go to", validator.reward_address.to_text())
+    }
+}
+
+/// Adds a vesting contract. The time is that of the block.
+priv fn push_vesting(mut page: str, contract: albatross_light.account.VestingContract, time: u64) {
+    push_fact(mut page, "account", "vesting contract")
+    push_fact(mut page, "balance", nim(contract.balance))
+    push_fact(mut page, "owner", contract.owner.to_text())
+    let released = contract.available(time)
+    push_fact(mut page, "can be spent", nim(released))
+    // Otherwise there are no steps to wait for.
+    if released == contract.balance { return }
+    let steps = std.u64.saturating_sub(time, contract.start_time) / contract.time_step
+    let next = time_of_step(contract, steps.saturating_add(1))
+    let gain = contract.available(next) - released
+    if gain > 0 { push_fact(mut page, "next release", "${nim(gain)} on ${moment_text(next)}") }
+    let last = (contract.total_amount + contract.step_amount - 1) / contract.step_amount
+    push_fact(mut page, "all released", "on ${moment_text(time_of_step(contract, last))}")
+}
+
+priv fn time_of_step(contract: albatross_light.account.VestingContract, step: u64) -> u64 {
+    std.u64.saturating_add(contract.start_time, std.u64.saturating_mul(step, contract.time_step))
+}
+
+/// Adds a hashed time lock. The time is that of the block.
+priv fn push_time_lock(mut page: str, contract: albatross_light.account.HashedTimeLock, time: u64) {
+    push_fact(mut page, "account", "hashed time lock")
+    push_fact(mut page, "balance", nim(contract.balance))
+    let timeout = moment_text(contract.timeout)
+    let (first, last) = if contract.has_expired(time) {
+        ("could have it with the secret until $timeout", "can have it back")
+    } else {
+        ("can have it with the secret until $timeout", "can have it back after that")
+    }
+    push_fact(mut page, "recipient", contract.recipient.to_text())
+    push_fact(mut page, "", first)
+    if contract.hash_count > 1 {
+        let part = nim(contract.released_by(1))
+        push_fact(mut page, "", "the first of ${contract.hash_count} secrets is good for $part, the last for all")
+    }
+    push_fact(mut page, "sender", contract.sender.to_text())
+    push_fact(mut page, "", last)
+}
+
+/// Adds a stake. `delegate` is the validator that it is for, if there still is one.
+priv fn push_stake(
+    mut page: str, staker: albatross_light.account.Staker, delegate: Option<albatross_light.account.Validator>,
+    as_of: albatross_light.lookup.AsOf, policy: albatross_light.block.Policy,
+) {
+    push_fact(mut page, "active stake", nim(staker.active))
+    if staker.inactive > 0 {
+        let release = staker.release(delegate, policy) ?? 0
+        let note = if release > as_of.number {
+            " from block $release on, ${about_when(release, as_of.number, as_of.time)}"
+        } else {
+            ""
+        }
+        push_fact(mut page, "inactive stake", "${nim(staker.inactive)}, can be retired$note")
+    }
+    if staker.retired > 0 { push_fact(mut page, "retired stake", "${nim(staker.retired)}, can be paid out") }
+    let .Some(delegation) = staker.delegation else {
+        push_fact(mut page, "delegated to", "nobody")
+        return
+    }
+    push_fact(mut page, "delegated to", delegation.to_text())
+    let state = if delegate is .Some(validator) { validator_state(validator, as_of, policy) } else { "gone" }
+    push_fact(mut page, "", "this validator is $state")
+}
+
+/// What a validator is up to, for a sentence.
+priv fn validator_state(
+    v: albatross_light.account.Validator, as_of: albatross_light.lookup.AsOf, policy: albatross_light.block.Policy,
+) -> str {
+    let number = as_of.number
+    if v.retired { return "retired" }
+    if v.end_of_jail(policy) is .Some(free) && number < free {
+        return "in jail until block $free, ${about_when(free, number, as_of.time)}"
+    }
+    match v.inactive_from {
+        .None => "active",
+        .Some(from) if from > number => "active until block $from, ${about_when(from, number, as_of.time)}",
+        .Some(from) => "inactive since block $from",
+    }
+}

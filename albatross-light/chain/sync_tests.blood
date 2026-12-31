@@ -1,0 +1,162 @@
+namespace albatross_light.chain
+
+test "only election blocks start a pico sync" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (chain, blocks) = opening("macro_sync", 3)?
+        let checkpoint = macro_in(blocks[2])?
+        assert !checkpoint.is_election(chain.policy())
+        assert outcome(try chain.push_pico_election(checkpoint)) == "InvalidBlock(InvalidBlockType)"
+        assert chain.head().hash() == chain.genesis().hash()
+    }
+}
+
+test "an election block unlike the checkpoint is reported" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (fresh, blocks) = opening("macro_sync", 14)?
+        assert fresh.checkpoint is .None
+        let election = macro_in(blocks[13])?
+        let (hash, number) = (election.hash(), election.header().block_number)
+        let other = albatross_light.block.BlockHash { bytes: [1; 32] }
+        for (trusted, height, reported) in [(hash, number, false), (other, number, true), (other, number + 128, false)] {
+            let chain = fresh.clone()
+            chain.checkpoint = .Some(albatross_light.block.Checkpoint { block_number: height, hash: trusted })
+            let pushed = chain.push_macro(election.clone()) catch { _ => fail std.NotFound {} }
+            // It is only a report: the client goes on.
+            assert pushed.result == .Extended && chain.head().hash() == hash
+            assert pushed.events.len() == (if reported { 3 } else { 2 })
+            if reported { assert pushed.events[2] is .CheckpointMismatch(found) && found == hash }
+        }
+    }
+}
+
+test "the main network has a checkpoint" {
+    let .Some(chain) = Blockchain.new(.MainAlbatross) else { fail std.NotFound {} }
+    assert chain.checkpoint is .Some(checkpoint) && checkpoint.block_number == 67_953_600
+}
+
+test "a reset brings back the first validators" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (chain, blocks) = opening("macro_sync", 14)?
+        let first = fingerprint(chain.validators())
+        for _ in 0..2 {
+            assert outcome(try chain.push_macro(macro_in(blocks[2])?)) == "Extended"
+            assert fingerprint(chain.validators()) == first
+            assert outcome(try chain.push_macro(macro_in(blocks[13])?)) == "Extended"
+            assert fingerprint(chain.validators()) != first
+            chain.reset()
+            assert fingerprint(chain.validators()) == first
+            assert chain.head().hash() == chain.genesis().hash() && chain.store.infos.len() == 1
+            assert chain.election_head().hash() == chain.genesis().hash()
+        }
+    }
+}
+
+test "a macro block is compared to the last macro block, not the last election block" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (chain, blocks) = opening("macro_sync", 14)?
+        assert outcome(try chain.push_macro(macro_in(blocks[2])?)) == "Extended"
+        let checkpoint = chain.macro_head().header().timestamp
+        assert !chain.macro_head().is_election(chain.policy()) && checkpoint > chain.genesis().header().timestamp
+        // The next election block, unsigned. As late as the checkpoint is late enough.
+        let header = macro_in(blocks[13])?.header().to_owned()
+        for (time, refusal) in [(checkpoint - 1, "InvalidTimestamp"), (checkpoint, "InvalidJustification")] {
+            header.timestamp = time
+            let block = albatross_light.block.MacroBlock.new(header.clone(), .None, .None)
+            assert outcome(try chain.push_macro(block)) == "InvalidBlock($refusal)"
+        }
+    }
+}
+
+/// A copy of `block` with a body that its header does not name. No signature covers it.
+priv fn with_wrong_body(block: albatross_light.block.MacroBlock) -> albatross_light.block.MacroBlock {
+    let copy = block.clone()
+    let body = albatross_light.block.MacroBody { transactions: [] }
+    assert body.hash() != block.header().body_root
+    copy.body = .Some(body)
+    copy
+}
+
+test "bodies are dropped even if they are wrong" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (chain, blocks) = opening("macro_sync", 3)?
+        let checkpoint = with_wrong_body(macro_in(blocks[2])?)
+        // Its parent is missing, so this one is made to follow genesis, which the number doesn't.
+        let header = checkpoint.header().to_owned()
+        header.parent_hash = chain.head().hash()
+        let misplaced = albatross_light.block.MacroBlock.new(header, checkpoint.body.clone(), .None)
+        assert outcome(try chain.push(.Macro(misplaced))) == "InvalidBlock(InvalidBlockNumber)"
+        assert outcome(try chain.push_macro(checkpoint)) == "Extended" && chain.macro_head().body is .None
+
+        let (other, trusted) = opening("pico_sync", 8)?
+        let election = with_wrong_body(macro_in(trusted[7])?)
+        assert outcome(try other.push_pico_election(election)) == "Extended" && other.macro_head().body is .None
+    }
+}
+
+/// An election block like the genesis block of `chain`, an epoch later and with one change.
+priv fn next_election(chain: Blockchain, change: (mut albatross_light.block.MacroHeader) -> ())
+    -> albatross_light.block.MacroBlock
+{
+    let header = chain.genesis().header().to_owned()
+    header.block_number += chain.policy().blocks_per_epoch()
+    change(mut header)
+    albatross_light.block.MacroBlock.new(header, .None, .None)
+}
+
+test "a pico sync from a micro block reports a new version" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (fresh, blocks) = opening("forks", 1)?
+        for raised in [0u16, 1, 3] {
+            let chain = fresh.clone()
+            assert outcome(try chain.push(blocks[0].clone())) == "Extended" && !chain.head().is_macro()
+            let election = next_election(chain, { h => h.version += raised })
+            let version = election.header().version
+            let hash = election.hash()
+            let pushed = chain.push_pico_election(election) catch { _ => fail std.NotFound {} }
+            assert pushed.events.len() == (if raised > 0 { 3 } else { 2 })
+            if raised > 0 {
+                assert pushed.events[1] is .ProtocolUpgrade { hash: upgraded, version: new_version }
+                    && upgraded == hash && new_version == version
+            }
+        }
+    }
+}
+
+test "a pico sync looks at the voting keys before the seed" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (chain, blocks) = opening("pico_sync", 5)?
+        // Validators with a voting key that is no point, and then a bad seed as well.
+        let header = macro_in(blocks[4])?.header().to_owned()
+        header.seed = macro_in(blocks[3])?.header().seed
+        assert albatross_light.curve25519.seed_entropy(header.seed).is_none()
+        let block = albatross_light.block.MacroBlock.new(header, .None, .None)
+        assert outcome(try chain.push_pico_election(block)) == "InvalidBlock(InvalidValidators)"
+        assert chain.store.infos.len() == 1
+    }
+}
+
+test "validators may share a voting key" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(RECORDED_AT))
+        let (chain, blocks) = opening("pico_sync", 8)?
+        let election = macro_in(blocks[7])?
+        let .Some(elected) = election.header().elected() else { fail std.NotFound {} }
+        let list = elected.view_of()
+        // Gives the second validator the voting key of the first one.
+        let bytes = blocks[7].encode()
+        let at = std.bytes.find(bytes, 0, bytes.len(), list[1].voting_key)
+        assert at < bytes.len()
+        for i in 0..list[0].voting_key.len() { bytes[at + i] = list[0].voting_key[i] }
+        let shared = macro_in(albatross_light.block.Block.decode(bytes)?)?
+        assert outcome(try chain.push_pico_election(shared)) == "Extended"
+        assert chain.validators().view_of().len() == list.len()
+        assert chain.voters.keys.len() == list.len() - 1
+    }
+}

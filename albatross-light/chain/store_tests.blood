@@ -1,0 +1,81 @@
+namespace albatross_light.chain
+
+test "blocks stay for a batch and election blocks for an epoch" {
+    let policy = albatross_light.block.Policy.unit()
+    assert is_recent(policy, 233, 264) && is_recent(policy, 232, 264) && !is_recent(policy, 231, 264)
+    assert is_recent(policy, 200, 328) && !is_recent(policy, 200, 329)
+    // At the end of the number range nothing overflows.
+    assert is_recent(policy, 4_294_967_294, 4_294_967_295)
+}
+
+/// A block at a height, after `parent`. `mark` makes it differ from others there.
+priv fn info_of(number: u32, parent: albatross_light.block.BlockHash, mark: u8, on_main_chain: bool) -> ChainInfo {
+    let header = albatross_light.block.MicroHeader {
+        network: .UnitAlbatross, version: 1, block_number: number, timestamp: 0, parent_hash: parent, seed: [0; 96]
+        extra_data: [mark], state_root: [0; 32], body_root: [0; 32], diff_root: [0; 32], history_root: [0; 32]
+    }
+    ChainInfo {
+        block: .Micro(albatross_light.block.MicroBlock.new(header, .None)), on_main_chain, main_chain_successor: .None
+        entropy: .None
+    }
+}
+
+/// The hashes at a height, in the order in which they came.
+priv fn hashes_at(store: ChainStore, number: u32) -> Vec<albatross_light.block.BlockHash> {
+    [hash for hash in store.heights.get_view(number) ?? []]
+}
+
+/// Adds such a block and returns its hash.
+priv fn add(
+    mut store: ChainStore, number: u32, parent: albatross_light.block.BlockHash, mark: u8, on_main_chain: bool,
+) -> albatross_light.block.BlockHash {
+    let info = info_of(number, parent, mark, on_main_chain)
+    let hash = info.block.hash()
+    put(mut store, info)
+    hash
+}
+
+test "of many blocks at one height, only the latest ones beside the main chain are kept" {
+    let root = albatross_light.block.BlockHash { bytes: [7; 32] }
+    let store = new_store(info_of(200, root, 0, true))
+    let first = hashes_at(store, 200)[0]
+    // The one on the main chain comes after three others and stays for good.
+    let hashes = [add(mut store, 201, first, mark, mark == 3) for mark in 0u8..60]
+    assert hashes_at(store, 201).len() == MAX_ASIDE + 1 && store.infos.len() == MAX_ASIDE + 2
+    let kept: Vec<u64> = [i for i in 0u64..60 if store.infos.contains(hashes[i])]
+    let wanted: Vec<u64> = [3]
+    for i in 60 - MAX_ASIDE..60 { wanted.push(i) }
+    assert kept == wanted
+    assert info_at(store, 201) is .Some(info) && info.block.hash() == hashes[3]
+    // Each height has its own.
+    let _ = add(mut store, 202, hashes[59], 0, false)
+    assert store.infos.len() == MAX_ASIDE + 3
+}
+
+test "what follows a forgotten block is forgotten too" {
+    let root = albatross_light.block.BlockHash { bytes: [7; 32] }
+    let store = new_store(info_of(200, root, 0, true))
+    let first = hashes_at(store, 200)[0]
+    let old = add(mut store, 201, first, 0, false)
+    let other = add(mut store, 201, first, 1, false)
+    // A branch that forks again, next to one that has nothing to do with it.
+    let a = add(mut store, 202, old, 0, false)
+    let b = add(mut store, 202, old, 1, false)
+    let c = add(mut store, 202, other, 2, false)
+    let d = add(mut store, 203, b, 0, false)
+    let e = add(mut store, 203, c, 1, false)
+    let f = add(mut store, 204, d, 0, false)
+    for mark in 2u8..MAX_ASIDE.to_u8() { let _ = add(mut store, 201, first, mark, false) }
+    for hash in [old, other, a, b, c, d, e, f] { assert store.infos.contains(hash) }
+
+    let _ = add(mut store, 201, first, 100, false)
+    for hash in [old, a, b, d, f] { assert !store.infos.contains(hash) }
+    for hash in [other, c, e] { assert store.infos.contains(hash) }
+    for (height, count) in [(200u32, 1u64), (201, MAX_ASIDE), (202, 1), (203, 1)] {
+        assert hashes_at(store, height).len() == count
+    }
+    assert !store.heights.contains(204)
+    // The same at the end of the number range.
+    let last = [add(mut store, std.u32.MAX, first, mark, false) for mark in 0u8..=MAX_ASIDE.to_u8()]
+    assert !store.infos.contains(last[0]) && store.infos.contains(last[1])
+}

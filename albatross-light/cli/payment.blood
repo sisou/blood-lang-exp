@@ -1,0 +1,188 @@
+/// What the command `send` does once a payment is signed: it hands it to nodes and tells what becomes of it.
+///
+/// From here on, the payment can get into the chain until its last block, whatever happens to this program. So all that
+/// is said has to be true then as well, and nothing may invite the user to pay the same again too early.
+namespace albatross_light.cli
+
+/// The exit status if it isn't known whether a payment has arrived or still will.
+priv const UNSURE: u8 = 3
+
+/// How often to tell that the payment still isn't in the chain.
+priv const REMINDER: u64 = 60_000_000_000
+
+/// A payment that nodes may have, and what the user was told about it.
+@derive(Copy)
+priv struct Followed {
+    /// The number of the question.
+    question: u64
+    fee: u64
+    /// The number of the last block that can have it.
+    last: u32
+    /// Whether a node may have got it.
+    is_sent: bool = false
+    /// The number of the block that it is in, as far as that was told.
+    place: Option<u32> = .None
+    /// When to tell that it still isn't in the chain.
+    due: u64
+}
+
+/// Hands a payment to nodes until it is in the chain for good or can't get into it any more. `head` is the number of
+/// our last block when it was signed. Returns the exit status.
+priv fn follow_payment(
+    mut s: Session, plan: Plan, move signed: albatross_light.transaction.Signed, head: u32,
+) -> u8 needs { System } {
+    let hash = signed.hash
+    let last = albatross_light.transaction.last_block(signed.transfer.validity_start, s.client.chain().policy())
+    let question = s.client.pay(signed, head)
+    defer s.client.forget_question(question)
+    let p = Followed { question, fee: plan.fee, last, due: std.sys.Clock.now() + GRACE }
+    let status = try { watch_payment(mut s, mut p)? } catch {
+        std.sys.IoError { kind, .. } => {
+            complain("cannot go on: ${kind.message()}")
+            // The client doesn't say any more whether a node has got it.
+            p.is_sent = true
+            // A session doesn't get far after that either.
+            return leave_open(s, plan, hash, p, false)
+        }
+        why => {
+            // The last things that the client has found out may be all that there is to know.
+            let end = tell_findings(mut s, mut p)
+            if end is .Some(status) && status != 0 { complain("stopped") }
+            end ?? {
+                end_early(mut s, why)
+                // Unless the program ends now, a node gets what is on its way to it, also if that wasn't told yet.
+                let is_out = s.client.forget_question(question)
+                if is_out && (why != .Interrupted || goes_on(s)) { p.is_sent = true }
+                return leave_open(s, plan, hash, p, goes_on(s))
+            }
+        }
+    }
+    if status == UNSURE {
+        complain("don't send it again before you know what became of it. This looks it up:")
+        insist("${search_command(plan, hash, goes_on(s))}\n")
+    }
+    status
+}
+
+/// Tells what the user has to know if `send` ends before it's certain what becomes of the payment. Returns the exit
+/// status. `is_inside` is about the command that looks it up, see `search_command`.
+priv fn leave_open(
+    s: Session, plan: Plan, hash: albatross_light.transaction.TransactionHash, p: Followed, is_inside: bool,
+) -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    // Only this program has it, and forgets it now.
+    if !p.is_sent && p.place is .None { return refuse("no node has got the payment") }
+    complain(open_text(p.place, p.last, s.client.chain().macro_head().header().block_number))
+    complain("don't send it again before block ${p.last} is final, and only if this doesn't find it then:")
+    insist("${search_command(plan, hash, is_inside)}\n")
+    UNSURE
+}
+
+/// What can still become of a payment that nodes have got. `place` is the number of the block that it was seen in,
+/// `last` that of the last one that can have it, and `final_head` that of the last final one that our chain has. The
+/// client may be cut off, so there can be later ones.
+priv fn open_text(place: Option<u32>, last: u32, final_head: u32) -> str {
+    let known = "the last known final block is $final_head"
+    match place {
+        .Some(number) if number > final_head => "the payment is in block $number, which isn't final yet: $known"
+        .Some(number) => "the payment was in block $number, and it isn't known yet whether that one was replaced"
+        .None if last > final_head => "the payment can still arrive until block $last is final: $known"
+        .None => "no block after $last can have the payment, but it isn't known yet whether one up to there has it"
+    }
+}
+
+/// The command that shows what became of a payment. If the session goes on, it is one for its prompt. Otherwise, it's
+/// for the shell that has started this program, with the options that lead to the same network.
+priv fn search_command(plan: Plan, hash: albatross_light.transaction.TransactionHash, is_inside: bool) -> str
+    needs { std.sys.Env }
+{
+    if is_inside { return "transaction ${hash.to_hex()}" }
+    let reach = plan.reach
+    let words: Vec<str> = ["albatross-light", "transaction", network_word(plan.network), hash.to_hex()]
+    if std.sys.Env.arg0_bytes() is .Some(name) { words[0] = shell_word(name) }
+    for node in reach.node { words.push("--node=${shell_word(std.bytes.of_str(node))}") }
+    if reach.genesis is .Some(path) { words.push("--genesis=${shell_word(path.view_of())}") }
+    if reach.roots is .Some(path) { words.push("--roots=${shell_word(path.view_of())}") }
+    std.text.join(words, " ")
+}
+
+/// Tells what becomes of a payment, and returns the exit status when that is certain.
+priv fn watch_payment(mut s: Session, mut p: Followed) -> u8 needs { System } fails { Stop, std.sys.IoError } {
+    loop {
+        if tell_findings(mut s, mut p) is .Some(status) { return status }
+        if std.sys.Clock.now() >= p.due {
+            p.due = std.sys.Clock.now() + REMINDER
+            if s.client.status() == .Synced && p.place is .None {
+                std.sys.Stdio.eprintln(reminder_text(p.is_sent, head_number(s), p.last))
+            }
+        }
+        go_on(mut s, .Some(p.due))?
+    }
+}
+
+/// Tells what the client has found out about a payment since the last time. Returns the exit status if it's certain now
+/// what has become of it.
+priv fn tell_findings(mut s: Session, mut p: Followed) -> Option<u8> needs { std.sys.Stdio, std.sys.Clock } {
+    while take_finding(mut s, p.question) is .Some(finding) {
+        let .Payment(state) = finding else { continue }
+        p.due = std.sys.Clock.now() + REMINDER
+        if state is .Sent(nodes) {
+            p.is_sent = true
+            std.sys.Stdio.eprintln("handed to nodes over ${counted(nodes, "connection")}")
+            continue
+        }
+        // Whoever has stopped to read this can still learn from the exit status how it ends.
+        let text = state_text(state, p.fee, p.place)
+        std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { std.sys.IoError { .. } => insist(text) }
+        match state {
+            .Included { number, .. } => p.place = .Some(number)
+            .Reverted(_) => p.place = .None
+            .Final { succeeded, .. } => return .Some(if succeeded { 0 } else { 1 })
+            .Expired(_) => return .Some(1)
+            .Unknown { .. } => return .Some(UNSURE)
+            .Sent(_) => {}
+        }
+    }
+    .None
+}
+
+/// How the payment is doing. `place` is the number of the block that it was in so far, as in `Followed`.
+priv fn state_text(state: albatross_light.lookup.PaymentState, fee: u64, place: Option<u32>) -> str {
+    let page = ""
+    match state {
+        .Sent(_) => {}
+        .Included { number, succeeded: true } => push_fact(mut page, "in the chain", "block $number, not final yet")
+        .Included { number, succeeded: false } =>
+            push_fact(mut page, "failed", "in block $number, ${cost_text(fee)}, not final yet")
+        .Reverted(number) =>
+            push_fact(mut page, "out again", "block $number was replaced, and the payment waits for another one")
+        .Final { number, succeeded: true } => push_fact(mut page, "final", "it has arrived in block $number")
+        .Final { number, succeeded: false } => {
+            push_fact(mut page, "final", "it has failed in block $number, ${cost_text(fee)}")
+        }
+        .Expired(last) => {
+            push_fact(mut page, "expired", "it didn't get into the chain until block $last, and now it never will")
+            push_fact(mut page, "", "nothing was paid, and it can be sent again")
+        }
+        .Unknown { last, missing } => {
+            let blocks = "not all blocks from $missing to $last could be looked at"
+            push_fact(mut page, "unknown", "$blocks, and it can be in one of them")
+            if place is .Some(number) {
+                push_fact(mut page, "", "it was in block $number, but that one may have been replaced")
+            }
+        }
+    }
+    page
+}
+
+/// What to say if nothing has happened for a while.
+priv fn reminder_text(is_sent: bool, head: u32, last: u32) -> str {
+    if head >= last {
+        return "no later block can have the payment: this is block $head, and block $last has to be final"
+    }
+    let what = if is_sent {
+        "the payment hasn't been seen in the chain yet"
+    } else {
+        "no connected node takes payments so far"
+    }
+    "$what: this is block $head, and it can get in until block $last"
+}

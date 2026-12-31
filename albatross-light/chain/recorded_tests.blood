@@ -1,0 +1,125 @@
+namespace albatross_light.chain
+
+@timeout(ms: 120_000)
+test "recorded forks replay" {
+    provide { std.sys.SystemFs } {
+        let done = replay("forks")?
+        assert done == Replayed { pushes: 65, undecodable: 0, events: 67, resets: 1, queries: 4207 }
+    }
+}
+
+// It has almost a hundred BLS signatures, which take half a minute at -O0.
+@tag("slow")
+@timeout(ms: 180_000)
+test "recorded long chain replays" {
+    provide { std.sys.SystemFs } {
+        let done = replay("long_chain")?
+        assert done == Replayed { pushes: 424, undecodable: 0, events: 439, resets: 0, queries: 3836 }
+    }
+}
+
+@timeout(ms: 120_000)
+test "recorded rebranches to macro blocks replay" {
+    provide { std.sys.SystemFs } {
+        let done = replay("rebranch_to_macro")?
+        assert done == Replayed { pushes: 140, undecodable: 0, events: 144, resets: 0, queries: 1538 }
+    }
+}
+
+@timeout(ms: 120_000)
+test "recorded macro sync replays" {
+    provide { std.sys.SystemFs } {
+        let done = replay("macro_sync")?
+        assert done == Replayed { pushes: 51, undecodable: 0, events: 45, resets: 0, queries: 1869 }
+    }
+}
+
+@timeout(ms: 120_000)
+test "recorded pico sync replays" {
+    provide { std.sys.SystemFs } {
+        let done = replay("pico_sync")?
+        assert done == Replayed { pushes: 48, undecodable: 0, events: 43, resets: 0, queries: 1029 }
+    }
+}
+
+@timeout(ms: 120_000)
+test "recorded rejections of version 1 replay" {
+    provide { std.sys.SystemFs } {
+        let done = replay("rejections_v1")?
+        assert done == Replayed { pushes: 224, undecodable: 1, events: 135, resets: 0, queries: 1042 }
+    }
+}
+
+@timeout(ms: 120_000)
+test "recorded rejections of version 2 replay" {
+    provide { std.sys.SystemFs } {
+        let done = replay("rejections_v2")?
+        assert done == Replayed { pushes: 224, undecodable: 1, events: 134, resets: 0, queries: 1042 }
+    }
+}
+
+// The chain whose history is in `history.json`.
+@timeout(ms: 120_000)
+test "recorded chain with transactions replays" {
+    provide { std.sys.SystemFs } {
+        let done = replay("history")?
+        assert done == Replayed { pushes: 81, undecodable: 0, events: 93, resets: 0, queries: 0 }
+    }
+}
+
+// The other chains have four or five validators. Here 64 sign, so that the votes are sums of many keys.
+@timeout(ms: 120_000)
+test "recorded votes of many validators replay" {
+    provide { std.sys.SystemFs } {
+        let done = replay("many_validators")?
+        assert done == Replayed { pushes: 8, undecodable: 0, events: 9, resets: 0, queries: 387 }
+    }
+}
+
+// Here the state roots are those of real accounts, for the tests of proofs.
+@timeout(ms: 120_000)
+test "recorded blocks with accounts replay" {
+    provide { std.sys.SystemFs } {
+        let done = replay("accounts")?
+        assert done == Replayed { pushes: 35, undecodable: 0, events: 36, resets: 0, queries: 0 }
+    }
+}
+
+// The recording of the test network has one long chain, which takes two minutes at -O0. These parts of it
+// can run at the same time. Each trusts the last block that the part before it has checked.
+
+@tag("slow")
+@timeout(ms: 180_000)
+test "recorded test network replays: elections with version 1" {
+    provide { std.sys.SystemFs } {
+        let done = replay_testnet(0, 115)?
+        assert done == Replayed { pushes: 115, undecodable: 0, events: 230, resets: 0, queries: 0 }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 180_000)
+test "recorded test network replays: the change to version 2" {
+    provide { std.sys.SystemFs } {
+        let done = replay_testnet(115, 230)?
+        assert done == Replayed { pushes: 115, undecodable: 0, events: 231, resets: 0, queries: 0 }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 180_000)
+test "recorded test network replays: elections with version 2" {
+    provide { std.sys.SystemFs } {
+        let done = replay_testnet(230, 345)?
+        assert done == Replayed { pushes: 115, undecodable: 0, events: 230, resets: 0, queries: 0 }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 180_000)
+test "recorded test network replays: the last elections, a checkpoint, and every block after it" {
+    provide { std.sys.SystemFs } {
+        let done = replay_testnet(345, 618)?
+        assert done == Replayed { pushes: 273, undecodable: 0, events: 340, resets: 0, queries: 0 }
+    }
+}

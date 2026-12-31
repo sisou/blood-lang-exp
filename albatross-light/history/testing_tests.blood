@@ -1,0 +1,197 @@
+/// Helpers for the tests in this folder.
+namespace albatross_light.history
+
+/// The bytes that a JSON field holds in hex.
+priv fn bytes_of(c: std.json.Cursor, key: str) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    std.enc.hex_decode_vec(c.field(key)?.as_str()?)?
+}
+
+priv fn hash_of(c: std.json.Cursor, key: str) -> [u8; 32] fails { std.json.Bad, std.Malformed } {
+    albatross_light.testkit.unhex_32(c.field(key)?.as_str()?)?
+}
+
+priv fn address_of(c: std.json.Cursor, key: str) -> albatross_light.account.Address
+    fails { std.json.Bad, std.Malformed }
+{
+    let address = albatross_light.account.Address { bytes: [0; 20] }
+    albatross_light.testkit.unhex_into(c.field(key)?.as_str()?, mut address.bytes)?
+    address
+}
+
+priv fn number_of(c: std.json.Cursor, key: str) -> u32 fails { std.json.Bad } { c.field(key)?.as_u64()?.to_u32() }
+
+priv fn network_of(c: std.json.Cursor) -> albatross_light.block.NetworkId fails { std.json.Bad } {
+    let network = albatross_light.block.NetworkId.from_u8(c.field("network")?.as_u64()?.to_u8())
+    assert network is .Some(_)
+    network ?? .Dummy
+}
+
+/// The entry that upstream described.
+priv fn described(c: std.json.Cursor) -> Entry fails { std.json.Bad, std.Malformed } {
+    Entry {
+        network: network_of(c)?
+        block_number: number_of(c, "block_number")?
+        block_time: c.field("block_time")?.as_u64()?
+        what: described_what(c.field("data")?)?
+    }
+}
+
+priv fn described_what(c: std.json.Cursor) -> What fails { std.json.Bad, std.Malformed } {
+    let kind = c.field("kind")?.as_str()?
+    if kind == "transaction" {
+        let transaction = described_transaction(c)?
+        return .Transaction(albatross_light.transaction.Executed {
+            succeeded: c.field("succeeded")?.as_bool()?, transaction,
+        })
+    }
+    let validator = address_of(c, "validator")?
+    if kind == "reward" {
+        return .Reward { validator, recipient: address_of(c, "recipient")?, value: c.field("value")?.as_u64()? }
+    }
+    let offense_block = number_of(c, "offense_block")?
+    if kind == "penalize" { return .Penalty { validator, slot: number_of(c, "slot")?.to_u16(), offense_block } }
+    if kind == "jail" {
+        let slots = described_slots(c.field("slots")?)?
+        let new_epoch_slots: Option<Slots> =
+            if c.opt_field("new_epoch_slots")? is .Some(new) { .Some(described_slots(new)?) } else { .None }
+        return .Jail { validator, slots, offense_block, new_epoch_slots }
+    }
+    assert kind == "equivocation"
+    let of = c.field("of")?.as_str()?
+    if of == "fork" { return .Equivocation { validator, offense_block, offense: .Fork } }
+    let round = number_of(c, "round")?
+    if of == "double_proposal" { return .Equivocation { validator, offense_block, offense: .DoubleProposal(round) } }
+    assert of == "double_vote"
+    let step: Step = match c.field("step")?.as_u64()? { 2 => .Propose, 3 => .Prevote, _ => .Precommit }
+    .Equivocation { validator, offense_block, offense: .DoubleVote { round, step } }
+}
+
+priv fn described_slots(c: std.json.Cursor) -> Slots fails { std.json.Bad } {
+    Slots { first: c.index(0)?.as_u64()?.to_u16(), end: c.index(1)?.as_u64()?.to_u16() }
+}
+
+priv fn described_transaction(c: std.json.Cursor) -> albatross_light.transaction.Transaction
+    fails { std.json.Bad, std.Malformed }
+{
+    let sender_type = albatross_light.account.AccountType.of(number_of(c, "sender_type")?.to_u8())
+    let recipient_type = albatross_light.account.AccountType.of(number_of(c, "recipient_type")?.to_u8())
+    assert sender_type is .Some(_) && recipient_type is .Some(_)
+    albatross_light.transaction.Transaction {
+        sender: address_of(c, "sender")?
+        sender_type: sender_type ?? .Basic
+        sender_data: bytes_of(c, "sender_data")?
+        recipient: address_of(c, "recipient")?
+        recipient_type: recipient_type ?? .Basic
+        recipient_data: bytes_of(c, "recipient_data")?
+        value: c.field("value")?.as_u64()?
+        fee: c.field("fee")?.as_u64()?
+        validity_start: number_of(c, "validity_start_height")?
+        network: network_of(c)?
+        flags: number_of(c, "flags")?.to_u8()
+    }
+}
+
+/// Reads one entry, and tells how many bytes it took.
+priv fn parse(bytes: [u8]) -> Result<(Entry, u64), albatross_light.block.DecodeError> {
+    let r = std.bytes.Reader.new(bytes)
+    match move (try Entry.decode(mut r)) {
+        .Ok(entry) => .Ok((entry, r.pos())),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// An entry from `history.json` and its bytes.
+priv struct Sample { note: str, bytes: Vec<u8>, entry: Entry, hash: str, leaf: [u8; 32] }
+
+/// One or more entries of each kind.
+priv fn samples() -> Vec<Sample> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let raw = albatross_light.testkit.load("history.json")?
+    let cases = std.json.Cursor.new(raw).field("transactions")?
+    let samples: Vec<Sample> = []
+    while cases.next_elem()? is .Some(c) {
+        samples.push(Sample {
+            note: c.field("note")?.as_str()?, bytes: bytes_of(c, "bytes")?, entry: described(c.field("content")?)?
+            hash: c.field("hash")?.as_str()?, leaf: hash_of(c, "leaf")?
+        })
+    }
+    samples
+}
+
+/// The hash above some leaves: a whole tree, a peak, or some peaks at the right end. All but the last level below it is
+/// split at a power of two.
+priv fn above(leaves: [[u8; 32]]) -> [u8; 32] {
+    if leaves.len() == 1 { return leaves[0] }
+    let half: u64 = 1
+    while 2 * half < leaves.len() { half *= 2 }
+    node(leaves.len(), above(leaves[..half]), above(leaves[half..]))
+}
+
+/// How many nodes a tree with so many leaves has.
+priv fn size_of(leaves: u64) -> u64 { 2 * leaves - leaves.popcount() }
+
+/// The widths of the peaks of a tree with so many leaves, from left to right.
+priv fn widths_of(leaves: u64) -> Vec<u64> {
+    let widths: Vec<u64> = []
+    for i in 0u64..64 {
+        let width: u64 = 1 << (63 - i)
+        if leaves & width != 0 { widths.push(width) }
+    }
+    widths
+}
+
+/// The nodes that upstream sends to prove some leaves of a tree. `wanted` has their places, in order. If `joined`,
+/// all peaks to the right of the last wanted leaf are one node, else each is a node of its own.
+priv fn nodes_for(leaves: [[u8; 32]], wanted: Vec<u64>, joined: bool) -> Vec<[u8; 32]> {
+    let nodes: Vec<[u8; 32]> = []
+    let last = wanted[wanted.len() - 1]
+    let first: u64 = 0
+    for width in widths_of(leaves.len()) {
+        if first > last {
+            if joined {
+                nodes.push(above(leaves[first..]))
+                return nodes
+            }
+            nodes.push(above(leaves[first..first + width]))
+        } else if wanted.any({ place => place >= first && place < first + width }) {
+            // The wanted leaves and those above them, one height after the other.
+            let level = [place - first for place in wanted if place >= first && place < first + width]
+            let below: u64 = 1
+            while below < width {
+                for place in level {
+                    let sibling = place ^ 1
+                    if !level.contains(sibling) {
+                        let start = first + sibling * below
+                        nodes.push(above(leaves[start..start + below]))
+                    }
+                }
+                level = [place / 2 for place in level]
+                level.dedup()
+                below *= 2
+            }
+        } else {
+            nodes.push(above(leaves[first..first + width]))
+        }
+        first += width
+    }
+    nodes
+}
+
+/// Checks a proof whose entries are only known by their hashes. The places and the hashes belong together.
+priv fn root_with(size: u64, nodes: Vec<[u8; 32]>, places: Vec<u64>, hashes: Vec<[u8; 32]>)
+    -> Result<[u8; 32], BadProof>
+{
+    try root_of(size, nodes.clone(), [Known { place: places[i], hash: hashes[i] } for i in 0..places.len()])
+}
+
+/// The bytes of a proof whose entries are given by their bytes.
+priv fn encode_proof(size: u64, nodes: Vec<[u8; 32]>, positions: Vec<u64>, entries: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    albatross_light.block.push_varint(mut out, size)
+    albatross_light.block.push_varint(mut out, nodes.len())
+    for hash in nodes { out.push_bytes(hash) }
+    albatross_light.block.push_varint(mut out, positions.len())
+    for position in positions { albatross_light.block.push_varint(mut out, position) }
+    albatross_light.block.push_varint(mut out, entries.len())
+    for bytes in entries { out.push_bytes(bytes) }
+    out
+}

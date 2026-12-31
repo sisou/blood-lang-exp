@@ -1,0 +1,84 @@
+namespace albatross_light.cli
+
+test "a replay shows every step" {
+    let recording = provide { std.sys.SystemFs } { albatross_light.testkit.load_steps("forks", 8)? }
+    provide { Sandbox } {
+        std.sys.write_text("forks.json", recording)?
+        let ran = run(["replay", "forks.json"])?
+        assert ran.status == 0 && ran.err == ""
+        assert ran.out == """
+            forks.json: "forks" on UnitAlbatross, clock at 2027-01-15T08:00:00Z
+             step  op       height  result                         head           upstream  note
+                1  push        201  Extended                        201 eb9bdf7c  same
+                2  push        202  Extended                        202 b6f42ffd  same
+                3  push        203  Extended                        203 b44a45f1  same      a1
+                4  push        203  Known                           203 b44a45f1  same      a1 again
+                5  push        204  Orphan                          203 b44a45f1  same      b2 before its parent
+                6  push        203  Forked                          203 b44a45f1  same      b1
+                7  push        203  Known                           203 b44a45f1  same      b1 again
+                8  query            350 questions skipped
+            forks.json: 7 steps replayed in 0.00 s, all as upstream; 350 questions in 1 step skipped
+
+            """
+    }
+}
+
+test "a replay goes through all files" {
+    let recording = provide { std.sys.SystemFs } { albatross_light.testkit.load_steps("macro_sync", 2)? }
+    provide { Sandbox } {
+        std.sys.write_text("good.json", recording)?
+        std.sys.write_text("cut.json", recording[..recording.len() - 1])?
+        std.sys.Stdio.Capture.feed_text(recording)
+        let ran = run(["replay", "good.json", "cut.json", "nowhere.json", "-"])?
+        assert ran.status == 1
+        assert ran.err == """
+            albatross-light: cut.json: not a recording: expected `,` or `}` at byte ${recording.len() - 1}
+            albatross-light: nowhere.json: No such file or directory
+
+            """
+        assert ran.out.contains("\n    1  macro       360  InvalidBlockNumber              200 3a2c7745  same")
+        assert ran.out.contains("\n\nstandard input: \"macro_sync\" on UnitAlbatross, clock at 2027-01-15T08:00:00Z\n")
+        assert ran.out.ends_with(
+            "\n\n2 of 4 recordings: 4 steps replayed in 0.00 s, all as upstream; 0 questions in 0 steps skipped\n")
+
+        let nothing = run(["replay", "nowhere.json", "cut.json"])?
+        assert nothing.status == 1 && nothing.out == ""
+    }
+}
+
+/// Replays a recording in which some text was replaced.
+priv fn replay_altered(recording: str, from: str, to: str) -> Ran
+    needs {
+        std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl, System
+    }
+    fails { std.Malformed, std.sys.IoError }
+{
+    assert recording.contains(from)
+    std.sys.write_text("altered.json", recording.replace(from, to))?
+    let ran = run(["replay", "altered.json"])?
+    assert ran.status == 1 && ran.err == ""
+    ran
+}
+
+test "a replay reports what is different" {
+    let recording = provide { std.sys.SystemFs } { albatross_light.testkit.load_steps("forks", 2)? }
+    let start = recording.find("eb9bdf7c")?
+    let hash = recording[start..start + 64]
+    let zeros = std.text.repeat("0", 64)
+    provide { Sandbox } {
+        // The escape character must not reach the terminal.
+        let results = replay_altered(recording, "\"result\":\"Extended\"", "\"result\":\"Fo\\u001brked\"")?.out
+        assert results.contains("  201 eb9bdf7c  DIFFERS\n                result  Extended\n")
+        assert results.contains("\n              upstream  Fo\\x1brked\n")
+        assert results.ends_with(": 2 steps replayed in 0.00 s, 2 NOT as upstream; 0 questions in 0 steps skipped\n")
+
+        let events = replay_altered(recording, "\"Extended $hash\"", "\"Stored $hash\",\"Extra\"")?.out
+        assert events.contains("1 NOT as upstream")
+        assert events.contains("\n               event 1  Extended $hash\n              upstream  Stored $hash\n")
+        assert events.contains("\n               event 2  none\n              upstream  Extra\n")
+
+        let heads = replay_altered(recording, "\"head\":\"$hash\"", "\"head\":\"$zeros\"")?.out
+        assert heads.contains("\n                  head  $hash\n              upstream  $zeros\n")
+        assert !heads.contains("macro head")
+    }
+}

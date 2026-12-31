@@ -1,0 +1,55 @@
+namespace albatross_light.block
+
+/// Two micro blocks of the same height that one validator signed.
+/// See `primitives/block/src/equivocation_proof.rs`.
+pub struct ForkProof {
+    priv validator_address: [u8; 20]
+    priv header1: MicroHeader
+    priv header2: MicroHeader
+    priv signature1: [u8; 64]
+    priv signature2: [u8; 64]
+    priv hash1: BlockHash
+    priv hash2: BlockHash
+}
+
+/// A proof against the validator with this address, who made both signatures. The header with the
+/// lower hash goes first, whatever the order here.
+pub fn ForkProof.new(
+    validator_address: [u8; 20],
+    move header1: MicroHeader, signature1: [u8; 64],
+    move header2: MicroHeader, signature2: [u8; 64],
+) -> ForkProof {
+    let hash1 = header1.hash()
+    let hash2 = header2.hash()
+    if std.bytes.cmp(hash1.bytes, hash2.bytes) == .Greater {
+        ForkProof {
+            validator_address, header1: header2, header2: header1,
+            signature1: signature2, signature2: signature1, hash1: hash2, hash2: hash1,
+        }
+    } else {
+        ForkProof { validator_address, header1, header2, signature1, signature2, hash1, hash2 }
+    }
+}
+
+/// The address of the validator who signed two blocks.
+pub fn ForkProof.validator_address(p: ForkProof) -> [u8; 20] { p.validator_address }
+
+/// The height of both blocks.
+pub fn ForkProof.block_number(p: ForkProof) -> u32 { p.header1.block_number }
+
+/// The lower one of the two blocks' hashes.
+pub fn ForkProof.header1_hash(p: ForkProof) -> BlockHash { p.hash1 }
+
+/// The higher one of the two blocks' hashes.
+pub fn ForkProof.header2_hash(p: ForkProof) -> BlockHash { p.hash2 }
+
+/// The proof's bytes on the wire. = `ForkProof::serialize_to_vec`
+pub fn ForkProof.encode(p: ForkProof) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(768)
+    out.push_bytes(p.validator_address)
+    push_micro_header(mut out, p.header1)
+    push_micro_header(mut out, p.header2)
+    out.push_bytes(p.signature1)
+    out.push_bytes(p.signature2)
+    out
+}

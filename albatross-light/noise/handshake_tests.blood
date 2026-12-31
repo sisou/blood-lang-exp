@@ -1,0 +1,181 @@
+namespace albatross_light.noise
+
+priv const STATIC: [u8; 32] = [0x51; 32]
+
+/// A payload as nodes send it, and the id that it proves.
+priv fn honest_payload() -> (Vec<u8>, PeerId) {
+    let identity = Identity.from_seed([3; 32])
+    (write_payload(identity, STATIC), identity.id())
+}
+
+test "the handshake ends as another implementation computed it" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("noise.json")?
+        let dialer = std.json.Cursor.new(raw).field("dialer")?
+        let computed = std.json.Cursor.new(raw).field("computed")?
+        let out: Vec<u8> = []
+        let h = Handshake.start(
+            Identity.from_seed(albatross_light.testkit.unhex_32(dialer.field("identity_seed")?.as_str()?)?),
+            albatross_light.testkit.unhex_32(dialer.field("static_secret")?.as_str()?)?,
+            albatross_light.testkit.unhex_32(dialer.field("ephemeral_secret")?.as_str()?)?,
+            mut out,
+        )
+        assert computed.field("first")?.as_str()?.ends_with(std.enc.hex_str(out))
+        assert std.enc.hex_str(h.payload).ends_with(dialer.field("signature")?.as_str()?)
+        // The node's message comes after 28 bytes about the protocol and its own length.
+        let received = std.enc.hex_decode_vec(computed.field("received")?.as_str()?)?
+        let id = h.read_answer(received.view_of()[30..230])?
+        assert "$id" == computed.field("peer_id")?.as_str()?
+        out.clear()
+        let (sending, receiving) = h.finish(mut out)?
+        assert computed.field("second")?.as_str()?.starts_with(std.enc.hex_str(out))
+        assert std.enc.hex_str(h.symmetric.hash) == computed.field("hash")?.as_str()?
+        assert std.enc.hex_str(sending.key.get()[..]) == computed.field("dialer_key")?.as_str()?
+        assert std.enc.hex_str(receiving.key.get()[..]) == computed.field("node_key")?.as_str()?
+        h.wipe()
+        assert h.ephemeral_secret == [0; 32] && h.static_secret == [0; 32]
+        assert h.symmetric.chain == [0; 32] && h.symmetric.cipher.key.view() == [0; 32]
+    }
+}
+
+test "keys that would make the shared secret zero are refused" {
+    let ones: [u8; 32] = [255; 32]
+    ones[31] = 127
+    let keys: Vec<[u8; 32]> = [
+        [0; 32],
+        b"\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+        // The points of order 8.
+        albatross_light.testkit.unhex_32("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")?,
+        albatross_light.testkit.unhex_32("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157")?,
+    ]
+    // -1, and 0 and 1 as numbers that are larger than necessary.
+    for low in [0xecu8, 0xed, 0xee] {
+        let key = ones
+        key[0] = low
+        keys.push(key)
+    }
+    for i in 0..keys.len() {
+        // The top bit has no meaning.
+        let same = keys[i]
+        same[31] |= 128
+        for key in [keys[i], same] {
+            for secret in [[1u8; 32], STATIC] {
+                let s = Symmetric.new()
+                assert (try s.mix_key(secret, key)) == .Err(.BadHandshake)
+            }
+        }
+    }
+    let s = Symmetric.new()
+    s.mix_key(STATIC, std.crypto.x25519_public([1; 32]))?
+}
+
+test "messages can only be opened once, in their order and with their context" {
+    let sender = Cipher { key: Box.new(STATIC), used: 0 }
+    let first: Vec<u8> = []
+    let second: Vec<u8> = []
+    assert sender.seal("context", "one", mut first) && sender.seal("", "two", mut second)
+    assert first.len() == 3 + TAG_LEN
+    let plain = std.bytes.Bytes.new()
+    plain.push_str("so far: ")
+    for (sealed, context) in [(second.clone(), ""), (first.clone(), ""), (first.clone(), "contexT")] {
+        let receiver = Cipher { key: Box.new(STATIC), used: 0 }
+        assert !receiver.open(context, sealed, mut plain)
+    }
+    let receiver = Cipher { key: Box.new(STATIC), used: 0 }
+    assert receiver.open("context", first, mut plain)
+    assert receiver.open("", second, mut plain)
+    assert !receiver.open("", second, mut plain)
+    assert plain.to_str()? == "so far: onetwo"
+}
+
+test "a used up key neither seals nor opens" {
+    let sender = Cipher { key: Box.new(STATIC), used: std.u64.MAX - 1 }
+    let receiver = Cipher { key: Box.new(STATIC), used: std.u64.MAX - 1 }
+    let sealed: Vec<u8> = []
+    assert sender.seal("", "last", mut sealed)
+    assert !sender.seal("", "x", mut sealed)
+    assert sealed.len() == 4 + TAG_LEN
+    // The nonce is four zero bytes and the count, the lowest byte first.
+    let expected = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(STATIC, b"\0\0\0\0\xfe\xff\xff\xff\xff\xff\xff\xff", "", "last", mut expected)?
+    assert std.bytes.eq(sealed, expected)
+    let plain = std.bytes.Bytes.new()
+    assert receiver.open("", sealed, mut plain)
+    assert !receiver.open("", sealed, mut plain)
+    assert plain.to_str()? == "last"
+}
+
+/// What a payload of these parts proves.
+priv fn read_parts(parts: Vec<view [u8]>) -> Result<PeerId, ChannelError> {
+    let payload: Vec<u8> = []
+    for part in parts { payload.push_bytes(part) }
+    try read_payload(payload, STATIC)
+}
+
+test "a payload is read like protobuf" {
+    let (payload, id) = honest_payload()
+    assert payload.len() == 104
+    assert read_payload(payload, STATIC)? == id
+    let key = payload.view_of()[..38]
+    let signature = payload.view_of()[38..]
+    assert read_parts([signature, key]) == .Ok(id)
+    // The last of several values counts.
+    let wrong = signature.to_vec()
+    wrong[10] ^= 1
+    assert read_parts([wrong.view_of(), b"\x0a\x01x"[..], key, signature]) == .Ok(id)
+    assert read_parts([key, signature, wrong.view_of()]) == .Err(.BadIdentity)
+    // Other fields have no meaning: a byte string, a varint, eight bytes, four bytes, a field with a large number.
+    let others: Vec<Vec<u8>> = [
+        b"\x22\x04\x12\x02/y", b"\x18\x96\x01", b"\x19\x0a\x24\x08\x01\x12\x20\0\0",
+        b"\x1d\x0a\x24\x08\x01", b"\xfa\xff\xff\xff\x0f\0",
+    ]
+    for other in others {
+        assert read_parts([other.view_of(), key, other.view_of(), signature, other.view_of()]) == .Ok(id)
+        for len in 1..other.len() {
+            assert read_parts([key, signature, other.view_of()[..len]]) == .Err(.BadIdentity)
+        }
+    }
+}
+
+test "a payload with a wrong bit or a missing byte proves nothing" {
+    let (payload, _) = honest_payload()
+    for i in 0..payload.len() {
+        assert (try read_payload(payload.view_of()[..i], STATIC)) == .Err(.BadIdentity)
+        let other = payload.clone()
+        other[i] ^= 1
+        assert (try read_payload(other, STATIC)) == .Err(.BadIdentity)
+    }
+    assert (try read_payload(payload, [0x52; 32])) == .Err(.BadIdentity)
+}
+
+test "a payload that isn't protobuf or has another kind of key is refused" {
+    let (payload, _) = honest_payload()
+    let key = payload.view_of()[..38]
+    let signature = payload.view_of()[38..]
+    let long_signature = payload.slice(38, 104)
+    long_signature[1] = 65
+    long_signature.push(0)
+    assert read_parts([key, long_signature.view_of()]) == .Err(.BadIdentity)
+    // Of secp256k1, whose keys are one byte longer.
+    let other_key = std.bytes.of_str("\x0a\x25\x08\x02\x12\x21")
+    other_key.push_bytes([2; 33])
+    assert read_parts([other_key.view_of(), signature]) == .Err(.BadIdentity)
+    let bad: Vec<Vec<u8>> = [
+        // The types that protobuf doesn't have, or not any more.
+        b"\x1b", b"\x1c", b"\x1e\0", b"\x1f\0",
+        // A length of 2^64 - 1, and numbers without an end.
+        b"\x22\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01",
+        Vec.filled<u8>(11, 0x80), Vec.filled<u8>(11, 0xff),
+    ]
+    for end in bad {
+        assert read_parts([key, signature, end.view_of()]) == .Err(.BadIdentity)
+    }
+}
+
+test "the node's message can't be shorter than its keys and tags" {
+    let out: Vec<u8> = []
+    let h = Handshake.start(Identity.from_seed([3; 32]), STATIC, [1; 32], mut out)
+    for len in [0u64, 1, 32, 80, 95, 96, 200] {
+        assert (try h.read_answer(Vec.filled<u8>(len, 9))) == .Err(.BadHandshake)
+    }
+}

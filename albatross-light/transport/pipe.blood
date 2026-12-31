@@ -1,0 +1,174 @@
+/// The state machines between a socket and the caller, without input or output.
+namespace albatross_light.transport
+
+/// Turns the bytes of one socket into the caller's and back: TLS, if the address asks for it, and
+/// inside of it a WebSocket. Has to be ended with `abort`.
+pub struct Pipe {
+    priv address: Address
+    priv nonce: [u8; 16]
+    /// TLS that is still being agreed on: none or one. An element of a `Vec` can be changed in
+    /// place, unlike the value in an `Option`.
+    priv handshake: Vec<tls.TlsHandshake>
+    /// TLS that stands: none or one.
+    priv session: Vec<tls.Session>
+    /// The WebSocket, once the request to upgrade was written: none or one.
+    priv socket: Vec<WebSocket>
+    /// Bytes from the socket that TLS can't take yet.
+    priv cipher: std.bytes.Bytes
+    /// Bytes for the socket.
+    priv out: std.bytes.Bytes
+    /// How many of these it took.
+    priv sent: u64
+}
+
+/// The state machines for a connection that was just made. TLS has to be given for a secure address.
+pub fn Pipe.open(move address: Address, nonce: [u8; 16], move handshake: Vec<tls.TlsHandshake>) -> Pipe {
+    let pipe = Pipe {
+        address
+        nonce
+        handshake
+        session: Vec.new_linear()
+        socket: []
+        cipher: std.bytes.Bytes.new()
+        out: std.bytes.Bytes.new()
+        sent: 0
+    }
+    if pipe.address.secure {
+        // This writes the first message. It can only fail once there is an answer.
+        let _ = pipe.advance_handshake()
+    } else {
+        pipe.open_socket()
+    }
+    pipe
+}
+
+/// Takes bytes from the socket and appends what the server's application sent to `data`. If this
+/// fails, there may still be something to write that tells the server why.
+pub fn Pipe.receive(mut pipe: Pipe, bytes: [u8], mut data: Vec<u8>) fails { Why } {
+    if !pipe.address.secure {
+        pipe.receive_plain(bytes, mut data)?
+        return
+    }
+    pipe.cipher.push_bytes(bytes)
+    if pipe.session.is_empty() {
+        let why = pipe.advance_handshake()
+        if why is .Some(_) { fail why.unwrap_or(.Ended) }
+    }
+    let plain = std.bytes.Bytes.new()
+    while !pipe.session.is_empty() {
+        let opened = pipe.session[0].open(mut pipe.cipher, mut plain, mut pipe.out) catch {
+            error => fail .Tls { error }
+        }
+        match opened {
+            .NeedMore => break,
+            .Data => {
+                pipe.receive_plain(plain.view_of(), mut data)?
+                plain.clear()
+            }
+            .Handled => {}
+            .PeerClosed => fail .Ended,
+        }
+    }
+}
+
+/// Lets TLS read what arrived. Returns why the handshake failed, if it did.
+priv fn Pipe.advance_handshake(mut pipe: Pipe) -> Option<Why> {
+    let handshake = pipe.handshake.pop_linear() catch { NotFound {} => return .None }
+    match move (try handshake.step(mut pipe.cipher, mut pipe.out)) {
+        .Err(error) => .Some(.Tls { error }),
+        .Ok(progress) => match move progress {
+            .NeedMore { hs } => {
+                pipe.handshake.push_linear(move hs)
+                .None
+            }
+            .Established { session, peer: _ } => {
+                pipe.session.push_linear(move session)
+                pipe.open_socket()
+                .None
+            }
+        }
+    }
+}
+
+/// Asks the server to upgrade to a WebSocket.
+priv fn Pipe.open_socket(mut pipe: Pipe) {
+    let request = std.bytes.Bytes.new()
+    pipe.socket.push(WebSocket.open(pipe.address, pipe.nonce, mut request))
+    pipe.write(request.view_of())
+}
+
+/// Hands decrypted bytes to the WebSocket.
+priv fn Pipe.receive_plain(mut pipe: Pipe, bytes: [u8], mut data: Vec<u8>) fails { Why } {
+    pipe.socket[0].receive(bytes, mut data) catch { fault => fail .WebSocket { fault } }
+}
+
+/// Whether the caller can send.
+pub fn Pipe.is_open(pipe: Pipe) -> bool { !pipe.socket.is_empty() && pipe.socket[0].is_open() }
+
+/// Whether the server agreed to the WebSocket, even if one of both has closed it since.
+pub fn Pipe.was_open(pipe: Pipe) -> bool { !pipe.socket.is_empty() && !(pipe.socket[0].state is .Reply) }
+
+/// The status with which the server ended the WebSocket.
+pub fn Pipe.close_code(pipe: Pipe) -> Option<u16> {
+    if pipe.socket.is_empty() { .None } else { pipe.socket[0].close_code }
+}
+
+/// The payload of the latest ping that has to be answered.
+pub fn Pipe.take_ping(mut pipe: Pipe) -> Option<Vec<u8>> {
+    if pipe.socket.is_empty() { .None } else { std.mem.take(mut pipe.socket[0].ping) }
+}
+
+/// Whether the server ended the WebSocket.
+pub fn Pipe.is_closed(pipe: Pipe) -> bool { !pipe.socket.is_empty() && pipe.socket[0].is_closed() }
+
+/// How far the connection came.
+pub fn Pipe.stage(pipe: Pipe) -> Stage {
+    if pipe.socket.is_empty() { .Tls } else if pipe.is_open() { .Open } else { .Upgrade }
+}
+
+/// How many bytes the socket hasn't taken.
+pub fn Pipe.unsent(pipe: Pipe) -> u64 { pipe.out.len() - pipe.sent }
+
+/// Queues a frame for the server.
+pub fn Pipe.send(mut pipe: Pipe, opcode: u8, payload: [u8], mask: [u8; 4]) {
+    if !pipe.address.secure {
+        pipe.drop_sent()
+        push_frame(mut pipe.out, opcode, payload, mask)
+        return
+    }
+    let frame = std.bytes.Bytes.new()
+    push_frame(mut frame, opcode, payload, mask)
+    pipe.write(frame.view_of())
+}
+
+/// Queues bytes, encrypted if they have to be.
+priv fn Pipe.write(mut pipe: Pipe, bytes: [u8]) {
+    pipe.drop_sent()
+    if pipe.session.is_empty() {
+        pipe.out.push_bytes(bytes)
+        return
+    }
+    pipe.out.reserve(tls.sealed_len(bytes.len()))
+    // This only fails for a session that failed before, whose connection is being closed.
+    let _ = pipe.session[0].seal(bytes, mut pipe.out)
+}
+
+/// Forgets the bytes that the socket took, unless many others would have to be moved for it.
+priv fn Pipe.drop_sent(mut pipe: Pipe) {
+    if pipe.sent >= pipe.unsent() {
+        pipe.out.consume(pipe.sent)
+        pipe.sent = 0
+    }
+}
+
+/// Queues the end of TLS, so that the server can tell it from a cut.
+pub fn Pipe.close_tls(mut pipe: Pipe) {
+    if !pipe.session.is_empty() { pipe.session[0].close_notify_in_place(mut pipe.out) }
+}
+
+/// Wipes the keys.
+pub fn Pipe.abort(move pipe: Pipe) {
+    let Pipe { handshake, session, .. } = move pipe
+    Vec.drain_with(move handshake) { move hs => { let _ = hs.abort() } }
+    Vec.drain_with(move session) { move s => s.abort() }
+}

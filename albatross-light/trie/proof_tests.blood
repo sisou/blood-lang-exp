@@ -1,0 +1,212 @@
+namespace albatross_light.trie
+
+test "a proof that was cut is refused wherever the cut is" {
+    provide { std.sys.SystemFs } {
+        let count: u64 = 0
+        for e in examples()? {
+            if e.walk == "undecodable" { continue }
+            for len in 0..e.proof.len() {
+                assert prove(e.proof.view_of()[..len], e.keys) is .Err(.Unreadable)
+            }
+            count += 1
+        }
+        assert count == 55
+    }
+}
+
+/// Where the nodes in a proof end and the list of missing keys begins.
+priv fn end_of_nodes(proof: [u8]) -> u64 fails { BadKey, albatross_light.block.DecodeError } {
+    let r = std.bytes.Reader.new(proof)
+    for _ in 0..albatross_light.block.read_u64(mut r)? { let _ = read_node(mut r)? }
+    r.pos()
+}
+
+test "a proof that was changed shows nothing else about the same state" {
+    provide { std.sys.SystemFs } {
+        for note in [
+            "an account", "neither account, nor stake, nor validator", "a stake and its validator",
+            "the staking contract and a stake", "all kinds at once",
+        ] {
+            let e = example(note)?
+            let end = end_of_nodes(e.proof)?
+            let (other_root, refused): (u64, u64) = (0, 0)
+            let changed = e.proof.clone()
+            for i in 0..changed.len() {
+                for change in [1u8, 2, 0x10, 0x80, 0xff] {
+                    changed[i] = e.proof[i] ^ change
+                    match prove(changed, e.keys) {
+                        .Ok(p) => {
+                            if i < end {
+                                // Only the root is fixed by nothing in the proof itself.
+                                assert p.root != e.root
+                                other_root += 1
+                            } else {
+                                // No hash covers the list of missing keys, and nothing depends on it.
+                                assert p.root == e.root && e.values is .Some(values) && p.values == values
+                            }
+                        }
+                        .Err(_) => refused += 1,
+                    }
+                }
+                changed[i] = e.proof[i]
+            }
+            assert other_root > 0 && refused > 0
+        }
+    }
+}
+
+test "keys are found in the order in which they were asked for, also if one comes twice" {
+    provide { std.sys.SystemFs } {
+        let e = example("all kinds at once")?
+        let .Some(values) = e.values else { fail std.NotFound {} }
+        let keys = e.keys.clone()
+        keys.reverse()
+        values.reverse()
+        keys.push(keys[0])
+        values.push(values[0].clone())
+        assert prove(e.proof, keys)? == Proven { root: e.root, values }
+        assert prove(e.proof, [])? == Proven { root: e.root, values: [] }
+    }
+}
+
+test "of two nodes with the same key only the first counts" {
+    provide { std.sys.SystemFs } {
+        let e = example("an account")?
+        // The leaf comes first in this proof: a key of 22 bytes, the kind and length of the value, 9 bytes, and no
+        // children.
+        let leaf = e.proof.slice(1, 1 + 22 + 2 + 9 + 16)
+        let wrong = leaf.clone()
+        wrong[32] ^= 1
+        let nodes: Vec<u8> = e.proof.slice(1 + leaf.len(), e.proof.len())
+        for (first, second, shown) in [(leaf.clone(), wrong.clone(), true), (wrong, leaf, false)] {
+            let proof: Vec<u8> = [e.proof[0] + 1]
+            proof.push_bytes(first)
+            proof.push_bytes(second)
+            proof.push_bytes(nodes)
+            let proven = prove(proof, e.keys)
+            if shown {
+                assert proven is .Ok(p) && e.values is .Some(values) && p.values == values
+            } else {
+                assert proven is .Err(.WrongHash)
+            }
+        }
+    }
+}
+
+test "children that can't be where they are make a proof useless, but only on the way to a key" {
+    let long = key_of(std.text.repeat("7", 100))?
+    let below: Vec<u8> = []
+    let children: Vec<(u8, Key, [u8; 32])> = [
+        (3, ROOT, [3; 32]), (4, key_of(std.text.repeat("4", 27))?, [4; 32]), (5, key_of("5")?, [5; 32]),
+    ]
+    push_node(mut below, long, [0], children)
+    let top: Vec<u8> = []
+    push_node(mut top, ROOT, [0], [(7, long, hash_of(below)?)])
+    let proof = proof_with([below, top])
+
+    let on_the_way = std.text.repeat("7", 100)
+    // Its key would be the same as that of its parent, or have 127 nibbles.
+    assert prove(proof, [key_of("${on_the_way}3")?]) is .Err(.Malformed)
+    assert prove(proof, [key_of("${on_the_way}4")?]) is .Err(.Malformed)
+    assert prove(proof, [key_of("${on_the_way}${std.text.repeat("4", 26)}")?]) is .Err(.Malformed)
+    // Nothing leads to these.
+    let others = [key_of("${on_the_way}6")?, key_of("${on_the_way}")?, key_of("73")?, key_of("3")?]
+    assert prove(proof, others) is .Ok(p) && p.values == [.None, .None, .None, .None]
+    // This one is only missing.
+    assert prove(proof, [key_of("${on_the_way}5")?]) is .Err(.Incomplete)
+}
+
+test "a child in the wrong place isn't on the way to anything" {
+    let below: Vec<u8> = []
+    push_node(mut below, key_of("12")?, b"\x01\x01\xee", [])
+    let top: Vec<u8> = []
+    push_node(mut top, ROOT, [0], [(3, key_of("12")?, hash_of(below)?)])
+    let keys = [key_of("12")?, key_of("32")?, key_of("3")?]
+    assert prove(proof_with([below, top]), keys) is .Ok(p) && p.values == [.None, .None, .None]
+}
+
+/// A proof for the longest key in a tree that has a node at every nibble of it, the root last. All nibbles are 9.
+priv fn deepest_proof() -> Vec<u8> fails { std.Malformed, BadKey, albatross_light.block.DecodeError } {
+    let nodes: Vec<Vec<u8>> = []
+    let hash: Option<[u8; 32]> = .None
+    for len in 0u64..=126 {
+        let node: Vec<u8> = []
+        let key = key_of(std.text.repeat("9", 126 - len))?
+        let children: Vec<(u8, Key, [u8; 32])> = if hash is .Some(h) { [(9, key_of("9")?, h)] } else { [] }
+        let value: Vec<u8> = if len == 0 { [1, 1, 0xee] } else { [0] }
+        push_node(mut node, key, value, children)
+        hash = .Some(hash_of(node)?)
+        nodes.push(node)
+    }
+    proof_with(nodes)
+}
+
+test "the way to the longest key can have a node at every nibble" {
+    let proof = deepest_proof()?
+    let keys: Vec<Key> = []
+    for len in 0u64..=126 { keys.push(key_of(std.text.repeat("9", len))?) }
+    keys.push(key_of("${std.text.repeat("9", 125)}8")?)
+    let proven = prove(proof, keys)?
+    for i in 0..keys.len() {
+        assert proven.values[i] == (if i == 126 { Option<Vec<u8>>.Some([0xee]) } else { .None })
+    }
+}
+
+test "empty values are values" {
+    let top: Vec<u8> = []
+    let leaf: Vec<u8> = []
+    push_node(mut leaf, key_of("1")?, [1, 0], [])
+    push_node(mut top, ROOT, [0], [(1, key_of("1")?, hash_of(leaf)?)])
+    assert prove(proof_with([top, leaf]), [key_of("1")?, key_of("2")?]) is .Ok(p) && p.values == [.Some([]), .None]
+}
+
+test "a proof can be written longer than needed" {
+    // The root of an empty tree, whose hash is over the short form, with every number in two bytes.
+    let short: Vec<u8> = []
+    push_node(mut short, ROOT, [0], [])
+    let long: Vec<u8> = [0x81, 0, 0, 0x80, 0, 0x80, 0]
+    for _ in 0..16 { long.push(0) }
+    long.push_bytes([0x80, 0])
+    let proven = prove(long, [ROOT])?
+    assert proven == Proven { root: hash_of(short)?, values: [.None] }
+    assert proven == prove(proof_with([short]), [ROOT])?
+}
+
+test "claimed lengths are not believed" {
+    let most = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"
+    let top: Vec<u8> = []
+    push_node(mut top, ROOT, [0], [])
+    let nodes: Vec<u8> = most.to_vec()
+    nodes.push_bytes(top)
+    let missing: Vec<u8> = [1]
+    missing.push_bytes(top)
+    missing.push_bytes(most)
+    missing.push_bytes([0; 40])
+    let value: Vec<u8> = [1, 0, 0, 1]
+    value.push_bytes(most)
+    value.push_bytes([0; 40])
+    let nibbles: Vec<u8> = [1, 126]
+    nibbles.push_bytes(most)
+    nibbles.push_bytes([0; 80])
+    for proof in [nodes, missing, value, nibbles] {
+        let before = std.perf.heap_bytes()
+        assert prove(proof, [ROOT]) is .Err(.Unreadable)
+        assert std.perf.heap_bytes() - before < 10_000
+    }
+}
+
+test "memory stays within a multiple of what was sent" {
+    // Nodes with nothing in them are the smallest: 19 bytes.
+    let (small, wide): (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
+    let empty: Vec<u8> = []
+    push_node(mut empty, ROOT, [0], [])
+    let full: Vec<u8> = []
+    push_node(mut full, ROOT, [0], [(slot, ROOT, [0u8; 32]) for slot in 0u8..16])
+    while small.len() < 5_000 { small.push(empty.clone()) }
+    while wide.len() < 200 { wide.push(full.clone()) }
+    for proof in [proof_with(small), proof_with(wide)] {
+        let before = std.perf.heap_bytes()
+        assert prove(proof, [ROOT]) is .Ok(_)
+        assert std.perf.heap_bytes() - before < 60 * proof.len()
+    }
+}

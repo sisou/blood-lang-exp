@@ -1,0 +1,53 @@
+/// Which old blocks belong to the chain. See `primitives/block/src/{block_proof,macro_block}.rs`.
+///
+/// Every election block has the hashes of some of the election blocks before it. So the last one is enough to
+/// recognize all others, with a few in between that name each other.
+namespace albatross_light.history
+
+/// Hashes of election blocks that are in the same chain as those that are trusted.
+pub struct Links { priv known: Set<albatross_light.block.BlockHash> }
+
+/// Without any block.
+pub fn Links.new() -> Links { Links { known: Set.new() } }
+
+/// The election blocks that `block` names, which has to be an election block that we have. They are in the chain if
+/// `block` is.
+pub fn Links.of(block: albatross_light.block.MacroBlock) -> Links {
+    let links = Links.new()
+    links.trust(block)
+    links
+}
+
+/// Adds the election blocks that `block` names, which has to be in the chain, like those that are known already.
+pub fn Links.trust(mut links: Links, block: albatross_light.block.MacroBlock) {
+    let header = block.header()
+    let _ = links.known.insert(header.parent_election_hash)
+    if header.interlink is .Some(hashes) {
+        for hash in hashes { let _ = links.known.insert(hash) }
+    }
+}
+
+/// Adds those that `block` names, if it's one of the known ones itself, and says whether it is.
+pub fn Links.add(mut links: Links, block: albatross_light.block.MacroBlock) -> bool {
+    if block.header().elected() is .None || !links.contains(block.hash()) { return false }
+    links.trust(block)
+    true
+}
+
+/// Whether the election block with this hash is known to be in the chain. The first block of the chain is only named
+/// by the one after it: compare its hash with the one that is built in.
+pub fn Links.contains(links: Links, hash: albatross_light.block.BlockHash) -> bool { links.known.contains(hash) }
+
+/// The number of the block whose history root can prove what happened in block `number`, if `head` is the last block of
+/// our chain. For later blocks there is none yet.
+///
+/// It's a macro block if possible, as nothing can replace those: for a finished epoch its election block, and for the
+/// current one the last checkpoint. Genesis stands for everything before it.
+pub fn proving_block(number: u32, head: u32, policy: albatross_light.block.Policy) -> Option<u32> {
+    let genesis = policy.genesis_block_number()
+    if number <= genesis { return .Some(genesis) }
+    if number > head { return .None }
+    if number <= policy.last_election_block(head)? { return .Some(policy.election_block_after(number - 1)) }
+    let checkpoint = policy.last_macro_block(head)?
+    .Some(if number <= checkpoint { checkpoint } else { head })
+}

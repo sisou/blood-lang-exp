@@ -1,0 +1,73 @@
+/// Who proposes a block. See `light-blockchain/src/{blockchain,abstract_blockchain}.rs`.
+namespace albatross_light.chain
+
+/// A slot that was drawn to propose a block, and the validator who owns it.
+@derive(Copy)
+pub struct Slot {
+    pub number: u16
+    /// The index of the validator among those of the epoch.
+    pub band: u64
+    pub validator: view albatross_light.block.Validator
+}
+
+/// Draws the slot that proposes a block, and returns it with the band of its validator. `offset` is
+/// the block's `vrf_offset`, `entropy` that of its parent's seed, and `last` the macro block before
+/// it, which says who may not propose any. In a well-formed set every slot has a validator.
+priv fn draw_slot(
+    validators: albatross_light.block.Validators, last: albatross_light.block.MacroBlock,
+    offset: u32, entropy: [u8; 32],
+) -> Option<(u16, u64)> {
+    let number = albatross_light.block.compute_slot_number(
+        offset, entropy, last.header().next_batch_initial_punished_set)
+    let .Some(band) = validators.band_of_slot(number) else { return .None }
+    .Some((number, band))
+}
+
+/// = `LightBlockchain::get_proposer`
+priv fn find_proposer(chain: Blockchain, number: u32, offset: u32, entropy: Option<[u8; 32]>) -> Slot
+    fails { BlockchainError }
+{
+    // There is no macro block before genesis, but then the caller found no parent of this block.
+    let .Some(before) = chain.policy.macro_block_before(number) else { fail .BlockNotFound(number) }
+    let .Some(.Macro(last)) = chain.block_at(before) else { fail .BlockNotFound(before) }
+    let validators = chain.validators_of(chain.policy.epoch_at(number))?
+    let .Some(random) = entropy else { fail .NoProposer }
+    let .Some((slot, band)) = draw_slot(validators, last, offset, random) else { fail .NoProposer }
+    let all = validators.view_of()
+    Slot { number: slot, band, validator: all[band] }
+}
+
+/// The proposer of a block after a block of the main chain. `offset` is the block's number for a
+/// micro block and its round for a macro block. = `get_proposer_at`
+pub fn Blockchain.proposer_at(chain: Blockchain, number: u32, offset: u32) -> Slot fails { BlockchainError } {
+    if number == 0 { fail .BlockNotFound(number) }
+    let .Some(parent) = info_at(chain.store, number - 1) else { fail .BlockNotFound(number - 1) }
+    find_proposer(chain, number, offset, parent.entropy)?
+}
+
+/// The proposer of a stored block whose parent is stored too. = `get_proposer_of`
+pub fn Blockchain.proposer_of(chain: Blockchain, hash: albatross_light.block.BlockHash) -> Slot
+    fails { BlockchainError }
+{
+    let .Some(block) = chain.block(hash) else { fail .BlockNotFoundByHash(hash) }
+    let before = block.parent_hash()
+    let .Some(parent) = chain.store.infos.get_view(before) else { fail .BlockNotFoundByHash(before) }
+    find_proposer(chain, block.block_number(), block.vrf_offset(), parent.entropy)?
+}
+
+/// The validators of an epoch. Those of past epochs are only known while the election block before
+/// the epoch is stored. = `get_validators_for_epoch`
+///
+/// While the head is an election block, the validators it elected count as those of its own epoch,
+/// and not only of the next one. So they do upstream.
+pub fn Blockchain.validators_of(chain: Blockchain, epoch: u32) -> view albatross_light.block.Validators
+    fails { BlockchainError }
+{
+    if epoch == chain.policy.epoch_at(chain.head().block_number()) { return chain.voters.validators }
+    if epoch == 0 { fail .InvalidEpoch }
+    let .Some(number) = chain.policy.election_block_of(epoch - 1) else { fail .InvalidEpoch }
+    let .Some(block) = chain.block_at(number) else { fail .BlockNotFound(number) }
+    let .Some(election) = block.as_macro() else { fail .BlockNotFound(number) }
+    let .Some(validators) = election.header().elected() else { fail .BlockNotFound(number) }
+    validators
+}

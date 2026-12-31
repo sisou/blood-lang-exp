@@ -1,0 +1,105 @@
+namespace albatross_light.bls.mnt6
+
+/// A point of a curve `y^2 = x^3 + A x + B` over `F`, other than infinity.
+@derive(Copy, Eq)
+pub struct Affine<F> { pub x: F, pub y: F }
+
+/// Any point of the curve in Jacobian coordinates: `(x / z^2, y / z^3)`, or infinity if `z` is 0.
+@derive(Copy)
+pub struct Point<F> { pub x: F, pub y: F, pub z: F }
+
+/// The point of the curve with this `x`. There are two for half of all `x`, and none for the
+/// others: `larger` picks the one with the larger `y`.
+pub fn Affine.from_x<F: Field + Copy>(x: F, larger: bool) -> Option<Affine<F>> {
+    // The slope with `xx = 0` is the product with the curve's `A`.
+    let cubic = x.sqr().mul(x).add(Field.slope(Field.zero<F>(), x)).add(Field.curve_b<F>())
+    let .Some(y) = cubic.sqrt() else { return .None }
+    .Some(Affine { x, y: if y.is_larger_root() == larger { y } else { y.neg() } })
+}
+
+/// The point at infinity, the neutral element of the group.
+pub fn Point.infinity<F: Field + Copy>() -> Point<F> {
+    Point { x: Field.one<F>(), y: Field.one<F>(), z: Field.zero<F>() }
+}
+
+/// Whether `p` is the point at infinity.
+pub fn Point.is_infinity<F: Field + Copy>(p: Point<F>) -> bool { p.z.is_zero() }
+
+/// The same point in Jacobian coordinates.
+pub fn Affine.to_point<F: Field + Copy>(p: Affine<F>) -> Point<F> { Point { x: p.x, y: p.y, z: Field.one<F>() } }
+
+/// `-p`.
+pub fn Affine.neg<F: Field + Copy>(p: Affine<F>) -> Affine<F> { Affine { x: p.x, y: p.y.neg() } }
+
+/// The point's own coordinates, or none at infinity.
+pub fn Point.to_affine<F: Field + Copy + Eq>(p: Point<F>) -> Option<Affine<F>> {
+    if p.is_infinity() { return .None }
+    if p.z == Field.one<F>() { return .Some(Affine { x: p.x, y: p.y }) }
+    let i = p.z.inverse()
+    let ii = i.sqr()
+    .Some(Affine { x: p.x.mul(ii), y: p.y.mul(ii.mul(i)) })
+}
+
+/// `-p`.
+pub fn Point.neg<F: Field + Copy>(p: Point<F>) -> Point<F> { Point { x: p.x, y: p.y.neg(), z: p.z } }
+
+/// `2 p`, for every point, infinity and points of order two included.
+pub fn Point.double<F: Field + Copy>(p: Point<F>) -> Point<F> {
+    let yy = p.y.sqr()
+    let yy2 = yy.add(yy)
+    let s = p.x.mul(yy2.add(yy2))
+    let m = Field.slope(p.x.sqr(), p.z.sqr().sqr())
+    let x = m.sqr().sub(s).sub(s)
+    let yy8 = yy2.add(yy2).add(yy2).add(yy2)
+    Point {
+        x
+        y: m.mul_sub_mul(s.sub(x), yy, yy8)
+        z: p.y.add(p.y).mul(p.z)
+    }
+}
+
+/// The sum of any two points, equal, opposite and infinite ones included.
+pub fn Point.add<F: Field + Copy>(p: Point<F>, q: Point<F>) -> Point<F> {
+    if p.is_infinity() { return q }
+    if q.is_infinity() { return p }
+    let pzz = p.z.sqr()
+    let qzz = q.z.sqr()
+    let px = p.x.mul(qzz)
+    let py = p.y.mul(q.z.mul(qzz))
+    let h = q.x.mul(pzz).sub(px)
+    let r = q.y.mul(p.z.mul(pzz)).sub(py)
+    if h.is_zero() { return if r.is_zero() { p.double() } else { Point.infinity<F>() } }
+    let hh = h.sqr()
+    let hhh = h.mul(hh)
+    let v = px.mul(hh)
+    let x = r.sqr().sub(hhh).sub(v).sub(v)
+    Point {
+        x
+        y: r.mul_sub_mul(v.sub(x), py, hhh)
+        z: p.z.mul(q.z).mul(h)
+    }
+}
+
+/// `k p`, for a scalar of any length, least significant limb first.
+pub fn Point.mul<F: Field + Copy>(p: Point<F>, k: [u64]) -> Point<F> {
+    // Wider windows pay for their table only if there are many digits.
+    let width: u64 = if k.len() > 1 { 5 } else { 2 }
+    let digits = window_digits(k, width, true)
+    // p, 3 p, 5 p, ..
+    let odd: Vec<Point<F>> = Vec.with_capacity(8)
+    odd.push(p.clone())
+    if width == 5 {
+        let twice = p.double()
+        for i in 1..8 { odd.push(odd[i - 1].add(twice)) }
+    }
+    let r = Point.infinity<F>()
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        r = r.double()
+        let d = digits[i]
+        if d > 0 { r = r.add(odd[d.to_u64() / 2]) }
+        if d < 0 { r = r.add(odd[(- d).to_u64() / 2].neg()) }
+    }
+    r
+}

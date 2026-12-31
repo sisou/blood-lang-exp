@@ -1,0 +1,182 @@
+namespace albatross_light.transaction
+
+test "a transfer has the hash, the signature and the bytes that upstream gives it" {
+    let t = plain()
+    assert t.sender.to_text() == "NQ32 QPH1 MCE9 XQ12 T0E3 N9F3 8DNB FUEY EYUN"
+    let signed = t.sign(SEED)?
+    assert signed.hash == t.hash()
+    assert signed.hash.to_hex() == "8c836dc298ea3d5741d532fecb4b86ae6f1a5208797b52ef4b12df1d28ec9bac"
+    assert std.enc.hex_str(signed.bytes) == std.text.join([
+        "0000",
+        "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "00000000000249f0", "000000000000008b", "000002c9", "07",
+        "aa63a41c5e093fd5590f0d041707cc02e285abe6db4d9cbfa92fe0dec0fbf90f",
+        "5e0b6c51cc675f189171540001b58d010606d419c956c5604e13664c79d01d00",
+    ], "")
+    assert signed.transfer.value == 150_000 && signed.transfer.sender == t.sender
+}
+
+test "keys have the addresses that upstream gives them" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("transactions.json")?
+        let cases = std.json.Cursor.new(raw).field("keys")?
+        let count: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let key = std.crypto.ed25519_public(albatross_light.testkit.unhex_32(c.field("private")?.as_str()?)?)
+            assert std.enc.hex_str(key) == c.field("public")?.as_str()?
+            assert albatross_light.account.Address.of_key(key) == address_of(c, "address")?
+            count += 1
+        }
+        assert count == 8
+    }
+}
+
+/// What upstream says of a transfer for which `sign` fails like this. It checks the network against its own one, while
+/// a transfer here says itself which one it's for.
+priv fn upstream_name(why: BadTransfer) -> str {
+    match why {
+        .ToSender => "SenderEqualsRecipient",
+        .NoValue => "ZeroValue",
+        .TooMuch | .MessageTooLong => "Overflow",
+        .ToStakingContract | .WrongNetwork | .WrongKey | .BadSignature => "nothing",
+    }
+}
+
+test "transfers are signed or refused as upstream does it" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("transactions.json")?
+        let cases = std.json.Cursor.new(raw).field("transactions")?
+        let done: u64 = 0
+        let refused: Vec<BadTransfer> = []
+        while cases.next_elem()? is .Some(c) {
+            let sample = described(c, "data", "start")?
+            if c.opt_field("private")? is .None || sample.flags != 0 || !sample.sender_data.is_empty() { continue }
+            let t = Transfer {
+                sender: sample.sender, recipient: sample.recipient, value: sample.value, fee: sample.fee,
+                message: sample.recipient_data.clone(), validity_start: sample.validity_start, network: sample.network,
+            }
+            assert t.hash() == hash_of(c, "hash")?
+            let result = c.field("result")?.as_str()?
+            match try t.sign(albatross_light.testkit.unhex_32(c.field("private")?.as_str()?)?) {
+                .Ok(signed) => {
+                    assert result == (if t.network == .UnitAlbatross { "Ok" } else { "ForeignNetwork" })
+                    assert signed.bytes == bytes_of(c, "bytes")?
+                    assert signed.hash == t.hash()
+                    done += 1
+                }
+                .Err(why) => {
+                    assert result == upstream_name(why)
+                    refused.push(why)
+                }
+            }
+        }
+        assert done == 11
+        assert refused == [
+            .MessageTooLong, .MessageTooLong, .MessageTooLong, .NoValue, .TooMuch, .TooMuch, .TooMuch, .ToSender,
+        ]
+    }
+}
+
+test "signed transfers are read as what they are" {
+    for len in 0u64..=MAX_MESSAGE {
+        let t = Transfer { message: Vec.filled(len, 0xc3), ..plain() }
+        let signed = t.sign(SEED)?
+        assert signed.bytes.len() == (if len == 0 { 139 } else { 166 + len })
+        assert parse(signed.bytes) == .Ok((to_transaction(t), signed.bytes.len()))
+        assert to_transaction(signed.transfer) == to_transaction(t)
+    }
+}
+
+test "transfers that would fail are refused" {
+    let good = plain()
+    let other = albatross_light.account.Address { bytes: [7; 20] }
+    let long: Vec<u8> = Vec.filled(65, 'x')
+    for (t, why) in [
+        (Transfer { recipient: good.sender, ..plain() }, BadTransfer.ToSender),
+        (Transfer { recipient: albatross_light.account.STAKING_CONTRACT, ..plain() }, .ToStakingContract),
+        (Transfer { network: .Main, ..plain() }, .WrongNetwork),
+        (Transfer { network: .Test, ..plain() }, .WrongNetwork),
+        (Transfer { value: 0, ..plain() }, .NoValue),
+        (Transfer { value: TOTAL_SUPPLY + 1, fee: 0, ..plain() }, .TooMuch),
+        (Transfer { value: TOTAL_SUPPLY, fee: 1, ..plain() }, .TooMuch),
+        (Transfer { value: 1, fee: TOTAL_SUPPLY, ..plain() }, .TooMuch),
+        // These sums don't fit into 64 bits.
+        (Transfer { value: std.u64.MAX, fee: std.u64.MAX, ..plain() }, .TooMuch),
+        (Transfer { value: 2, fee: std.u64.MAX - 1, ..plain() }, .TooMuch),
+        (Transfer { value: std.u64.MAX, fee: 1, ..plain() }, .TooMuch),
+        (Transfer { message: long, ..plain() }, .MessageTooLong),
+        (Transfer { sender: other, ..plain() }, .WrongKey),
+    ] {
+        assert (try t.sign(SEED)) is .Err(e) && e == why
+        // Whose key it is can only be told with the key.
+        assert (try t.check()) == (if why == .WrongKey { .Ok(()) } else { .Err(why) })
+    }
+    assert (try good.sign([2; 32])) is .Err(.WrongKey)
+    for t in [
+        Transfer { value: TOTAL_SUPPLY, fee: 0, ..plain() }, Transfer { value: 1, fee: TOTAL_SUPPLY - 1, ..plain() },
+        Transfer { value: 1, fee: 0, ..plain() }, Transfer { network: .MainAlbatross, ..plain() },
+        Transfer { network: .TestAlbatross, ..plain() }, Transfer { network: .DevAlbatross, ..plain() },
+        Transfer { validity_start: 0, ..plain() }, Transfer { validity_start: std.u32.MAX, ..plain() },
+    ] { assert (try t.sign(SEED)).is_ok() }
+}
+
+test "a wrong signature is noticed before anything is sent" {
+    let t = plain()
+    let key = std.crypto.ed25519_public(SEED)
+    let signature = std.crypto.ed25519_sign_bytes(SEED, content(to_transaction(t)))
+    assert (try finish(t, key, signature)).is_ok()
+    for at in 0u64..64 {
+        let wrong = signature
+        wrong[at] ^= 1
+        assert (try finish(t, key, wrong)) is .Err(.BadSignature)
+    }
+    assert (try finish(Transfer { value: 150_001, ..plain() }, key, signature)) is .Err(.BadSignature)
+    // The signature is made for the content and not for its hash.
+    let of_hash = std.crypto.ed25519_sign_bytes(SEED, t.hash().bytes)
+    assert (try finish(t, key, of_hash)) is .Err(.BadSignature)
+}
+
+test "whoever changes a signed transfer gets another transaction" {
+    let message: Vec<u8> = b"hello"
+    for (t, proof_at) in [
+        // Where the part ends that is signed. The signature follows in the one form, the length of the proof in the
+        // other.
+        (plain(), 75u64),
+        (Transfer { message, ..plain() }, 72),
+    ] {
+        let signed = t.sign(SEED)?
+        for at in 0..signed.bytes.len() {
+            for bit in 0u8..8 {
+                let bytes = signed.bytes.clone()
+                bytes[at] ^= 1u8 << bit
+                let same = parse(bytes) is .Ok((other, _)) && other.hash() == signed.hash
+                // Three bits in front of the key have no meaning.
+                let is_free = at > proof_at || at == 1 && bit > 4 && t.message.is_empty()
+                if same { assert is_free || at == proof_at }
+                if at < proof_at && !is_free { assert !same }
+            }
+        }
+    }
+}
+
+test "any difference between two transfers gives them different hashes" {
+    let t = plain()
+    let one: Vec<u8> = [0]
+    let two: Vec<u8> = [0, 0]
+    let hashes: Vec<TransactionHash> = [
+        t.hash(),
+        Transfer { sender: t.recipient, ..plain() }.hash(),
+        Transfer { recipient: t.sender, ..plain() }.hash(),
+        Transfer { value: 139, ..plain() }.hash(),
+        Transfer { value: 139, fee: 150_000, ..plain() }.hash(),
+        Transfer { message: one, ..plain() }.hash(),
+        Transfer { message: two, ..plain() }.hash(),
+        Transfer { validity_start: 714, ..plain() }.hash(),
+        Transfer { network: .MainAlbatross, ..plain() }.hash(),
+        Transfer { network: .TestAlbatross, ..plain() }.hash(),
+    ]
+    for i in 0..hashes.len() {
+        for j in 0..i { assert hashes[i] != hashes[j] }
+    }
+}

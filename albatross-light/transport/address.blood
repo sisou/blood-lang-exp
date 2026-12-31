@@ -1,0 +1,129 @@
+/// Where a node listens for WebSocket connections.
+namespace albatross_light.transport
+
+/// A host, a port and whether to talk TLS to it.
+@derive(Eq, Show)
+pub struct Address {
+    /// A DNS name or an IP address, without brackets.
+    pub host: str
+    pub port: u16
+    pub secure: bool
+}
+
+/// The text is not the address of a WebSocket listener.
+@derive(Eq, Show)
+pub struct BadAddress { pub text: str }
+
+/// Reads a multiaddress such as `/dns4/seed.example/tcp/443/wss`, `/ip4/127.0.0.1/tcp/8443/ws` or
+/// `/ip6/::1/tcp/8443/tls/ws`. A peer id at the end is skipped; anything else is refused.
+pub fn Address.parse(text: str) -> Address fails { BadAddress } {
+    let refusal = BadAddress { text: text.clone() }
+    let parts = text.split("/")
+    let n = parts.len()
+    if n >= 2 && parts[n - 2] == "p2p" { n -= 2 }
+    if n < 6 || parts[0] != "" || parts[3] != "tcp" { fail refusal }
+    let port = std.num.parse_u16(parts[4]) catch { _ => fail refusal }
+    let secure = if n == 6 && parts[5] == "ws" {
+        false
+    } else if n == 6 && parts[5] == "wss" || n == 7 && parts[5] == "tls" && parts[6] == "ws" {
+        true
+    } else {
+        fail refusal
+    }
+    let host = parts[2].clone()
+    let sound = match parts[1] {
+        "ip4" => (try std.sys.Ipv4Addr.parse(host)).is_ok(),
+        "ip6" => (try std.sys.Ipv6Addr.parse(host)).is_ok(),
+        "dns" | "dns4" | "dns6" => is_dns_name(host),
+        _ => false,
+    }
+    if port == 0 || !sound { fail refusal }
+    Address { host, port, secure }
+}
+
+/// The number of a component of a multiaddress in binary.
+priv const IP4: u8 = 4
+priv const TCP: u8 = 6
+priv const IP6: u8 = 41
+priv const DNS: u8 = 53
+priv const DNS4: u8 = 54
+priv const DNS6: u8 = 55
+priv const P2P: [u8; 2] = [0xa5, 3]
+priv const TLS_WS: [u8; 4] = [0xc0, 3, 0xdd, 3]
+priv const WS: [u8; 2] = [0xdd, 3]
+priv const WSS: [u8; 2] = [0xde, 3]
+
+/// The multiaddress in binary, as nodes send it. A name is written as `dns4`, like those in upstream's configuration.
+pub fn Address.to_bytes(a: Address) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if (try std.sys.Ipv4Addr.parse(a.host)) is .Ok(ip) {
+        out.push(IP4)
+        out.push_bytes(ip.octets())
+    } else if (try std.sys.Ipv6Addr.parse(a.host)) is .Ok(ip) {
+        out.push(IP6)
+        out.push_bytes(ip.octets())
+    } else {
+        out.push(DNS4)
+        albatross_light.block.push_varint(mut out, a.host.len())
+        out.push_bytes(std.bytes.of_str(a.host))
+    }
+    out.push(TCP)
+    out.push_u16_be(a.port)
+    out.push_bytes(if a.secure { WSS } else { WS })
+    out
+}
+
+/// Reads a multiaddress in binary. It accepts the same as `parse`.
+pub fn Address.from_bytes(bytes: [u8]) -> Option<Address> {
+    let r = std.bytes.Reader.new(bytes)
+    let host = match r.u8()? {
+        IP4 => {
+            let octets: [u8; 4] = [0; 4]
+            let _ = std.slice.copy_bytes(mut octets, r.take(4)?)
+            "${std.sys.Ipv4Addr.from_octets(octets)}"
+        }
+        IP6 => {
+            let octets: [u8; 16] = [0; 16]
+            let _ = std.slice.copy_bytes(mut octets, r.take(16)?)
+            "${std.sys.Ipv6Addr.from_octets(octets)}"
+        }
+        DNS | DNS4 | DNS6 => {
+            // Without a length there is no name, and an empty one is refused.
+            let len = albatross_light.block.read_u64(mut r) ?? 0
+            let name = std.text.from_utf8_lossy(r.take(len)?)
+            if !is_dns_name(name) { return .None }
+            name
+        }
+        _ => return .None,
+    }
+    if r.u8()? != TCP { return .None }
+    let port = r.u16_be()?
+    let rest = bytes[r.pos()..]
+    let secure = rest.starts_with(WSS) || rest.starts_with(TLS_WS)
+    if port == 0 || !secure && !rest.starts_with(WS) { return .None }
+    let end = rest[if rest.starts_with(TLS_WS) { 4 } else { 2 }..]
+    // The length of a peer id takes one byte.
+    let is_id = end.len() > 2 && end.starts_with(P2P) && end.len() == 3 + end[2].to_u64()
+    if end.is_empty() || is_id { .Some(Address { host, port, secure }) } else { .None }
+}
+
+/// Host and port, as people write them.
+pub fn Address.name(a: Address) -> str { "${host_text(a)}:${a.port}" }
+
+/// The host, with brackets around an IPv6 address.
+priv fn host_text(a: Address) -> str { if a.host.contains(":") { "[${a.host}]" } else { a.host.clone() } }
+
+/// Whether a host can go into an HTTP header and to the resolver.
+priv fn is_dns_name(host: str) -> bool {
+    if (try std.sys.dns_validate_host(host)).is_err() { return false }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_') { return false }
+    }
+    true
+}
+
+/// What the HTTP request calls the server: the port of the scheme is left out.
+priv fn host_header(a: Address) -> str {
+    if a.port == (if a.secure { 443 } else { 80 }) { host_text(a) } else { a.name() }
+}

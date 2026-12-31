@@ -1,0 +1,124 @@
+/// The validators of an epoch and the slots they own. See `primitives/src/slots_allocation.rs`.
+namespace albatross_light.block
+
+/// A validator and the slots it owns in one epoch, from `first_slot` up to but not including
+/// `end_slot`. A decoded range may be empty or even backwards.
+pub struct Validator {
+    pub address: [u8; 20]
+    pub voting_key: [u8; 285]
+    pub signing_key: [u8; 32]
+    pub first_slot: u16
+    pub end_slot: u16
+}
+
+/// How many slots the validator owns.
+priv fn num_slots(v: Validator) -> u16 {
+    if v.end_slot > v.first_slot { v.end_slot - v.first_slot } else { 0 }
+}
+
+/// The validators of an epoch in the order of their slots. A validator's index is its slot band.
+///
+/// Sets only come from decoded headers. They own at most `SLOTS` slots in total, but only
+/// `is_well_formed` says that there are no gaps, overlaps or duplicates.
+pub struct Validators { priv list: Vec<Validator> }
+
+/// All validators, by band.
+pub fn Validators.view_of(set: Validators) -> [Validator] { set.list.view_of() }
+
+/// The band of the validator that owns a slot. In a well-formed set every slot below `SLOTS` has
+/// an owner; where upstream would panic, there is no answer.
+pub fn Validators.band_of_slot(set: Validators, slot: u16) -> Option<u64> {
+    let band = std.slice.partition_point(set.list) { v => v.end_slot <= slot }
+    if band < set.list.len() && set.list[band].first_slot <= slot { .Some(band) } else { .None }
+}
+
+/// Whether the validators own all slots without gaps or overlaps, own at least one each, and have
+/// different addresses. Says nothing about their keys. = `Validators::validate_structure`
+pub fn Validators.is_well_formed(set: Validators) -> bool {
+    let next: u16 = 0
+    for v in set.list {
+        if v.first_slot != next || v.end_slot <= v.first_slot { return false }
+        next = v.end_slot
+    }
+    if next != SLOTS { return false }
+    // There are at most `SLOTS` validators now, whatever the sender did.
+    let addresses = [v.address for v in set.list]
+    addresses.sort_by { a, b => std.bytes.cmp(a, b) }
+    for i in 1..addresses.len() {
+        if addresses[i - 1] == addresses[i] { return false }
+    }
+    true
+}
+
+priv const KEY_LEN: u64 = 285
+/// The leaves of the voting key tree.
+priv const TREE_LEAVES: u64 = 32
+
+/// What a version 1 election block commits to: the root of a tree over one voting key per slot.
+/// It covers neither addresses nor signing keys. = `Hash for Validators`
+priv fn voting_keys_root(set: Validators) -> [u8; 32] {
+    let slots: u64 = 0
+    for v in set.list { slots += num_slots(v).to_u64() }
+    let keys = Vec.with_capacity<u8>(slots * KEY_LEN)
+    for v in set.list {
+        for _ in 0..num_slots(v) { keys.push_bytes(v.voting_key) }
+    }
+    // The leaves split the bytes evenly, not the keys.
+    let bytes = keys.len()
+    merkle_root([
+        std.crypto.blake2s_256(keys[i * bytes / TREE_LEAVES..(i + 1) * bytes / TREE_LEAVES])
+        for i in 0..TREE_LEAVES
+    ])
+}
+
+/// What election blocks commit to from version 2 on: everything about every validator.
+/// = `Validators::commitment_hash`
+priv fn commitment(set: Validators) -> [u8; 32] {
+    let state = std.crypto.Blake2s.new()
+    let range = Vec.with_capacity<u8>(4)
+    for v in set.list {
+        state.update(v.address)
+        state.update(v.signing_key)
+        state.update(v.voting_key)
+        range.clear()
+        range.push_u16_be(v.first_slot)
+        range.push_u16_be(v.end_slot)
+        state.update(range)
+    }
+    state.finish()
+}
+
+/// The size of an encoded validator whose slot numbers take one byte each.
+priv const MIN_VALIDATOR_SIZE: u64 = 339
+
+priv fn read_validators(mut r: std.bytes.Reader) -> Validators fails { DecodeError } {
+    let len = read_u64(mut r)?
+    let list = claimed_vec<Validator>(r, len, MIN_VALIDATOR_SIZE)
+    for _ in 0..len {
+        let v = Validator {
+            address: [0; 20], voting_key: [0; 285], signing_key: [0; 32], first_slot: 0, end_slot: 0,
+        }
+        read_bytes(mut r, mut v.address)?
+        read_bytes(mut r, mut v.voting_key)?
+        read_bytes(mut r, mut v.signing_key)?
+        v.first_slot = read_u16(mut r)?
+        v.end_slot = read_u16(mut r)?
+        list.push(move v)
+    }
+    // Hashing repeats a validator's key once per slot, so a few bytes could cause a lot of work.
+    let slots: u64 = 0
+    for v in list { slots += num_slots(v).to_u64() }
+    if slots > SLOTS { fail .TooManySlots }
+    Validators { list }
+}
+
+priv fn push_validators(mut out: Vec<u8>, set: Validators) {
+    push_varint(mut out, set.list.len())
+    for v in set.list {
+        out.push_bytes(v.address)
+        out.push_bytes(v.voting_key)
+        out.push_bytes(v.signing_key)
+        push_varint(mut out, v.first_slot.to_u64())
+        push_varint(mut out, v.end_slot.to_u64())
+    }
+}

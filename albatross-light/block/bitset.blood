@@ -1,0 +1,55 @@
+namespace albatross_light.block
+
+/// A set of slot numbers. A decoded set keeps the trailing zero limbs it was sent with, because a
+/// macro block's hash commits to the encoding of its punished set.
+/// See `collections/src/bitset.rs`.
+pub struct BitSet { priv limbs: Vec<u64> }
+
+/// Whether a slot number is in the set.
+pub fn BitSet.contains(set: BitSet, slot: u16) -> bool {
+    let limb = slot.to_u64() / 64
+    limb < set.limbs.len() && (set.limbs[limb] >> (slot % 64)) & 1 == 1
+}
+
+/// How many numbers are in the set, including any that are not slots.
+pub fn BitSet.len(set: BitSet) -> u64 {
+    let count: u64 = 0
+    for limb in set.limbs { count += limb.popcount() }
+    count
+}
+
+/// The numbers in the set, in ascending order, or nothing if one of them is not a slot.
+/// The latter can only happen to a decoded set. See `checked_signer_slots` in
+/// `primitives/block/src/multisig.rs`.
+pub fn BitSet.slots(set: BitSet) -> Option<Vec<u16>> {
+    let slots: Vec<u16> = []
+    for i in 0..set.limbs.len() {
+        let rest = set.limbs[i]
+        if rest != 0 && i >= SLOTS.to_u64() / 64 { return .None }
+        while rest != 0 {
+            slots.push((i * 64 + rest.trailing_zeros()).to_u16())
+            rest &= rest - 1
+        }
+    }
+    .Some(slots)
+}
+
+/// Drops trailing zero limbs along with their memory: each one takes a sender one byte, but eight
+/// bytes for as long as the block is kept.
+priv fn trim_limbs(mut set: BitSet) {
+    let len = set.limbs.len()
+    while len > 0 && set.limbs[len - 1] == 0 { len -= 1 }
+    if len < set.limbs.len() { set.limbs = set.limbs.slice(0, len) }
+}
+
+priv fn read_bit_set(mut r: std.bytes.Reader) -> BitSet fails { DecodeError } {
+    let len = read_u64(mut r)?
+    let limbs = claimed_vec<u64>(r, len, 1)
+    for _ in 0..len { limbs.push(read_u64(mut r)?) }
+    BitSet { limbs }
+}
+
+priv fn push_bit_set(mut out: Vec<u8>, set: BitSet) {
+    push_varint(mut out, set.limbs.len())
+    for limb in set.limbs { push_varint(mut out, limb) }
+}

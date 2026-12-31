@@ -1,0 +1,87 @@
+/// The signatures under a block. See `primitives/block/src/{multisig,skip_block,tendermint}.rs`.
+namespace albatross_light.block
+
+/// The sum of the BLS signatures of several slots. Nothing about it has been checked.
+pub struct MultiSignature {
+    pub signature: [u8; 95]
+    /// The slots that signed. A validator's signature counts once for each of its slots.
+    pub signers: BitSet
+}
+
+/// How many of the signing slots each validator owns, by band, for adding up their voting keys.
+/// `None` if less than two thirds of all slots signed or if one of the signers is not a slot of a
+/// validator: then the signature proves nothing.
+pub fn MultiSignature.votes(sig: MultiSignature, validators: Validators) -> Option<Vec<u64>> {
+    let .Some(slots) = sig.signers.slots() else { return .None }
+    if slots.len() < TWO_F_PLUS_ONE { return .None }
+    let votes = [0u64 for _ in validators.view_of()]
+    for slot in slots {
+        let .Some(band) = validators.band_of_slot(slot) else { return .None }
+        votes[band] += 1
+    }
+    .Some(votes)
+}
+
+/// The validators' agreement on a macro block.
+pub struct TendermintProof {
+    /// The round in which they agreed. It can be later than the one the block was proposed in.
+    pub round: u32
+    pub sig: MultiSignature
+}
+
+/// What makes a micro block acceptable.
+pub enum MicroJustification {
+    /// The proposer's Ed25519 signature of the block's hash.
+    Micro([u8; 64])
+    /// The validators' agreement to skip the proposer, which makes the block a skip block.
+    Skip(MultiSignature)
+}
+
+priv fn read_multi_signature(mut r: std.bytes.Reader) -> MultiSignature fails { DecodeError } {
+    let signature: [u8; 95] = [0; 95]
+    read_bytes(mut r, mut signature)?
+    let signers = read_bit_set(mut r)?
+    // No hash covers these signers, so upstream normalises them.
+    trim_limbs(mut signers)
+    MultiSignature { signature, signers }
+}
+
+priv fn push_multi_signature(mut out: Vec<u8>, sig: MultiSignature) {
+    out.push_bytes(sig.signature)
+    push_bit_set(mut out, sig.signers)
+}
+
+priv fn read_tendermint_proof(mut r: std.bytes.Reader) -> TendermintProof fails { DecodeError } {
+    TendermintProof { round: read_u32(mut r)?, sig: read_multi_signature(mut r)? }
+}
+
+priv fn push_tendermint_proof(mut out: Vec<u8>, proof: TendermintProof) {
+    push_varint(mut out, proof.round.to_u64())
+    push_multi_signature(mut out, proof.sig)
+}
+
+priv fn read_signature(mut r: std.bytes.Reader) -> [u8; 64] fails { DecodeError } {
+    let signature: [u8; 64] = [0; 64]
+    read_bytes(mut r, mut signature)?
+    signature
+}
+
+priv fn read_micro_justification(mut r: std.bytes.Reader) -> MicroJustification fails { DecodeError } {
+    match read_variant(mut r, 2)? {
+        0 => .Micro(read_signature(mut r)?),
+        _ => .Skip(read_multi_signature(mut r)?),
+    }
+}
+
+priv fn push_micro_justification(mut out: Vec<u8>, justification: MicroJustification) {
+    match justification {
+        .Micro(signature) => {
+            out.push(0)
+            out.push_bytes(signature)
+        }
+        .Skip(sig) => {
+            out.push(1)
+            push_multi_signature(mut out, sig)
+        }
+    }
+}

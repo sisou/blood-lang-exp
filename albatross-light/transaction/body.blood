@@ -1,0 +1,52 @@
+/// The bodies of micro blocks, which hold the transactions. See `primitives/block/src/micro_block.rs`.
+namespace albatross_light.transaction
+
+/// A transaction in a block, and what came of it.
+@derive(Eq)
+pub struct Executed {
+    /// If false, the sender has paid the fee and nothing else happened. The transaction can't get into the chain again
+    /// in either case.
+    pub succeeded: bool
+    pub transaction: Transaction
+}
+
+/// The size of the smallest one: a byte for the result, and the transaction.
+priv const MIN_EXECUTED_SIZE: u64 = 1 + MIN_SIZE
+
+/// Reads a transaction with its result. = `ExecutedTransaction`
+pub fn Executed.decode(mut r: std.bytes.Reader) -> Executed fails { albatross_light.block.DecodeError } {
+    // Fields are read in the order in which they are written here.
+    Executed { succeeded: albatross_light.block.read_variant(mut r, 2)? == 0, transaction: Transaction.decode(mut r)? }
+}
+
+/// The body of a micro block. It also has the proofs that validators broke the rules, but they are left out here.
+pub struct MicroBody { pub transactions: Vec<Executed> }
+
+/// Reads a body that takes up all of `bytes`. It's the one of a block only if `body_root` of the same bytes is the
+/// body root in the block's header.
+pub fn MicroBody.decode(bytes: [u8]) -> MicroBody fails { albatross_light.block.DecodeError } {
+    let r = std.bytes.Reader.new(bytes)
+    let body = MicroBody.read(mut r)?
+    if !r.is_empty() { fail .TrailingBytes }
+    body
+}
+
+/// Reads a body that something else can follow.
+pub fn MicroBody.read(mut r: std.bytes.Reader) -> MicroBody fails { albatross_light.block.DecodeError } {
+    let proofs = albatross_light.block.read_u64(mut r)?
+    for _ in 0..proofs { albatross_light.block.skip_equivocation_proof(mut r)? }
+    let count = albatross_light.block.read_u64(mut r)?
+    let transactions = albatross_light.block.claimed_vec<Executed>(r, count, MIN_EXECUTED_SIZE)
+    for _ in 0..count { transactions.push(Executed.decode(mut r)?) }
+    MicroBody { transactions }
+}
+
+/// The hash of a micro block's body that the block's header has to have, from the body's bytes as they came. The same
+/// content can be written in several ways, and only one of them is that of the block. = `MicroBody::hash`
+pub fn body_root(bytes: [u8]) -> [u8; 32] { std.crypto.blake2s_256(bytes) }
+
+/// The root of a body without transactions and proofs. A block that has it doesn't have to be asked for its body.
+pub const EMPTY_BODY_ROOT: [u8; 32] = [
+    0x77, 0x4f, 0x90, 0x18, 0xb4, 0xb2, 0xcd, 0xc0, 0x8f, 0x89, 0x28, 0xe8, 0x9b, 0x0d, 0x96, 0x3a, 0xc3, 0x88, 0xe5,
+    0x37, 0xb0, 0x03, 0x49, 0x2c, 0x69, 0xaa, 0xfe, 0xea, 0xb9, 0x76, 0xe5, 0x53,
+]

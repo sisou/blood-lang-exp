@@ -1,0 +1,106 @@
+/// Contracts that hold coins until something happens. All times are Unix times in milliseconds, and those of the
+/// blocks count, not those of a clock.
+namespace albatross_light.account
+
+/// A contract that lets its owner have the coins step by step.
+/// See `primitives/account/src/account/vesting_contract.rs`.
+@derive(Copy, Eq)
+pub struct VestingContract {
+    pub balance: u64
+    pub owner: Address
+    pub start_time: u64
+    /// How long a step takes.
+    pub time_step: u64
+    /// What each step after the start releases.
+    pub step_amount: u64
+    /// What was locked at the start.
+    pub total_amount: u64
+}
+
+priv fn read_vesting(mut r: std.bytes.Reader) -> VestingContract fails { albatross_light.block.DecodeError } {
+    // Fields are read in the order in which they are written here.
+    VestingContract {
+        balance: albatross_light.block.read_coin(mut r)?
+        owner: read_address(mut r)?
+        start_time: read_time(mut r)?
+        time_step: read_time(mut r)?
+        step_amount: albatross_light.block.read_coin(mut r)?
+        total_amount: albatross_light.block.read_coin(mut r)?
+    }
+}
+
+/// How much of the balance the owner can spend in a block with this time. = `VestingContract::min_cap`, which is
+/// what has to stay
+pub fn VestingContract.available(c: VestingContract, time: u64) -> u64 {
+    if c.time_step == 0 || c.step_amount == 0 { return c.balance }
+    let steps = std.u64.saturating_sub(time, c.start_time) / c.time_step
+    // Where this is too large for 64 bits, it is also more than any total.
+    let released = std.u64.saturating_mul(steps, c.step_amount)
+    let locked = std.u64.saturating_sub(c.total_amount, released)
+    std.u64.saturating_sub(c.balance, locked)
+}
+
+/// The function that made the hash of a contract from its secret.
+@derive(Copy, Eq, Show)
+pub enum HashAlgorithm {
+    Blake2b
+    Sha256
+    Sha512
+}
+
+/// A contract whose recipient gets the coins for showing a secret before the timeout. Afterwards the sender can have
+/// them back. Both together can spend them at any time.
+///
+/// There can be several secrets, each the hash of the next one. The first gives a part of the coins, the last all.
+/// See `primitives/account/src/account/htlc_contract.rs`.
+@derive(Eq)
+pub struct HashedTimeLock {
+    pub balance: u64
+    pub sender: Address
+    pub recipient: Address
+    pub hash_algorithm: HashAlgorithm
+    /// The hash of the first secret: 64 bytes with SHA-512, 32 with the others.
+    pub hash_root: Vec<u8>
+    /// How many secrets there are.
+    pub hash_count: u8
+    /// The last time at which the recipient can have the coins.
+    pub timeout: u64
+    /// What was locked at the start.
+    pub total_amount: u64
+}
+
+priv fn read_time_lock(mut r: std.bytes.Reader) -> HashedTimeLock fails { albatross_light.block.DecodeError } {
+    let balance = albatross_light.block.read_coin(mut r)?
+    let sender = read_address(mut r)?
+    let recipient = read_address(mut r)?
+    let (hash_algorithm, length): (HashAlgorithm, u64) = match albatross_light.block.read_u8(mut r)? {
+        1 => (.Blake2b, 32),
+        3 => (.Sha256, 32),
+        4 => (.Sha512, 64),
+        _ => fail .BadVariant,
+    }
+    let .Some(hash) = r.take(length) else { fail .UnexpectedEnd }
+    let hash_root = hash.to_vec()
+    HashedTimeLock {
+        balance
+        sender
+        recipient
+        hash_algorithm
+        hash_root
+        hash_count: albatross_light.block.read_u8(mut r)?
+        timeout: read_time(mut r)?
+        total_amount: albatross_light.block.read_coin(mut r)?
+    }
+}
+
+/// Whether only the sender can still have the coins, in a block with this time.
+pub fn HashedTimeLock.has_expired(c: HashedTimeLock, time: u64) -> bool { time > c.timeout }
+
+/// How much of the balance the recipient can have with secret number `secret`, counted from 1, as long as the
+/// contract hasn't expired. Floating point numbers decide how it is rounded, as they do upstream.
+pub fn HashedTimeLock.released_by(c: HashedTimeLock, secret: u8) -> u64 {
+    let locked_part = 1.0 - secret.to_f64() / c.hash_count.to_f64()
+    // Less than nothing, and what comes of a contract without secrets, become 0 here.
+    let locked = std.f64.floor(locked_part * c.total_amount.to_f64()).to_u64()
+    std.u64.saturating_sub(c.balance, locked)
+}

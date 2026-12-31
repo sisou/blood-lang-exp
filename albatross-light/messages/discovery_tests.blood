@@ -1,0 +1,325 @@
+namespace albatross_light.messages
+
+priv const NODE_KEY: str = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+priv const OUR_KEY: str = "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+
+priv fn node() -> albatross_light.noise.Identity { albatross_light.noise.Identity.from_seed([0x42; 32]) }
+
+priv fn sample_genesis() -> albatross_light.block.BlockHash { albatross_light.block.BlockHash { bytes: [0x5a; 32] } }
+
+/// For addresses that are sound.
+priv fn address(text: str) -> albatross_light.transport.Address {
+    let nowhere = albatross_light.transport.Address { host: "", port: 0, secure: false }
+    albatross_light.transport.Address.parse(text) ?? nowhere
+}
+
+/// Our side of a handshake with `node()`.
+priv fn dial() -> Discovery {
+    let we = albatross_light.noise.Identity.from_seed([0x11; 32])
+    Discovery.new(we, node().id(), sample_genesis(), [0x2a; 32], address("/dns4/seed1.example.com/tcp/443/wss"))
+}
+
+/// A contact with these addresses in binary, signed by the node itself.
+priv fn signed_contact(identity: albatross_light.noise.Identity, addresses: Vec<Vec<u8>>, rest: [u8]) -> Vec<u8> {
+    let contact: Vec<u8> = []
+    albatross_light.block.push_varint(mut contact, addresses.len())
+    for address in addresses { push_byte_vec(mut contact, address) }
+    contact.push_bytes(identity.id().key)
+    contact.push_bytes(rest)
+    let signed = contact.clone()
+    push_signature(mut contact, identity, CONTACT_TAG, signed)
+    contact
+}
+
+/// Services, no validator, and a time.
+priv const REST: [u8; 3] = [8, 0, 1]
+
+/// The second message of `node()`, with these contacts of others.
+priv fn acknowledgement(others: Vec<Vec<u8>>) -> Vec<u8> {
+    let message: Vec<u8> = [1]
+    message.push_bytes(signed_contact(node(), [], REST))
+    push_signature(mut message, node(), NONCE_TAG, [0x2a; 32])
+    message.push(0)
+    albatross_light.block.push_varint(mut message, others.len())
+    for contact in others { message.push_bytes(contact) }
+    framed(message)
+}
+
+priv fn framed(message: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_message(mut out, message)
+    out
+}
+
+/// Our side after the node's first message.
+priv fn halfway() -> Discovery {
+    let d = dial()
+    d.stage = .Acknowledgement { challenge: [0x17; 32] }
+    d
+}
+
+/// How the handshake ends with these bytes from the node.
+priv fn outcome(move d: Discovery, bytes: [u8]) -> Result<Vec<Contact>, DiscoveryError> {
+    let reply: Vec<u8> = []
+    let result = try d.receive(bytes, 0, mut reply)
+    assert reply.is_empty() != d.joined()
+    result
+}
+
+test "the greeting asks for nodes that a light client can use" {
+    assert dial().greeting() == unhex(albatross_light.testkit.OUR_HANDSHAKE)?
+}
+
+test "the handshake goes like between upstream's nodes" {
+    let sent = unhex(albatross_light.testkit.HANDSHAKE)?
+    let first = sent.len()
+    sent.push_bytes(unhex(albatross_light.testkit.ACKNOWLEDGEMENT)?)
+    for piece in [1u64, 7, 12, 100, sent.len()] {
+        let d = dial()
+        let reply: Vec<u8> = []
+        let at: u64 = 0
+        while at < sent.len() {
+            assert !d.joined() && reply.is_empty()
+            let end = std.num.min(at + piece, sent.len())
+            assert d.receive(sent[at..end], 0, mut reply)?.is_empty()
+            assert (d.stage is .Handshake) == (end < first)
+            assert d.services() == (if end < sent.len() { 0 } else { 11 })
+            at = end
+        }
+        assert d.joined()
+        assert reply == unhex(albatross_light.testkit.OUR_ACKNOWLEDGEMENT)?
+    }
+}
+
+test "the contacts of other nodes are handed on" {
+    let contact = unhex(albatross_light.testkit.CONTACT)?
+    let contacts = outcome(halfway(), acknowledgement([contact.clone(), contact]))?
+    assert contacts.len() == 2 && contacts[0] == contacts[1]
+    assert contacts[0].id == albatross_light.noise.PeerId { key: albatross_light.testkit.unhex_32(NODE_KEY)? }
+    assert contacts[0].addresses == [
+        address("/ip4/203.0.113.7/tcp/8443/ws"), address("/ip6/2001:db8::1/tcp/8443/ws"),
+        address("/dns4/seed1.example.com/tcp/443/wss"),
+    ]
+    assert contacts[0].services == 35 && contacts[0].timestamp == 1_750_000_000
+}
+
+test "contacts of other nodes that aren't sound are skipped" {
+    let we = albatross_light.noise.Identity.from_seed([0x11; 32])
+    let address = address("/ip4/203.0.113.7/tcp/8443/ws").to_bytes()
+    let forged = unhex(albatross_light.testkit.CONTACT)?
+    forged[forged.len() - 40] ^= 1
+    let altered = unhex(albatross_light.testkit.CONTACT)?
+    altered[6] ^= 1
+    // Signatures of another length than those of Ed25519, and one for something else.
+    let short = signed_contact(we, [], REST)
+    let long = short.clone()
+    let _ = short.pop()?
+    short[short.len() - 64] = 63
+    long[long.len() - 65] = 65
+    long.push(0)
+    let nonce: Vec<u8> = [0]
+    nonce.push_bytes(we.id().key)
+    nonce.push_bytes(REST)
+    let copy = nonce.clone()
+    push_signature(mut nonce, we, NONCE_TAG, copy)
+    let crowded = signed_contact(we, Vec.filled(16, address.clone()), REST)
+
+    let full = signed_contact(we, Vec.filled(15, address.clone()), REST)
+    let contacts = outcome(halfway(), acknowledgement([forged, altered, short, long, nonce, crowded, full]))?
+    assert contacts.len() == 1
+    assert contacts[0].id == we.id()
+    assert contacts[0].addresses.len() == 15
+}
+
+test "addresses that aren't understood are left out" {
+    let we = albatross_light.noise.Identity.from_seed([0x11; 32])
+    let sound = address("/ip4/203.0.113.7/tcp/8443/ws")
+    let addresses: Vec<Vec<u8>> = [[], unhex("047f000001 91020001")?, sound.to_bytes(), unhex("ff")?]
+    let contacts = outcome(halfway(), acknowledgement([signed_contact(we, addresses, REST)]))?
+    assert contacts.len() == 1
+    assert contacts[0].addresses == [sound]
+}
+
+test "a contact can name a validator" {
+    let we = albatross_light.noise.Identity.from_seed([0x11; 32])
+    // The latest time that there can be.
+    for signature in ["00", "03010203", "40 ${"ab".repeat(64)}"] {
+        let rest = unhex("ffffffff0f 01 ${"07".repeat(20)} $signature ffffffffffffffffff01")?
+        let contacts = outcome(halfway(), acknowledgement([signed_contact(we, [], rest)]))?
+        assert contacts.len() == 1
+        assert contacts[0].services == std.u32.MAX && contacts[0].timestamp == std.u64.MAX
+    }
+}
+
+test "what the node offers is what its own contact says" {
+    let other = unhex(albatross_light.testkit.CONTACT)?
+    for (services, bytes) in [(0u32, "00"), (507, "fb03"), (std.u32.MAX, "ffffffff0f")] {
+        let message: Vec<u8> = [1]
+        message.push_bytes(signed_contact(node(), [], unhex("$bytes 00 01")?))
+        push_signature(mut message, node(), NONCE_TAG, [0x2a; 32])
+        message.push_bytes([0, 1])
+        message.push_bytes(other)
+        let d = halfway()
+        let reply: Vec<u8> = []
+        assert d.receive(framed(message), 0, mut reply)?[0].services == 35
+        assert d.services() == services
+        // What it says about others later doesn't change that.
+        assert d.receive(update([other.clone()]), MIN_INTERVAL, mut reply)?.len() == 1
+        assert d.services() == services
+    }
+}
+
+test "nodes can't send more contacts than wanted" {
+    let contact = unhex(albatross_light.testkit.CONTACT)?
+    assert outcome(halfway(), acknowledgement(Vec.filled(64, contact.clone())))?.len() == 64
+    assert outcome(halfway(), acknowledgement(Vec.filled(65, contact))) is .Err(.Garbled)
+    let claim = acknowledgement([])
+    let _ = claim.pop()?
+    claim.push_bytes(unhex("ffffffffffffffffff01")?)
+    claim.put_u32_be(4, claim.len().to_u32() - 12)
+    assert outcome(halfway(), claim) is .Err(.Garbled)
+}
+
+test "each message has its turn" {
+    let handshake = unhex(albatross_light.testkit.HANDSHAKE)?
+    let contacts = framed([2, 0])
+    for other in [unhex(albatross_light.testkit.ACKNOWLEDGEMENT)?, contacts.clone()] {
+        assert outcome(dial(), other) is .Err(.WrongMessage)
+    }
+    for other in [handshake, contacts] { assert outcome(halfway(), other) is .Err(.WrongMessage) }
+    for other in [framed([3]), framed([]), framed([0xff, 0xff])] {
+        assert outcome(dial(), other) is .Err(.Garbled)
+        assert outcome(halfway(), other) is .Err(.Garbled)
+    }
+}
+
+test "the node has to be in our network" {
+    let d = dial()
+    d.genesis.bytes[31] ^= 1
+    assert outcome(d, unhex(albatross_light.testkit.HANDSHAKE)?) is .Err(.WrongNetwork)
+}
+
+test "the node has to prove who it is" {
+    let good = unhex(albatross_light.testkit.ACKNOWLEDGEMENT)?
+    assert outcome(halfway(), good) is .Ok(_)
+    let d = halfway()
+    d.remote.key = albatross_light.testkit.unhex_32(OUR_KEY)?
+    assert outcome(d, good) is .Err(.BadContact)
+    d = halfway()
+    d.nonce[0] ^= 1
+    assert outcome(d, good) is .Err(.BadSignature)
+
+    // Nothing that is signed can be altered: the contact up to its signature, and that of our nonce.
+    for at in 25..good.len() - 3 {
+        let bad = good.clone()
+        bad[at] ^= 1
+        assert outcome(halfway(), bad).is_err()
+    }
+    // A signature for another purpose.
+    let message: Vec<u8> = [1]
+    message.push_bytes(signed_contact(node(), [], REST))
+    push_signature(mut message, node(), CONTACT_TAG, [0x2a; 32])
+    message.push_bytes([0, 0])
+    assert outcome(halfway(), framed(message)) is .Err(.BadSignature)
+}
+
+test "cut messages are waited for" {
+    let sent = unhex(albatross_light.testkit.HANDSHAKE)?
+    let first = sent.len()
+    sent.push_bytes(acknowledgement([unhex(albatross_light.testkit.CONTACT)?]))
+    for len in 0..sent.len() {
+        let d = dial()
+        let reply: Vec<u8> = []
+        assert d.receive(sent[..len], 0, mut reply)?.is_empty()
+        assert !d.joined() && reply.is_empty()
+        assert (d.stage is .Handshake) == (len < first)
+    }
+}
+
+test "messages that end too early are garbage, longer ones aren't" {
+    let answer = acknowledgement([unhex(albatross_light.testkit.CONTACT)?])
+    for (start, sent) in [(dial(), unhex(albatross_light.testkit.HANDSHAKE)?), (halfway(), answer)] {
+        let message = sent[12..].to_vec()
+        for len in 0..message.len() { assert outcome(start.clone(), framed(message[..len])) is .Err(.Garbled) }
+        message.push_bytes(b"new")
+        let d = start.clone()
+        let reply: Vec<u8> = []
+        let _ = d.receive(framed(message), 0, mut reply)?
+        assert d.held.is_empty() && !(d.stage is .Handshake)
+    }
+}
+
+test "any byte from the node can be wrong" {
+    let sent = unhex(albatross_light.testkit.HANDSHAKE)?
+    sent.push_bytes(acknowledgement([unhex(albatross_light.testkit.CONTACT)?]))
+    for at in 0..sent.len() {
+        for wrong in [0u8, 1, 0x7f, 0x80, 0xff] {
+            let bad = sent.clone()
+            bad[at] = wrong
+            let d = dial()
+            let reply: Vec<u8> = []
+            let _ = try d.receive(bad, 0, mut reply)
+            assert reply.is_empty() != d.joined()
+        }
+    }
+}
+
+test "the length of a message is limited and not believed" {
+    for header in ["42042042 000f4241 00000000", "42042042 ffffffff 00000000", "42042043 00000001 00000000"] {
+        let bytes = unhex(header)?
+        let d = dial()
+        let reply: Vec<u8> = []
+        assert d.receive(bytes[..11], 0, mut reply)?.is_empty()
+        assert (try d.receive(bytes[11..], 0, mut reply)) is .Err(.Garbled)
+    }
+    let d = dial()
+    let reply: Vec<u8> = []
+    assert d.receive(unhex("42042042 000f4240 12345678")?, 0, mut reply)?.is_empty()
+    assert d.held.cap() < 100
+}
+
+/// A message with contacts, as it comes after the handshake.
+priv fn update(contacts: Vec<Vec<u8>>) -> Vec<u8> {
+    let message: Vec<u8> = [2]
+    albatross_light.block.push_varint(mut message, contacts.len())
+    for contact in contacts { message.push_bytes(contact) }
+    framed(message)
+}
+
+test "contacts keep coming after the handshake, but not all the time" {
+    let known = unhex(albatross_light.testkit.CONTACT)?
+    let minute: u64 = 60_000_000_000
+    let d = halfway()
+    let reply: Vec<u8> = []
+    assert d.receive(acknowledgement([]), minute, mut reply)?.is_empty() && d.joined()
+    let len = reply.len()
+    let sent = update([known.clone(), known.clone()])
+    for (now, count) in [(2u64, 0u64), (5, 0), (6, 2), (6, 0), (10, 0), (11, 2), (21, 2)] {
+        // It doesn't matter how the message is cut.
+        assert d.receive(sent[..100], now * minute, mut reply)?.is_empty()
+        assert d.receive(sent[100..], now * minute, mut reply)?.len() == count
+    }
+    // The node can also send some right after its part of the handshake.
+    let d = halfway()
+    let together = acknowledgement([known.clone()])
+    together.push_bytes(sent)
+    assert d.receive(together, 0, mut reply)?.len() == 1
+    assert reply.len() == 2 * len && d.held.is_empty()
+}
+
+test "after the handshake, too, the node has to follow the protocol" {
+    let known = unhex(albatross_light.testkit.CONTACT)?
+    let joined = halfway()
+    let reply: Vec<u8> = []
+    let _ = joined.receive(acknowledgement([]), 0, mut reply)?
+    for (sent, error) in [
+        (acknowledgement([]), DiscoveryError.WrongMessage), (unhex(albatross_light.testkit.HANDSHAKE)?, .WrongMessage)
+        (update(Vec.filled(65, known.clone())), .Garbled), (framed([2, 1]), .Garbled), (framed([3]), .Garbled)
+        (Vec.filled(12, 0xff), .Garbled)
+    ] {
+        let d = joined.clone()
+        assert (try d.receive(sent, MIN_INTERVAL, mut reply)) == .Err(error)
+    }
+    let d = joined.clone()
+    assert d.receive(update(Vec.filled(64, known)), MIN_INTERVAL, mut reply)?.len() == 64
+}

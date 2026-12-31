@@ -1,0 +1,23 @@
+namespace albatross_light.bls
+
+test "adding a key a number of times multiplies it" {
+    let key = PublicKey { point: mnt6.G2_GENERATOR.to_point() }
+    let twice = key.point.double()
+    assert add_key(no_keys(), key, 0).point.is_infinity()
+    assert add_key(no_keys(), key, 1).point.to_affine() == .Some(mnt6.G2_GENERATOR)
+    assert add_key(key, key, 1).point.to_affine() == twice.to_affine()
+    assert add_key(key, key, 3).point.to_affine() == twice.double().to_affine()
+    // `(2^64 - 1) key + key` is `2^64 key`.
+    let most = add_key(key, key, 0xffff_ffff_ffff_ffff)
+    assert most.point.to_affine() == key.point.mul([0, 1]).to_affine()
+}
+
+test "a key and its opposite cancel, and later keys still count" {
+    let key = PublicKey { point: mnt6.G2_GENERATOR.to_point() }
+    let opposite = PublicKey { point: key.point.neg() }
+    let none = add_key(add_key(no_keys(), key, 5), opposite, 5)
+    assert none.point.is_infinity()
+    assert add_key(none, key, 1).point.to_affine() == .Some(mnt6.G2_GENERATOR)
+    // Five keys less four are one.
+    assert add_key(add_key(no_keys(), key, 5), opposite, 4).point.to_affine() == .Some(mnt6.G2_GENERATOR)
+}

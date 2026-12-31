@@ -1,0 +1,36 @@
+/// The blocks that clients trust from the start.
+namespace albatross_light.block
+
+/// The first block of a network, which is an election block. `None` for networks that don't run
+/// this protocol, and for `DevAlbatross`: its genesis block is a matter of configuration.
+/// See `genesis/src/networks.rs`.
+pub fn genesis_block(network: NetworkId) -> Option<MacroBlock> {
+    let encoded = match network {
+        .MainAlbatross => GENESIS_MAIN,
+        .TestAlbatross => GENESIS_TEST,
+        .UnitAlbatross => GENESIS_UNIT,
+        _ => return .None,
+    }
+    // This can't fail: the constants are in this package, and the tests decode each of them.
+    let .Some(.Macro(block)) = Block.from_base64(encoded) else { return .None }
+    .Some(block)
+}
+
+/// An election block that a release of the client names, by which to notice a wrong chain.
+@derive(Copy, Eq)
+pub struct Checkpoint {
+    pub block_number: u32
+    pub hash: BlockHash
+}
+
+/// The hard-coded checkpoint of a network, if it has one. Upstream refreshes it with each release
+/// and only logs an error if the chain has another block there.
+pub fn election_checkpoint(network: NetworkId) -> Option<Checkpoint> {
+    if network != .MainAlbatross { return .None }
+    .Some(Checkpoint {
+        block_number: 67_953_600,
+        hash: BlockHash {
+            bytes: b"\xf4\xcb\x12\xd4\xd5\x26\xbc\xc7\x0d\x2d\x7a\x35\x65\xbc\x3a\xad\x41\xe8\x58\x14\xef\x60\xe5\xee\xe4\x79\xee\x6e\xd3\x48\xbd\x0d",
+        },
+    })
+}

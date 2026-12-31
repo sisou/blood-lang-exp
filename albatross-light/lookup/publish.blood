@@ -1,0 +1,79 @@
+/// Handing signed transactions to nodes, which never say what they do with them.
+namespace albatross_light.lookup
+
+/// After this time, a peer gets the same transaction again. Nodes ignore what they have seen in the last minute.
+priv const REPEAT: u64 = 65 * SECOND
+/// After this time, a peer gets a transaction again that couldn't be sent.
+priv const RETRY: u64 = 2 * SECOND
+
+/// A transaction that a question wants as many nodes as possible to have.
+priv struct Publication {
+    question: u64
+    /// How many peers have got it so far, also those that are gone.
+    nodes: u64
+    handouts: Vec<Handout>
+}
+
+/// What a connected peer has got of it.
+@derive(Copy)
+priv struct Handout {
+    peer: u64
+    /// When it gets it the next time.
+    due: u64
+    /// Whether it has got it at least once.
+    has_it: bool
+}
+
+/// Hands a transaction to every connected peer that takes some and hasn't got this one lately. The question has to call
+/// this on every look, as long as it wants nodes to have it, and always with the same bytes.
+priv fn publish(mut c: Courier, transaction: [u8]) {
+    let question = c.question
+    let i = c.publications.find_index { p => p.question == question } ?? c.publications.len()
+    if i == c.publications.len() { c.publications.push(Publication { question, nodes: 0, handouts: [] }) }
+    for peer in [p.id for p in c.peers if p.takes] {
+        let k = c.publications[i].handouts.find_index { h => h.peer == peer } ?? c.publications[i].handouts.len()
+        if k == c.publications[i].handouts.len() {
+            c.publications[i].handouts.push(Handout { peer, due: c.now, has_it: false })
+        }
+        if c.publications[i].handouts[k].due <= c.now {
+            c.publications[i].handouts[k].due = c.now.saturating_add(REPEAT)
+            c.actions.push(.Publish { peer, question, bytes: transaction.to_vec() })
+        }
+        wake_at(mut c, c.publications[i].handouts[k].due)
+    }
+}
+
+/// How many peers have got the transaction of this question.
+priv fn nodes_reached(c: Courier) -> u64 {
+    let at = c.publications.find_index { p => p.question == c.question }
+    if at is .Some(i) { c.publications[i].nodes } else { 0 }
+}
+
+/// Notes what came of `Action.Publish`.
+priv fn note_handout(mut c: Courier, question: u64, peer: u64, was_sent: bool) {
+    let retry_at = c.now.saturating_add(RETRY)
+    for p in mut c.publications {
+        if p.question != question { continue }
+        for h in mut p.handouts {
+            if h.peer != peer { continue }
+            if !was_sent {
+                h.due = retry_at
+            } else if !h.has_it {
+                h.has_it = true
+                p.nodes += 1
+            }
+        }
+    }
+}
+
+/// Notes whether a peer takes transactions. If it stops to, what it got last may be lost, so it gets it again as soon
+/// as it takes some again.
+priv fn set_takes(mut c: Courier, peer: u64, takes: bool) {
+    if peer_at(c, peer) is .Some(i) { c.peers[i].takes = takes }
+    if takes { return }
+    for p in mut c.publications {
+        for h in mut p.handouts {
+            if h.peer == peer { h.due = 0 }
+        }
+    }
+}

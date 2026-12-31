@@ -1,0 +1,87 @@
+/// Proofs of what is in the state. A proof has the nodes on the way from the root to each key. Each node has the
+/// hashes of its children, so the hash of the root is enough to check all of them. If a key isn't in the state, the way
+/// to it ends at a node that shows that it doesn't go on.
+namespace albatross_light.trie
+
+/// What a proof says about the keys that it was asked for, checked against the root that it has itself.
+///
+/// This is only true of a block if `root` is that block's state root. Whoever makes up a proof can also make up
+/// its root.
+@derive(Eq)
+pub struct Proven {
+    /// The hash of the proof's root.
+    pub root: [u8; 32]
+    /// The value of each key, in the order of the keys. Nothing means that there is none.
+    pub values: Vec<Option<Vec<u8>>>
+}
+
+/// Why a proof doesn't show what was asked for.
+@derive(Copy, Eq, Show)
+pub enum BadProof {
+    /// These bytes are no proof.
+    Unreadable
+    /// A node on the way to a key is missing, or the value there.
+    Incomplete
+    /// A node doesn't have the hash that its parent has for it.
+    WrongHash
+    /// A node has a child that can't be where it is.
+    Malformed
+}
+
+/// Reads a proof, up to its end, and finds each of the keys in it.
+///
+/// Some things in a proof don't matter: the order of its nodes, nodes that nobody asked for, and its own list of the
+/// keys that aren't in the state. = `TrieProof::verify_values`, which is stricter about these
+pub fn read_proof(mut r: std.bytes.Reader, keys: [Key]) -> Proven fails { BadProof } {
+    let nodes = read_nodes(mut r) catch { _ => fail .Unreadable }
+    let .Some(top) = node_at(nodes, ROOT) else { fail .Incomplete }
+    let root = top.hash
+    let values: Vec<Option<Vec<u8>>> = Vec.with_capacity(keys.len())
+    for key in keys { values.push(find(nodes, root, key)?) }
+    Proven { root, values }
+}
+
+/// Reads a whole proof and returns its nodes in the order of their keys. = `TrieProof`
+priv fn read_nodes(mut r: std.bytes.Reader) -> Vec<Node> fails { BadKey, albatross_light.block.DecodeError } {
+    let nodes: Vec<Node> = []
+    for _ in 0..albatross_light.block.read_u64(mut r)? { nodes.push(read_node(mut r)?) }
+    // Keys that aren't in the state, each with that of the node that shows it.
+    for _ in 0..albatross_light.block.read_u64(mut r)? {
+        let _ = read_key(mut r)?
+        let _ = read_key(mut r)?
+    }
+    // Two nodes with the same key keep their order.
+    nodes.sort_by { a, b => a.key.cmp(b.key) }
+    nodes
+}
+
+/// The first node with this key.
+priv fn node_at(nodes: [Node], key: Key) -> Option<view Node> {
+    let at = std.slice.partition_point(nodes) { node => node.key < key }
+    if at < nodes.len() && nodes[at].key == key { .Some(nodes[at]) } else { .None }
+}
+
+/// Goes down from the root to a key, and returns its value, if it has one.
+priv fn find(nodes: [Node], root: [u8; 32], wanted: Key) -> Option<Vec<u8>> fails { BadProof } {
+    // How many nibbles of the key are behind us, and the hash of the node that has to be there.
+    let at: u8 = 0
+    let expected = root
+    loop {
+        let .Some(node) = node_at(nodes, prefix(wanted, at)) else { fail .Incomplete }
+        if node.hash != expected { fail .WrongHash }
+        if at == wanted.len {
+            return match node.value {
+                .Known(value) => .Some(value.clone()),
+                .Missing => .None,
+                .Withheld => fail .Incomplete,
+            }
+        }
+        let next = nibble(wanted, at)
+        let .Some(i) = node.children.find_index({ child => child.slot == next }) else { return .None }
+        let child = node.children[i]
+        if child.suffix.len == 0 || child.suffix.len > MAX_NIBBLES - at { fail .Malformed }
+        if !continues_with(wanted, at, child.suffix) { return .None }
+        at += child.suffix.len
+        expected = child.hash
+    }
+}

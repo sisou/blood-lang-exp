@@ -1,0 +1,62 @@
+/// A discovery handshake as it goes between upstream's nodes, in hex. The node's messages are those of
+/// `network-libp2p/tests/wire_format.rs` or signed with the same key. The seed of its key is 42 in all bytes, that
+/// of ours 11, our nonce is 2a, and the hash of the genesis block 5a.
+namespace albatross_light.testkit
+
+/// The node's first message.
+pub const HANDSHAKE: str = """
+    42042042 0000004f 00000000
+    00 0a 04c633641706c822dd03
+    1717171717171717171717171717171717171717171717171717171717171717
+    5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a
+    40 8101
+    """
+
+/// Our first message, if the node was dialed as `/dns4/seed1.example.com/tcp/443/wss`.
+pub const OUR_HANDSHAKE: str = """
+    42042042 0000005c 00000000
+    00
+    18 36 11 73656564312e6578616d706c652e636f6d 06 01bb de03
+    2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a
+    5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a
+    40 08
+    """
+
+/// Its second one: a contact with one address, services 11, an interval and no contacts of others.
+pub const ACKNOWLEDGEMENT: str = """
+    42042042 000000b9 00000000
+    01
+    01 0a 04cb0071070620fbdd03
+    2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12 0b 00 80c3bbc206
+    40 3f1aacfd189de9b242547152a370f13fad917da0b36bdfeb69b896fb2d03b18c
+       72b3713fc31458c7b1c446ef3ff9415851d7372e6a9740841d99c8ac8f18d60d
+    40 fead1652967f2c7a34e6a53c0f1985817b54384b23d3c96a31bdccd0fe2e97dd
+       f7f89ed53c29cffca540c7f85d7e2195cd39f5a3c40b5bd7b0271953bd6fc000
+    01 3c
+    00
+    """
+
+/// Our answer to these two messages. We want contacts every 600 seconds.
+pub const OUR_ACKNOWLEDGEMENT: str = """
+    42042042 000000af 00000000
+    01
+    00 d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737 00 00 80c3bbc206
+    40 ccf8fb16113f4b09838c735a41da3c47b2467a374c8e42eb81bb63edb0ab2ef0
+       5f993eaf72ebb2f4e2a09a5bb2fc7d683cac25329c7dddc2cc2e5a7143c6730a
+    40 adb6f35603cccaa34e294bdaeb799ddaf2ae66cc9eaaef142b55e5d9d1d2606a
+       47fb5f929ff2abd47109027d9fcf4303b343b33e64ea5c0241140818ee327004
+    01 d804
+    00
+    """
+
+/// A contact with three addresses.
+pub const CONTACT: str = """
+    03
+    0a 04cb0071070620fbdd03
+    16 2920010db80000000000000000000000010620fbdd03
+    18 361173656564312e6578616d706c652e636f6d0601bbde03
+    2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12
+    23 00 80c3bbc206
+    40 88f3d98d3d45476e06eaed25701fe186c90592e549f6e3ec645210ffbb288bcb
+       f3898175c961f7166cf07f03fd192810898042c8e9497b7bdb5aa0b643d9c70f
+    """

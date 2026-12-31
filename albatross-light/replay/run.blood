@@ -1,0 +1,76 @@
+/// Doing the steps of a recording again.
+namespace albatross_light.replay
+
+/// A chain with nothing but the recording's first block.
+pub fn Recording.start(recording: Recording) -> albatross_light.chain.Blockchain fails { BadRecording } {
+    let chain = albatross_light.chain.Blockchain.with_genesis(
+        recording.network, recording.policy, recording.genesis.clone())
+    chain ?? fail BadRecording { reason: "no chain can start from the genesis block" }
+}
+
+/// Changes the chain in the same way, with the clock at the time of the recording.
+pub fn Change.run(
+    change: Change, mut chain: albatross_light.chain.Blockchain, clock: std.time.Timestamp,
+) -> Outcome {
+    let (result, events) = provide { StoppedClock(clock) } { apply(change, mut chain) }
+    Outcome {
+        result, events, head: chain.head().hash()
+        macro_head: chain.macro_head().hash(), election_head: chain.election_head().hash()
+    }
+}
+
+/// A clock that always shows the same time.
+priv layer StoppedClock(time: std.time.Timestamp): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { time }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// Returns the result and the events.
+priv fn apply(change: Change, mut chain: albatross_light.chain.Blockchain) -> (str, Vec<str>)
+    needs { std.sys.Clock }
+{
+    if change.op == .Reset {
+        chain.reset()
+        return ("Reset", [])
+    }
+    let .Ok(block) = try albatross_light.block.Block.decode(change.block) else { return ("Undecodable", []) }
+    match try push_as(change.op, mut chain, block) {
+        .Ok(pushed) => (pushed.result.name(), [describe(event) for event in pushed.events]),
+        .Err(e) => (e.name(), []),
+    }
+}
+
+priv fn push_as(op: Op, mut chain: albatross_light.chain.Blockchain, move block: albatross_light.block.Block)
+    -> albatross_light.chain.Pushed
+    needs { std.sys.Clock }
+    fails { albatross_light.chain.PushError }
+{
+    if op == .Push { return chain.push(block)? }
+    // Upstream can only panic here, so no recording has this.
+    let .Macro(macro_block) = block else { fail .InvalidBlock(.InvalidBlockType) }
+    if op == .PushMacro { chain.push_macro(macro_block)? } else { chain.push_pico_election(macro_block)? }
+}
+
+/// An event in the notation of the recordings.
+priv fn describe(event: albatross_light.chain.Event) -> str {
+    match event {
+        .Fork(proof) => {
+            let owner = std.enc.hex_str(proof.validator_address())
+            let encoded = std.enc.hex_str(proof.encode())
+            "Fork $owner ${proof.header1_hash()} ${proof.header2_hash()} $encoded"
+        }
+        .Extended(hash) => "Extended $hash",
+        .Rebranched { reverted, adopted } => "Rebranched ${hash_list(reverted)} ${hash_list(adopted)}",
+        .Stored(hash) => "Stored $hash",
+        .Finalized(hash) => "Finalized $hash",
+        .EpochFinalized(hash) => "EpochFinalized $hash",
+        .ProtocolUpgrade { hash, version } => "ProtocolUpgrade $hash $version",
+        .CheckpointMismatch(hash) => "CheckpointMismatch $hash",
+    }
+}
+
+priv fn hash_list(hashes: Vec<albatross_light.block.BlockHash>) -> str {
+    std.text.join(["$hash" for hash in hashes], ",")
+}

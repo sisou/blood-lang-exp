@@ -1,0 +1,215 @@
+/// A simulated network for tests of the whole client. Its clock jumps to the next moment at which something happens.
+namespace albatross_light.testkit
+
+/// All that the client needs from the system. The nodes are in `Town`. They do their part whenever the client
+/// waits for something.
+pub bundle Network = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom
+    std.sys.Dns.Memory, albatross_light.transport.Names.Blocking, std.sys.Signals.Test, std.sys.Process.Test
+    Town.Memory, Town.Net, Town.Poll, Town.Signals
+}
+
+/// The nodes and their chain.
+pub struct World {
+    /// The chain, beginning with the block that the client starts from. Each other block comes at its own time.
+    pub blocks: Vec<albatross_light.block.Block> = []
+    /// The place of the last block that has come.
+    pub height: u64 = 0
+    /// The number of the last block that will ever come.
+    pub last: u32 = std.u32.MAX
+    pub hosts: Vec<Host> = []
+    /// When the user presses Ctrl-C, or somebody ends the program.
+    pub interrupt_at: Option<u64> = .None
+    /// The signal that comes then.
+    pub signal: std.sys.Signal = .Int
+    /// Whether the client's sockets take no bytes.
+    pub is_clogged: bool = false
+}
+
+/// Holds the world.
+pub shareable service Town {
+    /// Changes something, which may be nothing, and lets everybody do what is due.
+    fn change(f: (mut World) -> ())
+}
+
+pub layer Town.Memory(): Town needs { std.sim.ClockCtrl, std.sim.NetCtrl } {
+    let world: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World {})
+    fn change(f: (mut World) -> ()) {
+        let (now, wall) = (std.sim.ClockCtrl.peek_ns(), std.sim.ClockCtrl.wall_now())
+        std.sync.Shared.with_mutex(world) { mut w =>
+            f(mut w)
+            act(mut w, now, wall)
+        }
+    }
+}
+
+/// Founds a network of so many honest nodes, whose numbers begin with 1. The chain is `fixtures/chain_long_chain.json`
+/// from the election block `first` on. It ends with block `head` for now, and one day with block `last`.
+pub fn found_network(first: u32, head: u32, last: u32, nodes: u8)
+    needs { std.sys.Fs, Town, std.sim.ClockCtrl }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
+{
+    found_chain("long_chain", first, head, last, nodes)?
+}
+
+/// The same for `fixtures/chain_NAME.json`. If there are two blocks with the same number, one after the other, the
+/// network only has the second.
+pub fn found_chain(name: str, first: u32, head: u32, last: u32, nodes: u8)
+    needs { std.sys.Fs, Town, std.sim.ClockCtrl }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
+{
+    let given = load_blocks(name, first)?
+    let blocks: Vec<albatross_light.block.Block> = []
+    for block in move given {
+        let count = blocks.len()
+        if count > 0 && blocks[count - 1].block_number() == block.block_number() { blocks.truncate(count - 1) }
+        blocks.push(block)
+    }
+    found_blocks(blocks, head, last, nodes)
+}
+
+/// Founds a network of so many honest nodes that offer all services, with the chain in `fixtures/payments.json`, which
+/// begins with the election block 456. It ends with block `head` for now, and one day with block `last`, which can be
+/// up to 523. The nodes know the bodies of its blocks, and can prove what has happened in it and what some addresses
+/// own.
+pub fn found_payments(head: u32, last: u32, nodes: u8)
+    needs { std.sys.Fs, Town, std.sim.ClockCtrl }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, albatross_light.block.DecodeError }
+{
+    found_recorded("payments", head, last, nodes)?
+}
+
+/// The same with the chain and the answers in `fixtures/NAME.json`, which has the same form.
+///
+/// In `checkpoint` they are about two payments, in blocks 588 and 590 of a chain from 584 to 619. What nodes can prove
+/// about these is recorded for the time after block 591, and for the time after the macro block 616.
+pub fn found_recorded(name: str, head: u32, last: u32, nodes: u8)
+    needs { std.sys.Fs, Town, std.sim.ClockCtrl }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed, albatross_light.block.DecodeError }
+{
+    let doc = std.json.Cursor.new(load("$name.json")?)
+    let blocks: Vec<albatross_light.block.Block> = []
+    let list = doc.field("blocks")?
+    while list.next_elem()? is .Some(c) {
+        blocks.push(albatross_light.block.Block.decode(std.enc.hex_decode_vec(c.as_str()?)?)?)
+    }
+    let replies: Vec<Reply> = []
+    let answers = doc.field("answers")?
+    while answers.next_elem()? is .Some(c) {
+        let reply = reply_to(c.field("request")?, c.field("response")?)?
+        if c.opt_str("head")? is .Some(hash) {
+            reply.head = .Some(albatross_light.block.BlockHash { bytes: unhex_32(hash)? })
+        }
+        replies.push(reply)
+    }
+    found_blocks(blocks, head, last, nodes)
+    Town.change { mut w =>
+        for host in mut w.hosts {
+            host.services = ALL_SERVICES
+            host.replies = replies.clone()
+        }
+    }
+}
+
+/// What nodes offer that store all blocks and an index of the transactions, but nothing from before genesis.
+priv const ALL_SERVICES: u32 = 91
+
+priv fn found_blocks(move given: Vec<albatross_light.block.Block>, head: u32, last: u32, nodes: u8)
+    needs { Town, std.sim.ClockCtrl }
+{
+    let blocks = given
+    let place = blocks.find_index({ block => block.block_number() == head })
+    assert place is .Some(_)
+    let height = place ?? 0
+    std.sim.ClockCtrl.set_wall_base(blocks[height].timestamp().to_i64() * 1_000_000)
+    Town.change { mut w =>
+        w.hosts = [Host.new(n, blocks[0].hash()) for n in 1..nodes + 1]
+        w.blocks = std.mem.take(mut blocks)
+        w.height = height
+        w.last = last
+    }
+}
+
+/// Takes nothing from the client while the world is clogged. The nodes don't use this.
+pub layer Town.Net: std.sys.Net needs { std.sys.Net, Town } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let is_clogged = false
+        Town.change { mut w => is_clogged = w.is_clogged }
+        if is_clogged { fail std.sys.io(.WouldBlock, "") }
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+/// Lets the nodes act while the client waits.
+pub layer Town.Poll: std.sys.Poll needs { std.sys.Poll, Town, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64
+        fails { std.sys.IoError }
+    {
+        let start = std.sim.ClockCtrl.peek_ns()
+        let end = start.saturating_add(timeout_ns ?? std.u64.MAX)
+        while true {
+            let now = std.sim.ClockCtrl.peek_ns()
+            let wall = std.sim.ClockCtrl.wall_now()
+            let next = end
+            let is_interrupted = false
+            let is_clogged = false
+            // Lets everybody do what is due first, so that the next event is a later one.
+            Town.change { mut _w => }
+            Town.change { mut w =>
+                next = std.num.min(next, next_event(w, now, wall))
+                is_interrupted = w.interrupt_at is .Some(at) && at <= now
+                is_clogged = w.is_clogged
+            }
+            let _ = std.sys.Poll.wait(mut p, mut out, .Some(0))?
+            if is_clogged { out.retain { event => event.readable || event.hangup || event.error } }
+            if !out.is_empty() || is_interrupted || now >= end { return out.len() }
+            if std.sim.NetCtrl.next_delivery_ns() is .Some(at) { next = std.num.min(next, at) }
+            // Otherwise the test would never end.
+            assert next > now && next < std.u64.MAX
+            std.sim.ClockCtrl.set_mono(next)
+        }
+        0
+    }
+    ..
+}
+
+/// Has the signal arrive when its time has come.
+pub layer Town.Signals: std.sys.Signals needs { std.sys.Signals, Town, std.sim.ClockCtrl } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let now = std.sim.ClockCtrl.peek_ns()
+        let came: Option<std.sys.Signal> = .None
+        Town.change { mut world =>
+            if world.interrupt_at is .Some(at) && at <= now {
+                world.interrupt_at = .None
+                came = .Some(world.signal)
+            }
+        }
+        if came is .Some(_) { came } else { std.sys.Signals.try_recv(w)? }
+    }
+    ..
+}
+
+/// Lets new blocks come and all nodes act.
+priv fn act(mut w: World, now: u64, wall: std.time.Timestamp) needs { std.sim.NetCtrl } {
+    while next_block(w, now, wall) is .Some(at) && at <= now {
+        w.height += 1
+        for host in mut w.hosts { announce(mut host, w.blocks[w.height]) }
+    }
+    for host in mut w.hosts { act_as(mut host, w.blocks, w.height, now) }
+}
+
+/// When the next block comes.
+priv fn next_block(w: World, now: u64, wall: std.time.Timestamp) -> Option<u64> {
+    let .Some(block) = w.blocks.get_view(w.height + 1) else { return .None }
+    if block.block_number() > w.last { return .None }
+    let ns = block.timestamp() * 1_000_000
+    .Some(now + ns.saturating_sub(wall.ns.to_u64()))
+}
+
+/// When something happens next, if the client does nothing.
+priv fn next_event(w: World, now: u64, wall: std.time.Timestamp) -> u64 {
+    let at = std.num.min(next_block(w, now, wall) ?? std.u64.MAX, w.interrupt_at ?? std.u64.MAX)
+    for host in w.hosts { at = std.num.min(at, next_act(host, now)) }
+    at
+}

@@ -1,0 +1,103 @@
+namespace albatross_light.curve25519
+
+priv const IDENTITY: Point = Point { x: FE_ZERO, y: FE_ONE, z: FE_ONE, t: FE_ZERO }
+
+priv fn encoding_of_y(l: [u64; 4], odd_x: bool) -> [u8; 32] {
+    let bytes = limb_bytes(l)
+    if odd_x { bytes[31] |= 0x80 }
+    bytes
+}
+
+priv fn same_point(p: Point, q: Point) -> bool {
+    fe_eq(fe_mul(p.x, q.z), fe_mul(q.x, p.z)) && fe_eq(fe_mul(p.y, q.z), fe_mul(q.y, p.z))
+}
+
+/// p + `k`, the second encoding of a small y.
+priv fn wrapped_y(k: u64) -> [u64; 4] { add_limbs(PRIME, [k, 0, 0, 0]) }
+
+test "the curve constants satisfy their definitions" {
+    let small_multiple = fe_mul(EDWARDS_D, Fe { limbs: [121666, 0, 0, 0] })
+    assert fe_eq(small_multiple, fe_neg(Fe { limbs: [121665, 0, 0, 0] }))
+    assert fe_eq(EDWARDS_2D, fe_add(EDWARDS_D, EDWARDS_D))
+    assert fe_eq(fe_mul(BASE.y, Fe { limbs: [5, 0, 0, 0] }), Fe { limbs: [4, 0, 0, 0] })
+    let a = MONTGOMERY_A
+    let root_squared = fe_mul(fe_neg(fe_add(a, fe_add(FE_ONE, FE_ONE))), fe_sq(a))
+    assert fe_eq(fe_sq(ROOT_TIMES_A), root_squared)
+    assert fe_eq(TWISTED_ROOT_TIMES_A, fe_mul(ROOT_TIMES_A, fe_sub(FE_ONE, SQRT_M1)))
+    assert decompress(encoding_of_y(BASE.y.limbs, false)) is .Some(b) && same_point(b, BASE) && fe_eq(b.t, BASE.t)
+}
+
+test "the base point has the right order" {
+    let (minus_one, _) = sub_limbs(ORDER, [1, 0, 0, 0])
+    let nothing = Scalar { limbs: [0; 4] }
+    let last = multiply_with_base(nothing, BASE, Scalar { limbs: minus_one })
+    assert same_point(last, negate(BASE))
+    assert is_identity(to_point(add(last, to_addend(BASE))))
+    assert is_identity(multiply_with_base(nothing, BASE, nothing))
+}
+
+test "double products agree with repeated addition" {
+    let p = map_to_curve([3; 64])
+    let q = map_to_curve([4; 64])
+    let p_sum = IDENTITY
+    for a in 0..20u64 {
+        let q_sum = p_sum
+        let base_sum = p_sum
+        for b in 0..20u64 {
+            let x = Scalar { limbs: [a, 0, 0, 0] }
+            let y = Scalar { limbs: [b, 0, 0, 0] }
+            assert same_point(multiply_two(x, p, y, q), q_sum)
+            assert same_point(multiply_with_base(x, p, y), base_sum)
+            q_sum = to_point(add(q_sum, to_addend(q)))
+            base_sum = to_point(add(base_sum, to_addend(BASE)))
+        }
+        p_sum = to_point(add(p_sum, to_addend(p)))
+    }
+}
+
+test "the table of the base point agrees with one made on the spot" {
+    let p = map_to_curve([6; 64])
+    for i in 0..20u64 {
+        let x = scalar_from_digest(std.crypto.sha512([i.to_u8(), 0]))
+        let y = scalar_from_digest(std.crypto.sha512([i.to_u8(), 1]))
+        assert same_point(multiply_with_base(x, p, y), multiply_two(x, p, y, BASE))
+    }
+}
+
+test "two points compress as each of them would alone" {
+    let p = map_to_curve([5; 64])
+    let q = multiply_with_base(Scalar { limbs: [9, 8, 7, 6] }, p, Scalar { limbs: [5, 4, 3, 2] })
+    let (first, second) = compress_two(p, q)
+    assert first == compress(p) && second == compress(q)
+    assert decompress(second) is .Some(r) && same_point(q, r)
+}
+
+test "x = 0 may carry a sign" {
+    for y in [[1u64, 0, 0, 0], wrapped_y(1)] {
+        for odd in [false, true] {
+            assert decompress(encoding_of_y(y, odd)) is .Some(p) && is_identity(p)
+        }
+    }
+    let minus_one = wrapped_y(0)
+    minus_one[0] -= 1
+    for odd in [false, true] {
+        assert decompress(encoding_of_y(minus_one, odd)) is .Some(p) && !is_identity(p) && is_identity(times_eight(p))
+    }
+}
+
+test "y may be p or more" {
+    // Which y from p to 2^255 - 1 belong to a point, according to curve25519-dalek 5.1.0.
+    let valid: Vec<u64> = [0, 1, 3, 4, 5, 6, 9, 10, 14, 15, 16, 18]
+    for k in 0..19u64 {
+        for odd in [false, true] {
+            let wrapped = decompress(encoding_of_y(wrapped_y(k), odd))
+            let plain = decompress(encoding_of_y([k, 0, 0, 0], odd))
+            assert wrapped.is_some() == valid.contains(k)
+            assert plain.is_some() == valid.contains(k)
+            if wrapped is .Some(p) && plain is .Some(q) {
+                assert same_point(p, q)
+                assert compress(p) == encoding_of_y([k, 0, 0, 0], odd && k != 1)
+            }
+        }
+    }
+}

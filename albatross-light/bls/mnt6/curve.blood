@@ -1,0 +1,87 @@
+namespace albatross_light.bls.mnt6
+
+/// The coefficient `A` of G1's curve `y^2 = x^3 + A x + B` over `Fq`, from
+/// `ark-mnt6-753/src/curves/g1.rs`. All its points form G1, which has prime order.
+priv const G1_A: u64 = 11
+
+/// The coefficient `B` of G1's curve.
+priv const G1_B: Fq = Fq.from_limbs([
+    0x85540b13dfc8468a, 0x5aba7505ba6fcf24, 0x867c4e80f4747fde, 0x3585f9a80a95f401,
+    0xbf847957c34cca1e, 0x7a1a1e0fcf2c43d7, 0xf62f03b22a9a3c73, 0xe0a25714b7985993,
+    0xbb01b10e60a5d5df, 0x1468d14ae9bb64b2, 0xc79d56446237ce2e, 0x00007da285e70863,
+])
+
+/// The coefficient `B` of the curve that holds G2, `y^2 = x^3 + G1_A X^2 x + G1_B X^3` over `Fq3`.
+/// Most points of this curve are not in G2.
+priv const TWIST_B: Fq3 = Fq3 { c0: G1_B.times_nonresidue(), c1: Field.zero<Fq>(), c2: Field.zero<Fq>() }
+
+/// The generator of G2 that signatures are made for, from `ark-mnt6-753/src/curves/g2.rs`.
+pub const G2_GENERATOR: Affine<Fq3> = Affine {
+    x: Fq3 {
+        c0: Fq.from_limbs([
+            0x2b75e5f0b36f7ebc, 0xdcf07a24199b6054, 0x6dfc3430ecaef072, 0xa61fe12925cf0d26,
+            0x0129b4202c158d66, 0xc9ec81adc2b8fa17, 0x07b78bdd4039fc1b, 0xc065a7742922138b,
+            0xcf7399947c68c8f8, 0x796df729ff6b68f7, 0x470b2c74e76ba49c, 0x0001267c08301ffc,
+        ])
+        c1: Fq.from_limbs([
+            0x0a6f6393835c7890, 0x8335c71b59ae9024, 0xfcb0f274bfc361d4, 0x2082aa2f7c48af13,
+            0x9ba49f5f2facddc0, 0xeb50fc641e0a3049, 0x8c8505b8aff83c92, 0x32abe7874179a58a,
+            0x25a99179cd231c9f, 0x18fb0be4048b9c63, 0xb8c7ba378b5f92be, 0x0001827732f805b7,
+        ])
+        c2: Fq.from_limbs([
+            0x73f020c39d368566, 0x6dfb752448ff233a, 0x03c6694ae9bfb504, 0xfe7bc306aa008ac1,
+            0x33a1b6f10235122d, 0x5e8692443a03736d, 0x5bed2b101fbf5044, 0x0ceebbfc18042924,
+            0x729f8a86d0af895a, 0xb0dbff4241c21ae3, 0xcee18f45c43d8c85, 0x00018f5b1114d5b9,
+        ])
+    }
+    y: Fq3 {
+        c0: Fq.from_limbs([
+            0x46735675b756c457, 0x0c12f1bc58e0ee16, 0xf9603fcd8edbab9e, 0xa4220334ef5a9aa0,
+            0x1f5c2180ab0c4789, 0xffc0b7b7dcc17e66, 0x73b358b239528c39, 0x31773522b988bf6e,
+            0x35715a434ce15578, 0x62641dd349537d9d, 0xd36d864747081c5e, 0x00001b7555e50829,
+        ])
+        c1: Fq.from_limbs([
+            0x860d26cad3df2679, 0x0f51bcaecc0726a5, 0x712d14ab0519a91b, 0x4f6e43f0f81fc9e1,
+            0xf270d8c28ed7311f, 0x7adb955d8fc4c25f, 0xc99b5515eb65d215, 0xeb929f3a14ee3efc,
+            0xc7345438db8876e2, 0xd75c14d47a3d2ee8, 0x58ab9d593625c834, 0x000053f47f304572,
+        ])
+        c2: Fq.from_limbs([
+            0x68d353a163b8ae79, 0x6057d8e48c98a0b2, 0x395944539534016c, 0xd3fd75b8c94b3fc5,
+            0x1453731e19e2b0d2, 0xe567fe6b2b9e1f7b, 0x0f7e481a01e399d5, 0x1e8d3e06dfb7fbde,
+            0xcda2999171ddb737, 0x010dd5e611100ef0, 0xfb58291798059833, 0x0000e318a4c659b1,
+        ])
+    }
+}
+
+/// `MODULUS - r`, where `r` is the order of G1 and G2.
+///
+/// It is the trace of the curve less one, and so what Frobenius multiplies G2 by. Upstream it is
+/// called `ATE_LOOP_COUNT` in one place and `FINAL_EXPONENT_LAST_CHUNK_ABS_OF_W0` in another.
+priv const FROBENIUS_FACTOR: [u64; 6] = [
+    0x7a7713041ba18000, 0x6b0344c4e2c428b0, 0x733b714aa43c31a6, 0x51852c8cbe26e600,
+    0x86dcbcee5dcda7fe, 0x015474b1d641a3fd,
+]
+
+/// The Frobenius map of the pairing's big field, as it acts on the twisted curve.
+///
+/// A point `(x, y)` stands for `(x / X, y / (X W))` on the original curve over `Fq6`, where the
+/// map raises both coordinates to the power of `MODULUS`.
+priv fn twisted_frobenius(p: Affine<Fq3>) -> Affine<Fq3> {
+    Affine { x: p.x.frobenius().scale(OMEGA_SQUARED), y: p.y.frobenius().neg() }
+}
+
+/// Whether a point of the twisted curve is in G2, the subgroup of prime order `r`.
+///
+/// Upstream multiplies by `r`. This compares the Frobenius map `F(p)` with `u p`, where
+/// `u = MODULUS - r` has half the bits, and gives the same answer for every point:
+/// - `F` satisfies `F(F(p)) - t F(p) + q p = 0` on the whole curve, with `q = MODULUS` and
+///   `t = u + 1`. So `F(p) = u p` implies `(u^2 - t u + q) p = (q - u) p = r p = 0`.
+/// - Points of order `r` over `Fq6` split into the parts where `F` is 1 and where it is `q`. On
+///   points of the twist over `Fq3`, `F(F(F(p))) = -p`, which leaves only the second part, and
+///   there `F(p) = q p = u p`.
+priv fn is_in_g2(p: Affine<Fq3>) -> bool {
+    let a = twisted_frobenius(p)
+    let b = p.to_point().mul(FROBENIUS_FACTOR)
+    let zz = b.z.sqr()
+    !b.is_infinity() && b.x == a.x.mul(zz) && b.y == a.y.mul(zz.mul(b.z))
+}

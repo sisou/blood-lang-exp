@@ -1,0 +1,80 @@
+namespace albatross_light.account
+
+test "addresses are written and read as upstream does it" {
+    // The first three are from `keys/tests/mod.rs`.
+    for (bytes, text) in [
+        ("0000000000000000000000000000000000000000", "NQ07 0000 0000 0000 0000 0000 0000 0000 0000"),
+        ("e9910f2452419823dc2e5534633210074ae9527f", "NQ97 V68G X92J 86C2 7P1E ALS6 6CGG 0V5E JLKY"),
+        ("2987c28c1ff373ba1e18a9a2efe6dc101ee25ed9", "NQ05 563U 530Y XDRT L7GQ M6HE YRNU 20FE 4PNR"),
+        ("0000000000000000000000000000000000000001", "NQ77 0000 0000 0000 0000 0000 0000 0000 0001"),
+        ("ffffffffffffffffffffffffffffffffffffffff", "NQ18 YYYY YYYY YYYY YYYY YYYY YYYY YYYY YYYY"),
+        ("00120a461d0a8dd9ab322972237073056da4e82c", "NQ77 0090 LHGV 1A6V KARJ 55R2 6U3K 0MNS 9S1C"),
+    ] {
+        let address = address_of(bytes)?
+        assert address.to_text() == text
+        assert (try Address.parse(text)) == .Ok(address)
+    }
+    assert STAKING_CONTRACT.to_text() == "NQ77 0000 0000 0000 0000 0000 0000 0000 0001"
+}
+
+test "each of the 160 bits of an address is written and read" {
+    for bit in 0u64..160 {
+        let address = Address { bytes: [0; 20] }
+        address.bytes[bit / 8] = 1u8 << (bit % 8).to_u8()
+        assert (try Address.parse(address.to_text())) == .Ok(address)
+    }
+}
+
+test "spaces and small letters don't matter" {
+    let address = address_of("4a9119dd20c2969603837b88d3acc1fe5b4d19aa")?
+    for text in [
+        "NQ149A8HKP90QAB9C0U3FE4D7B61YRDLS6DA", "nq14 9a8h kp90 qab9 c0u3 fe4d 7b61 yrdl s6da",
+        " N Q149A8HKP90QAB9C0U3FE4D7B61YRDLS6D A ",
+    ] { assert (try Address.parse(text)) == .Ok(address) }
+}
+
+test "other texts are no addresses" {
+    for (text, why) in [
+        ("", BadAddress.WrongLength),
+        ("NQ149A8HKP90QAB9C0U3FE4D7B61YRDLS6D", .WrongLength),
+        ("NQ149A8HKP90QAB9C0U3FE4D7B61YRDLS6DA0", .WrongLength),
+        ("NQ14\t9A8H\tKP90\tQAB9\tC0U3\tFE4D\t7B61\tYRDL\tS6DA", .WrongLength),
+        // Bytes in hex have no check digits.
+        ("4a9119dd20c2969603837b88d3acc1fe5b4d19aa", .WrongLength),
+        ("DE149A8HKP90QAB9C0U3FE4D7B61YRDLS6DA", .WrongStart),
+        ("NQA49A8HKP90QAB9C0U3FE4D7B61YRDLS6DA", .WrongCharacter),
+        // These have the right check digits, but no address has an I, O, W or Z.
+        ("NQ239A8IKP90QAB9C0U3FE4D7B61YRDLS6DA", .WrongCharacter),
+        ("NQ779A8OKP90QAB9C0U3FE4D7B61YRDLS6DA", .WrongCharacter),
+        ("NQ529A8WKP90QAB9C0U3FE4D7B61YRDLS6DA", .WrongCharacter),
+        ("NQ799A8ZKP90QAB9C0U3FE4D7B61YRDLS6DA", .WrongCharacter),
+        // A letter that takes two bytes.
+        ("NQ149A8éP90QAB9C0U3FE4D7B61YRDLS6DA", .WrongCharacter),
+        // One character is wrong, and two are swapped.
+        ("NQ149A8HKP90QAB9C0U3FE4D7B61YRDLS6DB", .WrongCheck),
+        ("NQ149AH8KP90QAB9C0U3FE4D7B61YRDLS6DA", .WrongCheck),
+        ("NQ419A8HKP90QAB9C0U3FE4D7B61YRDLS6DA", .WrongCheck),
+    ] { assert (try Address.parse(text)) == .Err(why) }
+}
+
+test "check digits have to be those that are written" {
+    // 98 has the remainder of 01, 97 that of 00, and 02 that of 99.
+    let seen: u64 = 0
+    for n in 0u64..2000 {
+        let address = Address { bytes: [0; 20] }
+        address.bytes[18] = (n >> 8).to_u8()
+        address.bytes[19] = (n & 0xff).to_u8()
+        let text = address.to_text()
+        let other = match text[2..4] { "98" => "01", "97" => "00", "02" => "99", _ => continue }
+        seen += 1
+        assert (try Address.parse("NQ$other${text[4..]}")) == .Err(.WrongCheck)
+    }
+    assert seen > 30
+}
+
+test "the address of a key" {
+    for (key, address) in [
+        ("3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29", "689dae2f77b048dcc08e14d73104ea14222b5be1"),
+        ("76a1592044a6e4f511265bca73a604d90b0529d1df602be30a19a9257660d1f5", "6495541186b2e53698244e231274a0754678664d"),
+    ] { assert Address.of_key(albatross_light.testkit.unhex_32(key)?) == address_of(address)? }
+}

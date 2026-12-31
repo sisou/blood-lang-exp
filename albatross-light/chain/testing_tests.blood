@@ -1,0 +1,79 @@
+/// Helpers for the tests in this folder.
+namespace albatross_light.chain
+
+/// The time in all recordings, in milliseconds.
+priv const RECORDED_AT: i64 = 1_800_000_000_000
+
+/// The recording in `fixtures/chain_NAME.json`.
+priv fn recording_of(name: str) -> albatross_light.replay.Recording
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording }
+{
+    let json = albatross_light.testkit.load("chain_$name.json")?
+    albatross_light.replay.Recording.read(json)?
+}
+
+/// The start of a recording: a chain with only its genesis, and the blocks of the first `count`
+/// pushes, whatever became of them.
+priv fn opening(name: str, count: u64) -> (Blockchain, Vec<albatross_light.block.Block>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, albatross_light.replay.BadRecording, albatross_light.block.DecodeError }
+{
+    let recording = recording_of(name)?
+    let blocks: Vec<albatross_light.block.Block> = []
+    for step in recording.steps {
+        if blocks.len() < count && step is .Change(change) && change.op != .Reset {
+            blocks.push(albatross_light.block.Block.decode(change.block)?)
+        }
+    }
+    (recording.start()?, blocks)
+}
+
+/// What a push led to, in upstream's notation.
+priv fn outcome(pushed: Result<Pushed, PushError>) -> str {
+    match pushed { .Ok(p) => p.result.name(), .Err(e) => e.name() }
+}
+
+/// The macro block in `block`.
+priv fn macro_in(block: albatross_light.block.Block) -> albatross_light.block.MacroBlock fails { std.NotFound } {
+    let .Some(m) = block.as_macro() else { fail std.NotFound {} }
+    m.to_owned()
+}
+
+/// The micro block in `block` with another number. Its signature is no longer valid.
+priv fn renumbered(block: albatross_light.block.Block, number: u32) -> albatross_light.block.Block
+    fails { std.NotFound }
+{
+    let .Micro(m) = block else { fail std.NotFound {} }
+    let header = m.header().to_owned()
+    header.block_number = number
+    .Micro(albatross_light.block.MicroBlock.new(header, m.justification.clone()))
+}
+
+/// Takes in a made-up block without looking at signatures, votes or seeds. This is for tests in other folders. All else
+/// is as if it came through `push` or, if its parent isn't stored, through `push_macro`: which branch wins, what is
+/// forgotten. The validators stay the same.
+pub fn trust(mut chain: Blockchain, move block: albatross_light.block.Block) -> PushResult fails { PushError } {
+    let (hash, is_macro) = (block.hash(), block.is_macro())
+    if block.block_number() <= macro_height(chain) { return .Ignored }
+    if chain.store.infos.contains(hash) { return .Known }
+    let elected: Option<Voters> = if block.is_election(chain.policy) { .Some(chain.voters.clone()) } else { .None }
+    let result: PushResult = .Extended
+    if chain.store.infos.get_view(block.parent_hash()) is .Some(parent) {
+        let order = order_chains(chain.store, chain.head(), block, parent)
+        put(mut chain.store, ChainInfo { block, on_main_chain: false, main_chain_successor: .None, entropy: .None })
+        if order is .Inferior { return .Ignored }
+        if order is .Unknown { return .Forked }
+        if order is .Superior { result = .Rebranched }
+        let _ = switch_main_chain(mut chain.store, chain.head, hash)
+    } else {
+        if !is_macro { fail .Orphan }
+        put(mut chain.store, ChainInfo { block, on_main_chain: true, main_chain_successor: .None, entropy: .None })
+    }
+    chain.head = hash
+    let events: Vec<Event> = []
+    if is_macro { finish_batch(mut chain, elected, false, mut events) }
+    result
+}
+
+priv fn macro_height(chain: Blockchain) -> u32 { chain.macro_head().header().block_number }

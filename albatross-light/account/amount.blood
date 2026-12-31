@@ -1,0 +1,44 @@
+/// Amounts of coins. They are counted in luna everywhere, and only shown in NIM.
+namespace albatross_light.account
+
+/// How many luna one NIM has.
+pub const LUNA_PER_NIM: u64 = 100_000
+
+/// The largest amount that can be written down at all, the largest integer that JavaScript numbers are safe
+/// for. = `Coin::MAX_SAFE_VALUE`
+pub const MAX_AMOUNT: u64 = 9_007_199_254_740_991
+
+/// The text is no amount: digits, and perhaps a point and one to five more.
+@derive(Copy, Eq, Show)
+pub struct BadAmount {}
+
+/// An amount in NIM, without decimal places or with all five. = `Coin`'s `Display`
+pub fn amount_text(luna: u64) -> str {
+    let part = luna % LUNA_PER_NIM
+    if part == 0 { return "${luna / LUNA_PER_NIM}" }
+    let digits = "$part"
+    "${luna / LUNA_PER_NIM}.${std.text.repeat("0", 5 - digits.len())}$digits"
+}
+
+/// Reads an amount in NIM, and returns it in luna. Upstream also accepts zeros after the fifth decimal place.
+pub fn parse_amount(text: str) -> u64 fails { BadAmount } {
+    let luna: u64 = 0
+    // How many decimal places there were, once the point has come.
+    let places: Option<u64> = .None
+    let count: u64 = 0
+    for byte in std.bytes.of_str(text) {
+        if byte == '.' && count > 0 && places is .None {
+            places = .Some(0)
+            continue
+        }
+        if byte < '0' || byte > '9' || places == .Some(5) { fail BadAmount {} }
+        luna = luna * 10 + (byte - '0').to_u64()
+        count += 1
+        if places is .Some(n) { places = .Some(n + 1) }
+        if luna > MAX_AMOUNT { fail BadAmount {} }
+    }
+    if count == 0 || places == .Some(0) { fail BadAmount {} }
+    for _ in places ?? 0..5 { luna *= 10 }
+    if luna > MAX_AMOUNT { fail BadAmount {} }
+    luna
+}

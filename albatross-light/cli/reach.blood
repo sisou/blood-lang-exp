@@ -1,0 +1,108 @@
+/// The options of the commands that connect to a network, and what they lead to.
+namespace albatross_light.cli
+
+/// How to get into a network.
+@derive(cli.Command)
+priv struct Reach {
+    // Trust comes from the signatures of the validators, not from who a node is.
+    @cli.Command(
+        value_name: "ADDRESS"
+        help: "Call this node first instead of the built-in ones; can be repeated. A peer id at its end isn't checked"
+    )
+    node: Vec<str>
+    @cli.Command(value_name: "FILE", help: "The first block of the chain, an election block, for a network of your own")
+    genesis: Option<std.path.OsPath>
+    @cli.Command(value_name: "FILE", help: "Trust the certificates in this PEM file instead of the system's")
+    roots: Option<std.path.OsPath>
+    @cli.Command(help: "Start from the first known block again, not from where the client got the last time")
+    fresh: bool
+}
+
+/// What the client starts with.
+priv struct Start {
+    chain: albatross_light.chain.Blockchain
+    /// The election block to start from. It is trusted, whether the chain has it already or not.
+    trusted: albatross_light.block.Checkpoint
+    /// A later one that this program has found in an earlier run, to start from instead.
+    found: Option<albatross_light.block.Checkpoint>
+    nodes: Vec<albatross_light.transport.Address>
+    roots: tls.TrustStore
+    /// Where to keep the last election block for the next run: one place or none. An element of a `Vec` can be changed
+    /// in place, unlike the value in an `Option`.
+    saved: Vec<Saved>
+}
+
+/// Reads what the options name. Nothing is asked of a node yet.
+priv fn prepare(network: Network, reach: Reach) -> Start
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, std.sys.Env }
+    fails { Unusable }
+{
+    let id = network_id(network)
+    let anchor = albatross_light.block.election_checkpoint(id)
+    let chain = match reach.genesis {
+        .Some(path) => {
+            let file = cli.RawOperand { path: path.clone() }
+            let block = read_block(read_input(file)?) catch {
+                Unusable { reason } => fail Unusable { reason: "${title(file)}: $reason" }
+            }
+            let policy = albatross_light.block.Policy.for_network(id)
+            let .Macro(genesis) = move block else { fail Unusable { reason: "${title(file)}: not an election block" } }
+            anchor = .None
+            albatross_light.chain.Blockchain.with_genesis(id, policy, move genesis)
+        }
+        .None => albatross_light.chain.Blockchain.new(id),
+    }
+    let .Some(chain) = move chain else {
+        fail Unusable { reason: "no chain of ${id.name()} can start from this block" }
+    }
+    let trusted = anchor ?? albatross_light.block.Checkpoint {
+        block_number: chain.head().block_number(), hash: chain.head().hash()
+    }
+    let saved: Vec<Saved> = match move place_for(id, chain.policy(), trusted) {
+        .Some(place) => [place],
+        .None => [],
+    }
+    let found: Option<albatross_light.block.Checkpoint> = .None
+    for place in mut saved {
+        place.is_doubtful = reach.fresh
+        if reach.fresh { continue }
+        found = read_saved(place) catch {
+            Unusable { reason } => {
+                // It is only there to save time.
+                complain("starting from the first known block: $reason")
+                Option<albatross_light.block.Checkpoint>.None
+            }
+        }
+        if found is .Some(block) && block.block_number <= trusted.block_number { found = .None }
+        if found is .Some(block) { place.number = block.block_number }
+    }
+    let nodes = albatross_light.client.seeds(id)
+    if !reach.node.is_empty() { nodes = [] }
+    for text in reach.node {
+        nodes.push(albatross_light.transport.Address.parse(text) catch {
+            _ => fail Unusable { reason: "$text: not an address like /dns4/seed.example.com/tcp/443/wss" }
+        })
+    }
+    if nodes.is_empty() {
+        fail Unusable { reason: "no nodes of ${id.name()} are known: name some with --node" }
+    }
+    let roots = match reach.roots {
+        .Some(path) => {
+            let file = cli.RawOperand { path: path.clone() }
+            let pem = read_input(file) catch {
+                Unusable { reason } => fail Unusable { reason: "${title(file)}: $reason" }
+            }
+            let roots = tls.TrustStore.from_pem(pem) catch {
+                error => fail Unusable { reason: "${title(file)}: no certificates: ${tls_text(error)}" }
+            }
+            if roots.len() == 0 { fail Unusable { reason: "${title(file)}: no certificates" } }
+            roots
+        }
+        .None => tls.TrustStore.system() catch {
+            error => fail Unusable {
+                reason: "the certificates of this system can't be read, name others with --roots: ${tls_text(error)}"
+            }
+        },
+    }
+    Start { chain, trusted, found, nodes, roots, saved }
+}

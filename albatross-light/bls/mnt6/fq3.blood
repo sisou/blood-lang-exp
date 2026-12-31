@@ -1,0 +1,188 @@
+namespace albatross_light.bls.mnt6
+
+/// `Fq3` is `Fq[X] / (X^3 - NONRESIDUE)`.
+priv const NONRESIDUE: u64 = 11
+
+/// `c0 + c1 X + c2 X^2`.
+@derive(Copy, Eq)
+pub struct Fq3 { pub c0: Fq, pub c1: Fq, pub c2: Fq }
+
+/// A cube root of unity: `X^MODULUS = OMEGA X`. It is `FROBENIUS_COEFF_FP3_C1[1]` upstream.
+priv const OMEGA: Fq = Fq.from_limbs([
+    0x781b72fbc99a1964, 0xac4965ba6d347570, 0x269e9ebd7f381482, 0xc25f088bdeaa96e6,
+    0xfb5ec688b3bdef7a, 0xe8269e0cc7305197, 0x9681c44e39552f77, 0xee4c4c1ed83019ea,
+    0xc36b0487a10b6591, 0x153e614fa02bc7cc, 0xccf7630018181216, 0x000104bfca50c155,
+])
+
+/// `OMEGA^2`, which is `FROBENIUS_COEFF_FP3_C1[2]` upstream.
+priv const OMEGA_SQUARED: Fq = Fq.from_limbs([
+    0x60ec03e67665e69c, 0xa257335ca26cc4df, 0xb024e2febfc84314, 0xf780f0ea55eea3be,
+    0x438d040b756336bb, 0xca45be1c01295803, 0x034f608b6805c825, 0x19b16d071070d3a3,
+    0x9b4ce471cb8c72e1, 0xa2bb3600bb63e820, 0x432b2d22d6cabb97, 0x0000c006634202bb,
+])
+
+/// `(MODULUS + 1) / 2`.
+priv const HALF_MODULUS: [u64; 12] = [
+    0xec83bb7120000001, 0xa7504c8b87d09d27, 0x6b61c0de1f802bcb, 0x5ceffcbb1a4c9d52,
+    0x9f75e54a1490931b, 0xd9362e14642cd4cd, 0xcce8926cd0ad7bce, 0x83fedc92f45076c6,
+    0xaf5bf47cb64bec39, 0xdbfccba82dc7d7f6, 0x88114811777166d6, 0x0000e26316c96208,
+]
+
+/// An integer for each coefficient: an `Fq3` element, or a sum of a few that nobody reduced.
+priv struct Sum3 { c0: [u64; 12], c1: [u64; 12], c2: [u64; 12] }
+
+/// The coefficients of an `Fq3` element before their reductions.
+priv struct Product3 { c0: Product, c1: Product, c2: Product }
+
+/// `a` with its coefficients as integers.
+@inline(always)
+priv fn sum_of(a: Fq3) -> Sum3 { Sum3 { c0: a.c0.limbs, c1: a.c1.limbs, c2: a.c2.limbs } }
+
+/// `a + b`, not reduced.
+@inline(always)
+priv fn sum3(a: Fq3, b: Fq3) -> Sum3 {
+    Sum3 {
+        c0: sum(a.c0.limbs, b.c0.limbs)
+        c1: sum(a.c1.limbs, b.c1.limbs)
+        c2: sum(a.c2.limbs, b.c2.limbs)
+    }
+}
+
+/// `a b` with Karatsuba's trick. The coefficients may reach `16 MODULUS`.
+@inline(never)
+priv fn multiply3(a: Sum3, b: Sum3) -> Product3 {
+    let v0 = product(a.c0, b.c0)
+    let v1 = product(a.c1, b.c1)
+    let v2 = product(a.c2, b.c2)
+    let v12 = product(sum(a.c1, a.c2), sum(b.c1, b.c2))
+    let v01 = product(sum(a.c0, a.c1), sum(b.c0, b.c1))
+    let v02 = product(sum(a.c0, a.c2), sum(b.c0, b.c2))
+    sub_product(mut v12, v1)
+    sub_product(mut v12, v2)
+    sub_product(mut v01, v0)
+    sub_product(mut v01, v1)
+    sub_product(mut v02, v0)
+    sub_product(mut v02, v2)
+    add_product(mut v02, v1)
+    add_nonresidue_product(mut v0, v12)
+    add_nonresidue_product(mut v01, v2)
+    Product3 { c0: v0, c1: v01, c2: v02 }
+}
+
+/// `a^2`, by the method CH-SQR2 that arkworks uses too.
+@inline(never)
+priv fn square3(a: Fq3) -> Product3 {
+    let v0 = Product { limbs: square(a.c0.limbs) }
+    let v2 = Product { limbs: square(a.c2.limbs) }
+    let twice = sum(a.c1.limbs, a.c1.limbs)
+    let v01 = product(a.c0.limbs, twice)
+    let v12 = product(a.c2.limbs, twice)
+    // c2 = (c0 - c1 + c2)^2 + 2 c0 c1 + 2 c1 c2 - c0^2 - c2^2
+    let outer = sum(a.c0.limbs, a.c2.limbs)
+    let (d, negative) = difference(outer, a.c1.limbs)
+    if negative {
+        let (e, _) = difference(a.c1.limbs, outer)
+        d = e
+    }
+    let c2 = Product { limbs: square(d) }
+    add_product(mut c2, v01)
+    add_product(mut c2, v12)
+    sub_product(mut c2, v0)
+    sub_product(mut c2, v2)
+    add_nonresidue_product(mut v0, v12)
+    add_nonresidue_product(mut v01, v2)
+    Product3 { c0: v0, c1: v01, c2 }
+}
+
+/// The element that `a` stands for.
+priv fn reduce3(a: Product3) -> Fq3 {
+    Fq3 {
+        c0: Fq { limbs: reduce(a.c0.limbs) }
+        c1: Fq { limbs: reduce(a.c1.limbs) }
+        c2: Fq { limbs: reduce(a.c2.limbs) }
+    }
+}
+
+/// Adds `b` to `a`.
+@inline(always)
+priv fn add3(mut a: Product3, b: Product3) {
+    add_product(mut a.c0, b.c0)
+    add_product(mut a.c1, b.c1)
+    add_product(mut a.c2, b.c2)
+}
+
+/// Takes `b` from `a`.
+@inline(always)
+priv fn sub3(mut a: Product3, b: Product3) {
+    sub_product(mut a.c0, b.c0)
+    sub_product(mut a.c1, b.c1)
+    sub_product(mut a.c2, b.c2)
+}
+
+/// `1 / a` times a factor in `Fq`, and that factor, which is the norm of `a`.
+///
+/// `ark-ff/src/fields/models/cubic_extension.rs` has the same formula in its `inverse`.
+priv fn adjugate(a: Fq3) -> (Fq3, Fq) {
+    let c0 = a.c0.sqr().sub(a.c1.mul(a.c2).times_nonresidue())
+    let c1 = a.c2.sqr().times_nonresidue().sub(a.c0.mul(a.c1))
+    let c2 = a.c1.sqr().sub(a.c0.mul(a.c2))
+    let norm = a.c0.mul(c0).add(a.c2.mul(c1).add(a.c1.mul(c2)).times_nonresidue())
+    (Fq3 { c0, c1, c2 }, norm)
+}
+
+/// `a * NONRESIDUE`.
+pub fn Fq.times_nonresidue(a: Fq) -> Fq { fold(scale(a.limbs, NONRESIDUE)) }
+
+/// `a k`.
+pub fn Fq3.scale(a: Fq3, k: Fq) -> Fq3 { Fq3 { c0: a.c0.mul(k), c1: a.c1.mul(k), c2: a.c2.mul(k) } }
+
+/// `a X`.
+pub fn Fq3.times_x(a: Fq3) -> Fq3 { Fq3 { c0: a.c2.times_nonresidue(), c1: a.c0, c2: a.c1 } }
+
+/// `a^MODULUS`.
+pub fn Fq3.frobenius(a: Fq3) -> Fq3 { Fq3 { c0: a.c0, c1: a.c1.mul(OMEGA), c2: a.c2.mul(OMEGA_SQUARED) } }
+
+impl Field for Fq3 {
+    fn zero() -> Fq3 { Fq3 { c0: Field.zero<Fq>(), c1: Field.zero<Fq>(), c2: Field.zero<Fq>() } }
+    fn one() -> Fq3 { Fq3 { c0: Field.one<Fq>(), ..Field.zero<Fq3>() } }
+    fn is_zero(a: Fq3) -> bool { a.c0.is_zero() && a.c1.is_zero() && a.c2.is_zero() }
+    fn add(a: Fq3, b: Fq3) -> Fq3 { Fq3 { c0: a.c0.add(b.c0), c1: a.c1.add(b.c1), c2: a.c2.add(b.c2) } }
+    fn sub(a: Fq3, b: Fq3) -> Fq3 { Fq3 { c0: a.c0.sub(b.c0), c1: a.c1.sub(b.c1), c2: a.c2.sub(b.c2) } }
+    fn neg(a: Fq3) -> Fq3 { Fq3 { c0: a.c0.neg(), c1: a.c1.neg(), c2: a.c2.neg() } }
+    fn mul(a: Fq3, b: Fq3) -> Fq3 { reduce3(multiply3(sum_of(a), sum_of(b))) }
+    fn sqr(a: Fq3) -> Fq3 { reduce3(square3(a)) }
+    fn mul_sub_mul(a: Fq3, b: Fq3, c: Fq3, d: Fq3) -> Fq3 {
+        let r = multiply3(sum_of(a), sum_of(b))
+        add3(mut r, multiply3(sum_of(c.neg()), sum_of(d)))
+        reduce3(r)
+    }
+    fn inverse(a: Fq3) -> Fq3 {
+        let (b, norm) = adjugate(a)
+        b.scale(norm.inverse())
+    }
+    /// With `q = MODULUS` and the norm `n = a^(1 + q + q^2)`, a root is
+    /// `a^(1 + (q + q^2) / 2) / sqrt(n)`: one power with an exponent of the size of `q`, a Frobenius
+    /// map and a root in `Fq`. arkworks runs Tonelli-Shanks in `Fq3`, which finds the same pair of
+    /// roots with three times the work.
+    fn sqrt(a: Fq3) -> Option<Fq3> {
+        if a.is_zero() { return .Some(a) }
+        let (_, norm) = adjugate(a)
+        let .Some(r) = inverse_sqrt(norm) else { return .None }
+        .Some(a.mul(pow(a, HALF_MODULUS).frobenius()).scale(r))
+    }
+    /// Elements compare by their last coefficient first.
+    fn is_larger_root(a: Fq3) -> bool {
+        if !a.c2.is_zero() { return a.c2.is_larger_root() }
+        if !a.c1.is_zero() { return a.c1.is_larger_root() }
+        a.c0.is_larger_root()
+    }
+    fn curve_b() -> Fq3 { TWIST_B }
+    /// The twisted curve's `A` is `11 X^2`, so `A zzzz` is `121 c1 + 121 c2 X + 11 c0 X^2`.
+    fn slope(xx: Fq3, zzzz: Fq3) -> Fq3 {
+        Fq3 {
+            c0: fold(sum(scale(xx.c0.limbs, 3), scale(zzzz.c1.limbs, G1_A * NONRESIDUE)))
+            c1: fold(sum(scale(xx.c1.limbs, 3), scale(zzzz.c2.limbs, G1_A * NONRESIDUE)))
+            c2: fold(sum(scale(xx.c2.limbs, 3), scale(zzzz.c0.limbs, G1_A)))
+        }
+    }
+}

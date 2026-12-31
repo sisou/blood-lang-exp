@@ -1,0 +1,444 @@
+namespace albatross_light.cli
+
+/// Who has got and sent the payments in `fixtures/payments.json`, and those payments.
+priv const PAYER: str = KEY_ADDRESS
+priv const GOT: str = "020354cfd98c2f421b40d3bb32830695b848e73ebd10cfe7c063a8b1cee60bcf"
+priv const SENT: str = "14c86f0599161cb0252d9d3feb7cd10ba1fece37b79eef47a99bfa45acfdc544"
+priv const FAILED: str = "a135746cc4317fc18078c3bba9337f094bada7e97f0ef218ef5cac94fddfa6c8"
+
+/// What a command says before anything else if the chain has this many blocks.
+priv fn beginning(number: u32) -> str {
+    "connecting to unit, catching up ...\nsynced: block $number in epoch 3\n"
+}
+
+test "history shows what has happened as soon as it is proven, and says when nothing can change any more" {
+    provide { Sandbox } {
+        found_payments(3, 468, 100 * SECOND)?
+        let ran = run("history unit --genesis genesis.dat ${known_nodes(3)} $PAYER".split(" "))?
+        assert ran.status == 0 && ran.err == beginning(468)
+        assert ran.out == """
+            $PAYER
+
+            failed to send    2 NIM, and only the fee of 0.00500 NIM was paid
+            to                NQ46 3DK6 EENG SN67 DUNU S4B5 7JJC PY4X 9602
+            time              2026-12-30 19:43:54 UTC
+            block             466, not final yet
+            hash              $FAILED
+
+            sent              12.50000 NIM, and a fee of 0.00138 NIM
+            to                $PAID
+            message           "Thank you!"
+            time              2026-12-30 19:43:51 UTC
+            block             463, not final yet
+            hash              $SENT
+
+            received          1.50000 NIM
+            from              NQ48 E45U T582 6VG8 YY1S P6HL KGKB L18T G2F5
+            message           "hi \\x1b[2J \\u{202e}you\\n"
+            time              2026-12-30 19:43:48 UTC
+            block             460, not final yet
+            hash              $GOT
+
+            All of this is proven. 3 nodes told what they know.
+            Nobody can prove that nothing is missing.
+            final             nothing in this list can be replaced any more
+
+            """
+        // Block 488 has made it so.
+        assert std.sys.Clock.now() > 15 * SECOND && std.sys.Clock.now() < 25 * SECOND
+    }
+}
+
+test "transaction shows what has a hash as soon as it is proven, and when that is final" {
+    provide { Sandbox } {
+        found_payments(3, 468, 100 * SECOND)?
+        let args = "transaction unit --genesis genesis.dat ${known_nodes(3)}"
+        let ran = run("$args ${std.text.ascii_upper_str(SENT)}".split(" "))?
+        assert ran.status == 0 && ran.err == beginning(468)
+        assert ran.out == """
+            from              $PAYER
+            to                $PAID
+            amount            12.50000 NIM
+            fee               0.00138 NIM
+            message           "Thank you!"
+            result            succeeded
+            time              2026-12-30 19:43:51 UTC
+            block             463, not final yet
+            hash              $SENT
+            final             block 463 can't be replaced any more
+
+            """
+    }
+}
+
+test "Ctrl-C ends a lookup, which is a failure only if nothing was proven" {
+    for (command, what) in [("history", PAYER), ("transaction", SENT)] {
+        for (end, status) in [(10 * SECOND, 0u8), (0, 1)] {
+            provide { Sandbox } {
+                found_payments(2, 468, end)?
+                let ran = run("$command unit --genesis genesis.dat ${known_nodes(2)} $what".split(" "))?
+                assert ran.status == status && std.sys.Clock.now() == end
+                assert ran.out.contains("not final yet") == (status == 0) && !ran.out.contains("any more")
+                assert ran.err.ends_with("albatross-light: stopped\n") == (status == 1)
+            }
+        }
+        provide { Sandbox } {
+            // These nodes only know about accounts, so there is no answer yet.
+            found_accounts(1, 204, 5 * SECOND)?
+            let ran = run("$command unit --genesis genesis.dat ${known_nodes(1)} $what".split(" "))?
+            assert ran.status == 1 && ran.err.ends_with("albatross-light: stopped\n")
+            assert std.sys.Clock.now() == 5 * SECOND
+        }
+    }
+}
+
+test "transaction fails if no node knows the hash, but doesn't claim that there is no such transaction" {
+    for (nodes, who) in [
+        (1u8, "1 node doesn't"), (3, "3 nodes don't")
+    ] {
+        provide { Sandbox } {
+            found_payments(nodes, 468, 100 * SECOND)?
+            let hash = "ab".repeat(32)
+            let ran = run("transaction unit --genesis genesis.dat ${known_nodes(nodes)} $hash".split(" "))?
+            let never = "a payment whose last block is 456 or lower can't get into the chain any more"
+            assert ran.status == 1 && ran.out == "" && ran.err == """
+                ${beginning(468)}albatross-light: $who know it, which is no proof that it isn't in the chain
+                albatross-light: block 456 is final: $never, and account shows what the payer still has
+                albatross-light: rewards in the last block of an epoch can only be found with history
+
+                """
+        }
+    }
+}
+
+test "a lookup fails if no node can help" {
+    for (command, what) in [("history", PAYER), ("transaction", SENT)] {
+        provide { Sandbox } {
+            // These nodes only know about accounts.
+            found_accounts(2, 204, 100 * SECOND)?
+            let ran = run("$command unit --genesis genesis.dat ${known_nodes(2)} $what".split(" "))?
+            assert ran.status == 1 && ran.out == "" && ran.err == """
+                connecting to unit, catching up ...
+                synced: block 204 in epoch 1
+                albatross-light: no answer: none of the connected nodes can prove this
+
+                """
+        }
+    }
+}
+
+test "history looks up one address, and 1 to 500 entries" {
+    provide { Sandbox } {
+        for (args, complaint) in [
+            ("history unit NQ20", "\"NQ20\" is not an address: it has to have 36 characters, not counting spaces")
+            ("history unit $ALICE $PAYER", "only one address can be looked up at a time")
+            ("history unit $ALICE --count 0", "--count has to be 1 to 500")
+            ("history unit $ALICE --count 501", "--count has to be 1 to 500")
+            // If all is well with the arguments, the next thing that is wrong is that there are no nodes.
+            ("history unit $ALICE --count 500", "no nodes of UnitAlbatross are known: name some with --node")
+            ("transaction unit ${SENT[1..]}", "\"${SENT[1..]}\" is not a hash: it has to have 64 hex digits")
+            ("transaction unit 0x$SENT", "\"0x$SENT\" is not a hash: it has to have 64 hex digits")
+            ("transaction unit $SENT", "no nodes of UnitAlbatross are known: name some with --node")
+        ] {
+            let ran = run(args.split(" "))?
+            assert ran.status == 1 && ran.out == "" && ran.err == "albatross-light: $complaint\n"
+        }
+        assert run(["history", "unit", ""])?.err == "albatross-light: there is no address\n"
+        for args in [
+            "history", "history unit", "history unit $ALICE --count x", "transaction unit", "transaction $SENT"
+        ] {
+            assert run(args.split(" "))?.status == 2
+        }
+    }
+}
+
+/// Two payments from an address of ones, the newer one first.
+priv fn two_payments(is_final: bool) -> Vec<albatross_light.lookup.Shown> {
+    let (new, old) = (paid(payment([]), true), paid(payment("old"), true))
+    old.entry.block_number = 900
+    new.is_final = is_final
+    [new, old]
+}
+
+test "history says how complete a list can be" {
+    let list = Listed { entries: two_payments(true), nodes: 1, unproven: 0, lost: 0, has_more: false, count: 2 }
+    let sure = "All of this is proven. 1 node told what it knows.\nNobody can prove that nothing is missing.\n"
+    let first = "Not in the list, as it wasn't proven: 1 thing that nodes have named.\n"
+    let second = "Not in the list, as it isn't proven any more: 2 things.\n"
+    let third = "There can be more: --count shows up to 500 entries.\n"
+    assert completeness_text(list) == sure
+    assert completeness_text(Listed { unproven: 1, ..list.clone() }) == "$sure$first"
+    assert completeness_text(Listed { lost: 2, ..list.clone() }) == "$sure$second"
+    assert completeness_text(Listed { has_more: true, ..list.clone() }) == "$sure$third"
+    let all = Listed { unproven: 1, lost: 2, has_more: true, ..list.clone() }
+    assert completeness_text(all) == "$sure$first$second$third"
+    // Nobody can ask for more than that.
+    for (count, last) in [
+        (499u64, third), (500, "There can be more, but this program shows no more than 500 entries.\n")
+    ] {
+        assert completeness_text(Listed { has_more: true, count, ..list.clone() }) == "$sure$last"
+    }
+}
+
+test "if nodes know of nothing, history says that, and not that something wasn't proven" {
+    let none = Listed { entries: [], nodes: 2, unproven: 0, lost: 0, has_more: false, count: 20 }
+    assert completeness_text(none) == """
+        2 nodes answered, and none of them knows of anything that has happened to this address.
+        Nobody can prove that nothing is missing.
+
+        """
+    assert completeness_text(Listed { nodes: 1, ..none.clone() }) == """
+        1 node answered, and it knows of nothing that has happened to this address.
+        Nobody can prove that nothing is missing.
+
+        """
+    let last = "Not in the list, as it"
+    for (list, last) in [
+        (Listed { unproven: 1, ..none.clone() }, "$last wasn't proven: 1 thing that nodes have named.\n")
+        (Listed { lost: 1, ..none.clone() }, "$last isn't proven any more: 1 thing.\n")
+    ] {
+        assert completeness_text(list) == """
+            Nothing that has happened to this address is proven. 2 nodes told what they know.
+            Nobody can prove that nothing is missing.
+            $last
+            """
+        // Then nothing is said to be final either.
+        assert history_text(someone(1), list, .Some(list.clone()), true) == ""
+    }
+}
+
+test "history tells only what has changed" {
+    let old = Listed { entries: two_payments(false), nodes: 3, unproven: 0, lost: 0, has_more: false, count: 20 }
+    let same = Listed { entries: two_payments(true), ..old.clone() }
+    let all = history_text(someone(1), old, .None, false)
+    assert all.starts_with("${someone(1).to_text()}\n\nsent ") && !all.contains("changed")
+    // That some have become final isn't worth a line, but that all have is.
+    assert history_text(someone(1), same, .Some(old.clone()), false) == ""
+    assert history_text(someone(1), same, .Some(old.clone()), true) == """
+        final             nothing in this list can be replaced any more
+
+        """
+    // A payment can get into another block, or even fail there.
+    let (moved, failed) = (two_payments(false), two_payments(false))
+    moved[0].entry.block_number = 1001
+    failed[0] = paid(payment([]), false)
+    for now in [
+        Listed { entries: moved, ..old.clone() }, Listed { entries: failed, ..old.clone() }
+        Listed { entries: [old.entries[1].clone()], ..old.clone() }, Listed { entries: [], ..old.clone() }
+        Listed { nodes: 2, ..old.clone() }, Listed { unproven: 1, ..old.clone() }
+        Listed { has_more: true, ..old.clone() }
+    ] {
+        let page = history_text(someone(1), now, .Some(old.clone()), true)
+        assert page == "\nThis has changed, and now it is:\n\n${history_text(someone(1), now, .None, true)}"
+    }
+}
+
+test "history doesn't call it a change if something isn't proven any more, or is again" {
+    let all = Listed { entries: two_payments(false), nodes: 3, unproven: 0, lost: 0, has_more: false, count: 20 }
+    let less = Listed { entries: [all.entries[1].clone()], lost: 1, ..all.clone() }
+    let missed = "Blocks were missed or replaced, and not all of this is proven any more. What is proven now:"
+    for (old, now, turn) in [
+        (all.clone(), less.clone(), missed), (less, all, "This is proven now:")
+    ] {
+        let page = history_text(someone(1), now, .Some(old.clone()), true)
+        assert page == "\n$turn\n\n${history_text(someone(1), now, .None, true)}"
+    }
+}
+
+test "history fails if something isn't proven any more at the end, however it ends" {
+    let list: Vec<albatross_light.lookup.Shown> = [paid(payment([]), true)]
+    let hint = "albatross-light: what isn't proven any more can be in the chain all the same: look it up again\n"
+    for (lost, is_last, status, complaint) in [
+        (0u64, true, 0u8, ""), (0, false, 0, ""), (2, true, 1, hint.clone())
+        (2, false, 1, "albatross-light: stopped\n$hint")
+    ] {
+        provide { Sandbox } {
+            found_accounts(1, 204, 5 * SECOND)?
+            let s = session_among(1)?
+            defer s.client.close()
+            // The first question of a client has this number.
+            s.found = [(1, .History {
+                address: someone(1), entries: list.clone(), nodes: 1, unproven: 0, lost, has_more: false
+                is_growing: false, is_last
+            })]
+            assert tell_history(mut s, someone(1), 20, true)? == status
+            assert std.sys.Stdio.Capture.stderr_text()? == "synced: block 204 in epoch 1\n$complaint"
+            // Without a last word, only Ctrl-C ends it.
+            assert (std.sys.Clock.now() == 5 * SECOND) != is_last
+        }
+    }
+}
+
+test "a session that doesn't wait until a history is final still waits for blocks that nodes have named" {
+    let list = two_payments(false)
+    for (growing, count) in [([false, false], 1u64), ([true, false], 2), ([true, true], 2)] {
+        provide { Sandbox } {
+            found_accounts(1, 204, std.u64.MAX)?
+            let s = session_among(1)?
+            defer s.client.close()
+            s.found = []
+            for i in 0..2u64 {
+                // The first question of a client has this number.
+                s.found.push((1, .History {
+                    address: someone(1), entries: list[1 - i..].to_vec(), nodes: 1, unproven: 0, lost: 0
+                    has_more: false, is_growing: growing[i], is_last: false
+                }))
+            }
+            assert tell_history(mut s, someone(1), 20, false)? == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.split("All of this is proven.").len() == count + 1
+            // Nobody waits for ever for them.
+            assert (std.sys.Clock.now() >= 20 * SECOND) == growing[1] && std.sys.Clock.now() < 21 * SECOND
+        }
+    }
+}
+
+/// Takes fifteen seconds for each output.
+priv layer Slow: std.sys.Stdio needs { std.sys.Stdio, std.sim.ClockCtrl } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sim.ClockCtrl.advance(15 * SECOND)
+        std.sys.Stdio.write_out(bytes)?
+    }
+    ..
+}
+
+test "a session doesn't wait longer for a history because there is always something new" {
+    let list = two_payments(false)
+    provide { Sandbox, Slow } {
+        found_accounts(1, 204, std.u64.MAX)?
+        let s = session_among(1)?
+        defer s.client.close()
+        s.found = []
+        for i in 0..2u64 {
+            // The first question of a client has this number.
+            s.found.push((1, .History {
+                address: someone(1), entries: list[1 - i..].to_vec(), nodes: 1, unproven: 0, lost: 0
+                has_more: false, is_growing: true, is_last: false
+            }))
+        }
+        assert tell_history(mut s, someone(1), 20, false)? == 0
+        // Twenty seconds from the first list on.
+        assert std.sys.Clock.now() / SECOND == 35
+    }
+}
+
+test "if the blocks that nodes have named don't come, history still says what isn't proven any more" {
+    provide { Sandbox } {
+        found_accounts(1, 204, std.u64.MAX)?
+        let s = session_among(1)?
+        defer s.client.close()
+        // The first question of a client has this number.
+        s.found = [
+            (1, .History {
+                address: someone(1), entries: two_payments(false), nodes: 1, unproven: 0, lost: 0, has_more: false
+                is_growing: true, is_last: false
+            })
+            (1, .Revoked { number: 900, is_replaced: true })
+        ]
+        assert tell_history(mut s, someone(1), 20, false)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == """
+            synced: block 204 in epoch 1
+            albatross-light: ${fate_text(900, true)}, so not all that was shown is proven any more
+            albatross-light: what isn't proven any more can be in the chain all the same: look it up again
+
+            """
+    }
+}
+
+test "Ctrl-C ends history with a failure if something that was shown isn't proven any more, and says why" {
+    let shown = albatross_light.lookup.Finding.History {
+        address: someone(1), entries: two_payments(false), nodes: 3, unproven: 0, lost: 0, has_more: false
+        is_growing: false, is_last: false
+    }
+    let replaced: albatross_light.lookup.Finding = .Revoked { number: 900, is_replaced: true }
+    let missed: albatross_light.lookup.Finding = .Revoked { number: 900, is_replaced: false }
+    let gone = "albatross-light: block 900 was replaced, so not all that was shown is proven any more\n"
+    let open = "albatross-light: ${fate_text(900, false)}\n"
+    let last = """
+        albatross-light: stopped
+        albatross-light: what isn't proven any more can be in the chain all the same: look it up again
+
+        """
+    let cases: Vec<(Vec<albatross_light.lookup.Finding>, str)> = [
+        ([shown.clone()], "")
+        ([shown.clone(), replaced.clone()], "$gone$last")
+        ([shown.clone(), missed.clone()], "$open$last")
+        // The last word counts.
+        ([shown.clone(), replaced.clone(), missed.clone()], "$open$last")
+        // It's proven again. The same list isn't shown twice.
+        ([shown.clone(), missed, shown.clone()], "")
+        ([shown.clone(), replaced.clone(), shown.clone(), replaced], "$gone$last")
+    ]
+    for (findings, complaint) in cases {
+        provide { Sandbox } {
+            found_accounts(1, 204, 5 * SECOND)?
+            let s = session_among(1)?
+            defer s.client.close()
+            // The first question of a client has this number.
+            s.found = [(1, finding.clone()) for finding in findings]
+            assert tell_history(mut s, someone(1), 20, true)? == if complaint == "" { 0u8 } else { 1 }
+            assert std.sys.Stdio.Capture.stderr_text()? == "synced: block 204 in epoch 1\n$complaint"
+            let list = Listed {
+                entries: two_payments(false), nodes: 3, unproven: 0, lost: 0, has_more: false, count: 20
+            }
+            assert std.sys.Stdio.Capture.stdout_text()? == history_text(someone(1), list, .None, false)
+        }
+    }
+}
+
+test "if its block is replaced or was missed, transaction says so, and what is true or proven now" {
+    let old = albatross_light.lookup.Shown { is_final: false, ..paid(payment([]), true) }
+    let same = albatross_light.lookup.Shown { is_final: true, ..old.clone() }
+    let moved = old.clone()
+    moved.entry.block_number = 1001
+    let last = "hash              ${payment([]).hash().to_hex()}\n"
+    assert transaction_text(old, .None, .None).ends_with(last)
+    let missed = "this program has missed some blocks and can't tell whether block 1000 is still in the chain."
+    for (was_replaced, turn) in [
+        (Option.Some(true), "block 1000 was replaced, and now this is true")
+        (.Some(false), "$missed This is proven now:"), (.None, "this is proven now:")
+    ] {
+        assert transaction_text(old, .Some(old.clone()), was_replaced) == ""
+        let is_final = transaction_text(same, .Some(old.clone()), was_replaced)
+        assert is_final == "final             block 1000 can't be replaced any more\n"
+        let page = transaction_text(moved, .Some(old.clone()), was_replaced)
+        assert page == "\n$turn\n\n${transaction_text(moved, .None, .None)}"
+    }
+}
+
+test "a transaction that isn't proven any more is no success, and it's said to be gone from its block only if it is" {
+    let shown = albatross_light.lookup.Finding.Transaction(
+        albatross_light.lookup.Shown { is_final: false, ..paid(payment([]), true) })
+    let replaced: albatross_light.lookup.Finding = .Revoked { number: 1000, is_replaced: true }
+    let missed: albatross_light.lookup.Finding = .Revoked { number: 1000, is_replaced: false }
+    let gone = "albatross-light: block 1000 was replaced, so what was shown isn't proven any more\n"
+    let open = "albatross-light: ${fate_text(1000, false)}\n"
+    let denied = "albatross-light: ${not_found_text(2)}\n"
+    let too_late = "albatross-light: ${too_late_text(200)}\n"
+    let rewards = "albatross-light: rewards in the last block of an epoch can only be found with history\n"
+    let silent = "albatross-light: no answer: the nodes didn't answer, or didn't prove what they said\n"
+    let again = "albatross-light: the transaction can be in the chain all the same: look it up again\n"
+    let cases: Vec<(Vec<albatross_light.lookup.Finding>, str)> = [
+        ([shown.clone(), replaced.clone(), .NotFound(2)], "$gone$denied$again")
+        ([shown.clone(), replaced.clone(), .Unanswered(.NoGoodAnswer)], "$gone$silent$again")
+        ([shown.clone(), missed.clone(), .NotFound(2)], "$open$denied$again")
+        ([shown.clone(), missed.clone(), .Unanswered(.NoGoodAnswer)], "$open$silent$again")
+        // Later it can turn out that the block was missed, too. The last word counts.
+        ([shown.clone(), replaced.clone(), missed.clone(), .NotFound(2)], "$open$denied$again")
+        ([shown.clone(), .Unanswered(.NoGoodAnswer)],
+            "albatross-light: what was shown for block 1000 isn't proven any more\n$silent$again")
+        // Then Ctrl-C ends it.
+        ([shown.clone(), missed.clone()], "${open}albatross-light: stopped\n$again")
+        ([.NotFound(2)], "$denied$too_late$rewards")
+    ]
+    for (findings, complaint) in cases {
+        provide { Sandbox } {
+            found_accounts(1, 204, 5 * SECOND)?
+            let s = session_among(1)?
+            defer s.client.close()
+            // The first question of a client has this number.
+            s.found = [(1, finding.clone()) for finding in findings]
+            assert tell_transaction(mut s, payment([]).hash(), true)? == 1
+            assert std.sys.Stdio.Capture.stderr_text()? == "synced: block 204 in epoch 1\n$complaint"
+        }
+    }
+}

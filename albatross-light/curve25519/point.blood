@@ -1,0 +1,126 @@
+namespace albatross_light.curve25519
+
+/// d = -121665/121666 in the curve equation -x^2 + y^2 = 1 + d x^2 y^2.
+priv const EDWARDS_D: Fe = Fe {
+    limbs: [0x75eb4dca135978a3, 0x00700a4d4141d8ab, 0x8cc740797779e898, 0x52036cee2b6ffe73]
+}
+priv const EDWARDS_2D: Fe = Fe {
+    limbs: [0xebd69b9426b2f159, 0x00e0149a8283b156, 0x198e80f2eef3d130, 0x2406d9dc56dffce7]
+}
+
+/// A point (x/z, y/z) on the curve, with t = x*y/z. `z` is never 0.
+/// The formulas are complete: they hold for every pair of points on the curve, low order or not.
+@derive(Copy)
+priv struct Point { x: Fe, y: Fe, z: Fe, t: Fe }
+
+/// The point (x/z, y/t), which is what a doubling or addition yields before the multiplications
+/// that bring both coordinates to one denominator.
+@derive(Copy)
+priv struct Fraction { x: Fe, y: Fe, z: Fe, t: Fe }
+
+/// A point prepared for being added: y + x, y - x, 2z and 2d*t.
+@derive(Copy)
+priv struct Addend { sum: Fe, diff: Fe, z2: Fe, t2d: Fe }
+
+/// The base point B, with y = 4/5 and even x, from RFC 8032.
+priv const BASE: Point = Point {
+    x: Fe { limbs: [0xc9562d608f25d51a, 0x692cc7609525a7b2, 0xc0a4e231fdd6dc5c, 0x216936d3cd6e53fe] }
+    y: Fe { limbs: [0x6666666666666658, 0x6666666666666666, 0x6666666666666666, 0x6666666666666666] }
+    z: FE_ONE
+    t: Fe { limbs: [0x6dde8ab3a5b7dda3, 0x20f09f80775152f5, 0x66ea4e8e64abe37d, 0x67875f0fd78b7665] }
+}
+
+/// Decodes 32 bytes: y, and in the top bit whether x is odd.
+///
+/// This is `CompressedEdwardsY::decompress` in curve25519-dalek, which accepts more than RFC 8032:
+/// y may be p or more, and for x = 0 the top bit may be set. Consensus depends on both.
+priv fn decompress(bytes: [u8]) -> Option<Point> {
+    let y = fe_from_bytes(bytes)
+    let yy = fe_sq(y)
+    let (square, x) = fe_sqrt_ratio(fe_sub(yy, FE_ONE), fe_add(fe_mul(yy, EDWARDS_D), FE_ONE))
+    if !square { return .None }
+    if bytes[31] >> 7 == 1 { x = fe_neg(x) }
+    .Some(Point { x, y, z: FE_ONE, t: fe_mul(x, y) })
+}
+
+/// The canonical encoding of the point.
+priv fn compress(p: Point) -> [u8; 32] { compress_scaled(p, fe_invert(p.z)) }
+
+/// `compress` of two points for the price of one inversion.
+priv fn compress_two(p: Point, q: Point) -> ([u8; 32], [u8; 32]) {
+    let inverse = fe_invert(fe_mul(p.z, q.z))
+    (compress_scaled(p, fe_mul(inverse, q.z)), compress_scaled(q, fe_mul(inverse, p.z)))
+}
+
+/// The encoding of `p`, given 1 / p.z.
+priv fn compress_scaled(p: Point, inverse: Fe) -> [u8; 32] {
+    let out = fe_bytes(fe_mul(p.y, inverse))
+    if fe_is_odd(fe_mul(p.x, inverse)) { out[31] |= 0x80 }
+    out
+}
+
+priv fn negate(p: Point) -> Point { Point { x: fe_neg(p.x), y: p.y, z: p.z, t: fe_neg(p.t) } }
+
+priv fn is_identity(p: Point) -> bool { fe_is_zero(p.x) && fe_eq(p.y, p.z) }
+
+/// Eight times the point. The curve has eight points of low order; this sends exactly those to
+/// the identity.
+priv fn times_eight(p: Point) -> Point {
+    to_point(double_fraction(double_fraction(double(p.x, p.y, p.z))))
+}
+
+@inline
+priv fn to_addend(p: Point) -> Addend {
+    Addend {
+        sum: fe_add(p.y, p.x)
+        diff: fe_sub(p.y, p.x)
+        z2: fe_add(p.z, p.z)
+        t2d: fe_mul(p.t, EDWARDS_2D)
+    }
+}
+
+@inline
+priv fn to_point(f: Fraction) -> Point {
+    Point { x: fe_mul(f.x, f.t), y: fe_mul(f.y, f.z), z: fe_mul(f.z, f.t), t: fe_mul(f.x, f.y) }
+}
+
+/// Doubles (x/z, y/z).
+@inline(always)
+priv fn double(x: Fe, y: Fe, z: Fe) -> Fraction {
+    let xx = fe_sq(x)
+    let yy = fe_sq(y)
+    let zz = fe_sq(z)
+    let sum = fe_add(yy, xx)
+    let diff = fe_sub(yy, xx)
+    Fraction {
+        x: fe_sub(fe_sq(fe_add(x, y)), sum)
+        y: sum
+        z: diff
+        t: fe_sub(fe_add(zz, zz), diff)
+    }
+}
+
+/// Doubles (x/z, y/t). The loop in `multiply_tables` does little else, and a call would slow it
+/// down by a tenth.
+@inline(always)
+priv fn double_fraction(f: Fraction) -> Fraction {
+    double(fe_mul(f.x, f.t), fe_mul(f.y, f.z), fe_mul(f.z, f.t))
+}
+
+@inline
+priv fn add(p: Point, q: Addend) -> Fraction {
+    let a = fe_mul(fe_add(p.y, p.x), q.sum)
+    let b = fe_mul(fe_sub(p.y, p.x), q.diff)
+    let c = fe_mul(p.t, q.t2d)
+    let d = fe_mul(p.z, q.z2)
+    Fraction { x: fe_sub(a, b), y: fe_add(a, b), z: fe_add(d, c), t: fe_sub(d, c) }
+}
+
+@inline
+priv fn subtract(p: Point, q: Addend) -> Fraction {
+    let a = fe_mul(fe_add(p.y, p.x), q.diff)
+    let b = fe_mul(fe_sub(p.y, p.x), q.sum)
+    let c = fe_mul(p.t, q.t2d)
+    let d = fe_mul(p.z, q.z2)
+    Fraction { x: fe_sub(a, b), y: fe_add(a, b), z: fe_sub(d, c), t: fe_add(d, c) }
+}

@@ -1,0 +1,204 @@
+/// Proofs that something is in the history. See `primitives/transaction/src/history_proof.rs` and
+/// `primitives/mmr/src/mmr/`.
+///
+/// The leaves of an epoch's tree are its entries, in the order in which they happened. As their number is rarely a
+/// power of two, they are split into perfect trees, the largest on the left. The roots of those are the peaks, and the
+/// root of all is made from them, starting with the two on the right.
+namespace albatross_light.history
+
+/// Entries, and what it takes to find out whether they are in a tree. Only `check` gives the entries away.
+pub struct Proof {
+    /// How many nodes the tree has, leaves and others.
+    priv size: u64
+    /// The hashes of the nodes that can't be computed from the entries, in the order in which they are needed.
+    priv nodes: Vec<[u8; 32]>
+    /// Which leaf each entry is.
+    priv positions: Vec<u64>
+    priv entries: Vec<Entry>
+    /// The hash of each entry.
+    priv leaves: Vec<[u8; 32]>
+}
+
+/// Why a proof shows nothing.
+@derive(Copy, Eq, Show)
+pub enum BadProof {
+    /// It can't be a proof for any tree, or has no entries.
+    Malformed
+    /// It leads to another root.
+    WrongRoot
+}
+
+/// How many nodes a proof can have for each entry, and once more for the peaks. No way from a leaf to a peak is longer.
+priv const MAX_NODES_PER_ENTRY: u64 = 64
+
+/// Reads a proof. Bytes after it are left in `r`. It may have at most `max_entries` entries, which is how many were
+/// asked for. = `HistoryTreeProof`
+pub fn read_proof(mut r: std.bytes.Reader, max_entries: u64) -> Proof fails { albatross_light.block.DecodeError } {
+    let nodes_in_tree = albatross_light.block.read_u64(mut r)?
+    let node_count = read_count(mut r, max_entries.saturating_add(1).saturating_mul(MAX_NODES_PER_ENTRY))?
+    let nodes = albatross_light.block.claimed_vec<[u8; 32]>(r, node_count, 32)
+    for _ in 0..node_count { nodes.push(albatross_light.block.read_hash(mut r)?) }
+    let position_count = read_count(mut r, max_entries)?
+    let positions = albatross_light.block.claimed_vec<u64>(r, position_count, 1)
+    for _ in 0..position_count { positions.push(albatross_light.block.read_u64(mut r)?) }
+    let entry_count = read_count(mut r, max_entries)?
+    let entries = albatross_light.block.claimed_vec<Entry>(r, entry_count, MIN_ENTRY_SIZE)
+    let leaves = albatross_light.block.claimed_vec<[u8; 32]>(r, entry_count, MIN_ENTRY_SIZE)
+    for _ in 0..entry_count {
+        let start = r.pos()
+        entries.push(Entry.decode(mut r)?)
+        let size = r.pos() - start
+        // Its bytes once more.
+        let .Some(_) = r.seek(start) else { fail .UnexpectedEnd }
+        let .Some(bytes) = r.take(size) else { fail .UnexpectedEnd }
+        leaves.push(leaf(bytes))
+    }
+    Proof { size: nodes_in_tree, nodes, positions, entries, leaves }
+}
+
+/// A number of elements, if there may be that many.
+priv fn read_count(mut r: std.bytes.Reader, most: u64) -> u64 fails { albatross_light.block.DecodeError } {
+    let count = albatross_light.block.read_u64(mut r)?
+    if count > most { fail .TooMany }
+    count
+}
+
+/// The entries, if the proof leads to this root.
+///
+/// They have happened if `root` is the history root of a macro block in the chain, or of a micro block that a later macro
+/// block has made final. Before that, only the producer of the micro block vouches for its root, and those of the blocks
+/// after it. A skip block has no producer, so its root needs a later block. Where the entries are in the tree isn't
+/// proven.
+/// = `HistoryTreeProof::verify`
+pub fn Proof.check(move p: Proof, root: [u8; 32]) -> Vec<Entry> fails { BadProof } {
+    if p.entries.len() != p.positions.len() { fail .Malformed }
+    let known = [Known { place: p.positions[i], hash: p.leaves[i] } for i in 0..p.leaves.len()]
+    if root_of(p.size, p.nodes, known)? != root { fail .WrongRoot }
+    p.entries
+}
+
+/// The hash of an entry as it is in the tree, from the entry's bytes as they came. The same entry can be written in
+/// several ways, and only one of them is that of the tree. = `MMRHash for HistoricTransaction`
+priv fn leaf(entry: [u8]) -> [u8; 32] {
+    let out = Vec.with_capacity<u8>(8 + entry.len())
+    // Every hash starts with the number of leaves that it stands for. So no other node can pass for an entry.
+    out.push_u64_be(1)
+    out.push_bytes(entry)
+    albatross_light.block.blake2b_256(out)
+}
+
+/// The hash of a node with children. `leaves` is how many are below it.
+priv fn node(leaves: u64, left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+    let out = Vec.with_capacity<u8>(8 + 32 + 32)
+    out.push_u64_be(leaves)
+    out.push_bytes(left)
+    out.push_bytes(right)
+    albatross_light.block.blake2b_256(out)
+}
+
+/// A node whose hash is known, and its place among the nodes of the same height, counted from the left.
+@derive(Copy)
+priv struct Known { place: u64, hash: [u8; 32] }
+
+/// The largest number of nodes that a tree can have here. = `MAX_MMR_SIZE`
+priv const MAX_SIZE: u64 = 9_223_372_036_854_775_807
+/// The height of the root of a perfect tree with that many nodes.
+priv const MAX_HEIGHT: u64 = 62
+
+/// The root of a tree with `size` nodes, of which some leaves are known. = `Proof::calculate_root`
+priv fn root_of(size: u64, move nodes: Vec<[u8; 32]>, move leaves: Vec<Known>) -> [u8; 32] fails { BadProof } {
+    // Nothing is proven by a proof without leaves, and a tree without nodes has none.
+    if leaves.is_empty() || size > MAX_SIZE { fail .Malformed }
+    leaves.sort_unstable_by { a, b => a.place.cmp(b.place) }
+    // Only one of two entries at the same place could be in the tree.
+    for i in 1..leaves.len() {
+        if leaves[i - 1].place == leaves[i].place { fail .Malformed }
+    }
+    let heights = peak_heights(size)
+    let total: u64 = 0
+    for height in heights { total += 1 << height }
+    if leaves[leaves.len() - 1].place >= total { fail .Malformed }
+    // The only leaf is the root.
+    if size == 1 { return leaves[0].hash }
+
+    // The next one is always the last of them.
+    nodes.reverse()
+    let peaks: Vec<Peak> = []
+    // The first leaf below the next peak, and the first that is known and hasn't been used.
+    let first: u64 = 0
+    let used: u64 = 0
+    for height in heights {
+        let width: u64 = 1 << height
+        let level: Vec<Known> = []
+        while used < leaves.len() && leaves[used].place < first + width {
+            level.push(Known { place: leaves[used].place - first, hash: leaves[used].hash })
+            used += 1
+        }
+        first += width
+        if !level.is_empty() {
+            for below in 0..height { level = parents(level, 2 << below, mut nodes)? }
+            peaks.push(Peak { leaves: width, hash: level[0].hash })
+        } else if nodes.try_pop() is .Some(hash) {
+            peaks.push(Peak { leaves: width, hash })
+        } else if !peaks.is_empty() {
+            // All peaks to the right of the last known leaf can come as one node.
+            peaks[peaks.len() - 1].leaves += width
+        } else {
+            fail .Malformed
+        }
+    }
+    if !nodes.is_empty() { fail .Malformed }
+    bag(peaks)
+}
+
+/// A peak, or several that were joined already.
+@derive(Copy)
+priv struct Peak { leaves: u64, hash: [u8; 32] }
+
+/// The root above these peaks. = `bagging`
+priv fn bag(move peaks: Vec<Peak>) -> [u8; 32] {
+    while peaks.len() > 1 {
+        let i = peaks.len() - 2
+        let leaves = peaks[i].leaves + peaks[i + 1].leaves
+        peaks[i] = Peak { leaves, hash: node(leaves, peaks[i].hash, peaks[i + 1].hash) }
+        peaks.truncate(i + 1)
+    }
+    peaks[0].hash
+}
+
+/// The parents of the known nodes of one height, each with `leaves` leaves below it. A sibling that isn't known is the
+/// last of `nodes`.
+priv fn parents(level: Vec<Known>, leaves: u64, mut nodes: Vec<[u8; 32]>) -> Vec<Known> fails { BadProof } {
+    let above: Vec<Known> = []
+    let i: u64 = 0
+    while i < level.len() {
+        let Known { place, hash } = level[i]
+        i += 1
+        let sibling = if place % 2 == 0 && i < level.len() && level[i].place == place + 1 {
+            i += 1
+            level[i - 1].hash
+        } else {
+            nodes.try_pop() ?? fail .Malformed
+        }
+        let parent = if place % 2 == 0 { node(leaves, hash, sibling) } else { node(leaves, sibling, hash) }
+        above.push(Known { place: place / 2, hash: parent })
+    }
+    above
+}
+
+/// The heights of the peaks of a tree with this many nodes, from left to right. A peak of height h has 2^h leaves and
+/// 2^(h + 1) - 1 nodes, itself included. If no tree has that many nodes, the last ones are ignored, as upstream does.
+/// = `PeakIterator`
+priv fn peak_heights(size: u64) -> Vec<u64> requires size <= MAX_SIZE {
+    let heights: Vec<u64> = []
+    let rest = size
+    for i in 0..=MAX_HEIGHT {
+        let height = MAX_HEIGHT - i
+        let nodes = (2 << height) - 1
+        if nodes <= rest {
+            heights.push(height)
+            rest -= nodes
+        }
+    }
+    heights
+}

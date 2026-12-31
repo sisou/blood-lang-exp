@@ -1,0 +1,331 @@
+/// Yamux, which puts many streams of bytes into one. Nimiq's nodes speak it inside the encrypted
+/// channel. This is the side of the client that dialed, as a state machine without input or output.
+///
+/// The format is that of https://github.com/hashicorp/yamux/blob/master/spec.md. The limits are those
+/// of the crate `yamux` 0.14, which upstream uses with its default settings.
+namespace albatross_light.yamux
+
+/// What the node did on a stream.
+@derive(Eq, Show)
+pub enum Event {
+    /// It opened the stream.
+    Opened { stream: u32 }
+    /// It sent these bytes, never none.
+    Data { stream: u32, bytes: Vec<u8> }
+    /// It won't send more on the stream, but still reads what we send. A node that gives up on a
+    /// stream that we have finished does the same, so this doesn't mean that all has arrived.
+    Finished { stream: u32 }
+    /// It gave the stream up. This is the last event of the stream, which is gone.
+    Reset { stream: u32 }
+}
+
+/// What the node did that ends the connection.
+@derive(Copy, Eq, Show)
+pub enum Violation {
+    /// It sent something that isn't yamux: there is no such version or type of frame.
+    BadHeader
+    /// It announced a longer frame than any may be.
+    TooLong
+    /// It opened a stream with one of our numbers or one that is in use.
+    BadStream
+    /// It sent more on a stream than it may.
+    OverWindow
+    /// It sent more on a stream that it had finished.
+    AfterEnd
+    /// It allowed us to send more than yamux can count.
+    BadCredit
+    /// It opened many more streams than it may at once.
+    TooManyStreams
+    /// It asks us to leave. The code is 0 if nothing is wrong, 1 if it thinks that we broke the
+    /// protocol, 2 if it failed itself.
+    GoAway(u32)
+}
+
+/// The length of a frame's header: version, type, flags, stream and length.
+priv const HEADER: u64 = 12
+
+// The types of frames. Only `DATA` has a body.
+priv const DATA: u8 = 0
+priv const WINDOW_UPDATE: u8 = 1
+priv const PING: u8 = 2
+priv const GO_AWAY: u8 = 3
+
+// The flags of a frame.
+priv const SYN: u16 = 1
+priv const ACK: u16 = 2
+priv const FIN: u16 = 4
+priv const RST: u16 = 8
+
+/// How much each side may send on a new stream until the other one allows more.
+priv const INITIAL_CREDIT: u64 = 262_144
+/// The longest body that we send.
+priv const MAX_SENT: u64 = 16_384
+/// The longest body that any frame may have.
+priv const MAX_BODY: u32 = 1_048_576
+/// How many streams may wait to be reset when the node opens another one.
+priv const MAX_RESETS: u64 = 256
+
+/// How far our half of a stream is.
+@derive(Copy, Eq)
+priv enum Sending {
+    Open
+    /// The caller won't send more, but the node hasn't been told.
+    Finishing
+    Finished
+}
+
+/// One stream. `node_credit`, `due` and the bytes that the caller has yet to consume add up to `window`.
+priv struct Stream {
+    id: u32
+    /// The flag that our first frame has to have, until that is written: `SYN` or `ACK`.
+    greeting: u16
+    window: u64
+    /// How much the node may still send.
+    node_credit: u64
+    /// How much more the node could be allowed to send.
+    due: u64
+    /// Whether the node finished its half.
+    ended: bool
+    sending: Sending
+    /// How much we may still send.
+    credit: u64
+    /// What the caller sent. The first `sent` bytes are written.
+    queue: std.bytes.Bytes
+    sent: u64
+}
+
+/// The streams of one connection. A stream is gone once both sides finished it or one reset it; calls
+/// for it then do nothing.
+///
+/// What the node sends goes to the caller at once, so it can only fill the session with a few numbers for
+/// each stream. Every lookup goes through all streams, which suits some dozens of them.
+pub struct Session {
+    priv streams: Vec<Stream>
+    priv max_inbound: u64
+    /// The number of the next stream that we open. Ours are odd, those of the node even.
+    priv next_id: u32
+    /// The stream that the current frame belongs to, or 0 if its body has to be skipped.
+    priv target: u32
+    /// How much of the current frame's body is still to come.
+    priv left: u64
+    /// Whether the node finishes `target` with the current frame.
+    priv ends: bool
+    /// The value of the latest ping that wasn't answered.
+    priv ping: Option<u32>
+    /// The streams that the node has to be told are gone.
+    priv resets: Vec<u32>
+}
+
+/// A session on a new connection. The node may have `max_inbound` streams at once; more are refused.
+pub fn Session.new(max_inbound: u64) -> Session {
+    Session { streams: [], max_inbound, next_id: 1, target: 0, left: 0, ends: false, ping: .None, resets: [] }
+}
+
+/// Takes bytes from the node and appends what happened to `events`. Data is passed on as it comes, so
+/// at most the start of a header stays in `input`. The node may send 256 KiB on a stream that it
+/// opened until the caller returns credit with `consumed`.
+///
+/// After a violation, neither the session nor `input` may be used any more. The events before it are valid.
+pub fn Session.receive(mut s: Session, mut input: std.bytes.Bytes, mut events: Vec<Event>) fails { Violation } {
+    let bytes = input.view_of()
+    let at: u64 = 0
+    while s.left > 0 || bytes.len() - at >= HEADER {
+        if s.left == 0 {
+            s.begin_frame(bytes[at..at + HEADER], mut events)?
+            at += HEADER
+        }
+        let n = std.num.min(s.left, bytes.len() - at)
+        if n > 0 { s.read_body(bytes[at..at + n], mut events) }
+        at += n
+        if s.left > 0 { break }
+        if s.ends { s.end_target(mut events) }
+    }
+    input.consume(at)
+}
+
+/// Acts on a frame's header.
+priv fn Session.begin_frame(mut s: Session, header: [u8], mut events: Vec<Event>) fails { Violation } {
+    let kind = header[1]
+    let flags = std.bytes.load_u16_be(header, 2)
+    let id = std.bytes.load_u32_be(header, 4)
+    let length = std.bytes.load_u32_be(header, 8)
+    s.target = 0
+    if header[0] != 0 || kind > GO_AWAY { fail .BadHeader }
+    if kind == GO_AWAY { fail .GoAway(length) }
+    if kind == PING {
+        // We never ask, so an answer means nothing.
+        if flags & ACK == 0 { s.ping = .Some(length) }
+        return
+    }
+    if kind == DATA {
+        if length > MAX_BODY { fail .TooLong }
+        s.left = length.to_u64()
+    }
+    if flags & RST != 0 {
+        if s.find(id) is .Some(i) {
+            s.forget(i)
+            events.push(.Reset { stream: id })
+        }
+        return
+    }
+    if flags & SYN != 0 { s.accept(id, mut events)? }
+    // Frames for a stream that is gone can still be on their way.
+    let .Some(i) = s.find(id) else { return }
+    if kind == WINDOW_UPDATE {
+        s.streams[i].credit += length.to_u64()
+        if s.streams[i].credit > std.u32.MAX.to_u64() { fail .BadCredit }
+    } else if length > 0 {
+        if s.streams[i].ended { fail .AfterEnd }
+        if s.left > s.streams[i].node_credit { fail .OverWindow }
+    }
+    s.target = id
+    s.ends = flags & FIN != 0
+}
+
+/// Adds a stream that the node opens, or refuses it if there are too many.
+priv fn Session.accept(mut s: Session, id: u32, mut events: Vec<Event>) fails { Violation } {
+    if id == 0 || id % 2 == 1 || s.find(id).is_some() { fail .BadStream }
+    if s.resets.len() >= MAX_RESETS { fail .TooManyStreams }
+    if s.streams.count({ stream => stream.id % 2 == 0 }) < s.max_inbound {
+        s.streams.push(new_stream(id, ACK, INITIAL_CREDIT))
+        events.push(.Opened { stream: id })
+        return
+    }
+    s.resets.push(id)
+}
+
+/// Passes on a part of the current frame's body.
+priv fn Session.read_body(mut s: Session, bytes: [u8], mut events: Vec<Event>) {
+    s.left -= bytes.len()
+    let .Some(i) = s.find(s.target) else { return }
+    s.streams[i].node_credit -= bytes.len()
+    events.push(.Data { stream: s.target, bytes: bytes.to_vec() })
+}
+
+/// Ends the node's half of the current frame's stream.
+priv fn Session.end_target(mut s: Session, mut events: Vec<Event>) {
+    let .Some(i) = s.find(s.target) else { return }
+    if s.streams[i].ended { return }
+    s.streams[i].ended = true
+    events.push(.Finished { stream: s.target })
+    if s.streams[i].sending is .Finished { s.forget(i) }
+}
+
+/// Opens a stream and returns its number. `window` is how many bytes the node may send in all until
+/// `consumed` returns credit, but at least 256 KiB.
+///
+/// The node hears of the stream with the first bytes sent on it, or at once if the window is larger.
+pub fn Session.open(mut s: Session, window: u32) -> u32 {
+    let id = s.next_id
+    s.next_id += 2
+    s.streams.push(new_stream(id, SYN, std.num.max(window.to_u64(), INITIAL_CREDIT)))
+    id
+}
+
+priv fn new_stream(id: u32, greeting: u16, window: u64) -> Stream {
+    Stream {
+        id
+        greeting
+        window
+        node_credit: INITIAL_CREDIT
+        due: window - INITIAL_CREDIT
+        ended: false
+        sending: .Open
+        credit: INITIAL_CREDIT
+        queue: std.bytes.Bytes.new()
+        sent: 0
+    }
+}
+
+/// Queues bytes. They wait as long as the node doesn't allow them to be sent, which can be forever:
+/// who answers a node without end has to watch `unsent`. Does nothing after `finish`.
+pub fn Session.send(mut s: Session, stream: u32, bytes: [u8]) {
+    let .Some(i) = s.find(stream) else { return }
+    if s.streams[i].sending is .Open { s.streams[i].queue.push_bytes(bytes) }
+}
+
+/// How many bytes `take_output` hasn't written yet.
+pub fn Session.unsent(s: Session, stream: u32) -> u64 {
+    if s.find(stream) is .Some(i) { s.streams[i].unsent() } else { 0 }
+}
+
+/// Tells the node, after all that was sent before, that nothing more follows on the stream.
+pub fn Session.finish(mut s: Session, stream: u32) {
+    let .Some(i) = s.find(stream) else { return }
+    if s.streams[i].sending is .Open { s.streams[i].sending = .Finishing }
+}
+
+/// Gives a stream up. What wasn't written is lost. There will be no more events for the stream, but the
+/// last call of `receive` may have returned some already.
+pub fn Session.reset(mut s: Session, stream: u32) {
+    let .Some(i) = s.find(stream) else { return }
+    // Until our first frame, the node doesn't know the streams that we open.
+    if s.streams[i].greeting != SYN { s.resets.push(stream) }
+    s.forget(i)
+}
+
+/// Says that the caller is done with `count` more bytes of the stream's data, so that the node may send
+/// as many again. The node is told once it is half of the window.
+pub fn Session.consumed(mut s: Session, stream: u32, count: u64) {
+    let .Some(i) = s.find(stream) else { return }
+    let held = s.streams[i].window - s.streams[i].node_credit - s.streams[i].due
+    s.streams[i].due += std.num.min(count, held)
+}
+
+/// Appends all that can be sent to `out`: the answer to the latest ping, resets, credit, then data.
+pub fn Session.take_output(mut s: Session, mut out: Vec<u8>) {
+    if s.ping is .Some(value) { push_header(mut out, PING, ACK, 0, value) }
+    s.ping = .None
+    for id in s.resets { push_header(mut out, DATA, RST, id, 0) }
+    s.resets.clear()
+    for i in 0..s.streams.len() { s.streams[i].push_credit(mut out) }
+    for i in 0..s.streams.len() { s.streams[i].push_data(mut out) }
+    s.streams.retain { stream => !stream.ended || stream.sending != .Finished }
+}
+
+priv fn Session.find(s: Session, id: u32) -> Option<u64> { s.streams.find_index({ stream => stream.id == id }) }
+
+priv fn Session.forget(mut s: Session, index: u64) { let _ = s.streams.try_remove(index) }
+
+priv fn Stream.unsent(stream: Stream) -> u64 { stream.queue.len() - stream.sent }
+
+/// The flag for the next frame, which is only needed once.
+priv fn Stream.take_greeting(mut stream: Stream) -> u16 { std.mem.replace(mut stream.greeting, 0) }
+
+/// Allows the node to send more if that is worth a frame.
+priv fn Stream.push_credit(mut stream: Stream, mut out: Vec<u8>) {
+    // The node doesn't know yet how large the window of a new stream is.
+    let enough = if stream.greeting == SYN { 1 } else { stream.window / 2 }
+    if stream.ended || stream.due < enough { return }
+    push_header(mut out, WINDOW_UPDATE, stream.take_greeting(), stream.id, stream.due.to_u32())
+    stream.node_credit += stream.due
+    stream.due = 0
+}
+
+/// Writes as much as the node allows, and the end of the stream if it is reached.
+priv fn Stream.push_data(mut stream: Stream, mut out: Vec<u8>) {
+    while true {
+        let n = std.num.min(std.num.min(stream.unsent(), stream.credit), MAX_SENT)
+        let is_last = stream.sending is .Finishing && n == stream.unsent()
+        if n == 0 && !is_last { break }
+        let flags = stream.take_greeting() | (if is_last { FIN } else { 0 })
+        push_header(mut out, DATA, flags, stream.id, n.to_u32())
+        out.push_bytes(stream.queue.view_range(stream.sent, stream.sent + n))
+        stream.sent += n
+        stream.credit -= n
+        if is_last { stream.sending = .Finished }
+    }
+    // Drops what is written, unless more than that would have to be moved.
+    if stream.sent >= stream.unsent() {
+        stream.queue.consume(stream.sent)
+        stream.sent = 0
+    }
+}
+
+priv fn push_header(mut out: Vec<u8>, kind: u8, flags: u16, id: u32, length: u32) {
+    out.push(0)
+    out.push(kind)
+    out.push_u16_be(flags)
+    out.push_u32_be(id)
+    out.push_u32_be(length)
+}

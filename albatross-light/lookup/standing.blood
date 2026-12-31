@@ -1,0 +1,167 @@
+/// What a block is worth to those who prove something with its roots.
+///
+/// Nodes prove what is in a block's roots. Whether the block belongs to the chain, only our own chain tells, and also
+/// whether anything can still take its place. Of the block that comes with an answer, only the hash counts.
+namespace albatross_light.lookup
+
+/// A block, whether or not anybody has sent it so far.
+@derive(Copy, Eq)
+priv struct Place { number: u32, hash: albatross_light.block.BlockHash }
+
+/// What our chain says about a block.
+@derive(Copy, Eq, Show)
+priv enum Standing {
+    /// It belongs to the chain, and nothing can replace it any more.
+    Final
+    /// It's on the main chain, and at least one validator has signed it or a block after it. Another one can still
+    /// take its place.
+    Open
+    /// It's on the main chain, but it is a skip block with nothing but skip blocks after it. No proposer answers for
+    /// its roots before the next block comes.
+    Unvouched
+    /// It's on another branch. That can become the main chain, unless the macro head is as high already.
+    Aside
+    /// The chain doesn't have it or can't tell whether it belongs to it, because it has jumped over the blocks between
+    /// this one and the macro head.
+    Unknown
+}
+
+/// The standing of a block right now. Among the final ones are genesis and the election blocks that the election head
+/// names. For older election blocks, see `albatross_light.history.Links`.
+priv fn standing_of(chain: albatross_light.chain.Blockchain, hash: albatross_light.block.BlockHash) -> Standing {
+    if is_final(chain, hash) { return .Final }
+    let .Some(info) = chain.info(hash) else { return .Unknown }
+    if !info.on_main_chain { return .Aside }
+    if info.block.block_number() <= macro_number(chain) { return .Unknown }
+    if is_vouched(chain, info) { .Open } else { .Unvouched }
+}
+
+/// The number of the last block that nothing can replace.
+priv fn macro_number(chain: albatross_light.chain.Blockchain) -> u32 { chain.macro_head().header().block_number }
+
+priv fn is_final(chain: albatross_light.chain.Blockchain, hash: albatross_light.block.BlockHash) -> bool {
+    let election = chain.election_head()
+    if hash == chain.macro_head().hash() || hash == election.hash() || hash == chain.genesis().hash() { return true }
+    if chain.block(hash) is .Some(block) {
+        let number = block.block_number()
+        if number >= macro_number(chain) { return false }
+        if final_at(chain, number) == .Some(hash) { return true }
+    }
+    albatross_light.history.Links.of(election).contains(hash)
+}
+
+/// The final block with this number, which is that of the macro head or lower. `None` if nobody knows, because blocks
+/// after it are missing.
+///
+/// It's the one that the way back from the macro head leads to, from each block to its parent. After the chain has
+/// jumped, there are blocks before the macro head that count as part of the main chain, but nobody knows whether they
+/// are on that way.
+priv fn final_at(chain: albatross_light.chain.Blockchain, number: u32) -> Option<albatross_light.block.BlockHash> {
+    let at = Place { number: macro_number(chain), hash: chain.macro_head().hash() }
+    while at.number > number {
+        let .Some(block) = chain.block(at.hash) else { return .None }
+        at = Place { number: at.number - 1, hash: block.parent_hash() }
+    }
+    .Some(at.hash)
+}
+
+/// Whether this block of the main chain or one after it has the signature of its own proposer. All but skip blocks do.
+priv fn is_vouched(chain: albatross_light.chain.Blockchain, info: albatross_light.chain.ChainInfo) -> bool {
+    let at: view albatross_light.chain.ChainInfo = info
+    while at.block.is_skip() {
+        let .Some(next) = at.main_chain_successor else { return false }
+        let .Some(after) = chain.info(next) else { return false }
+        at = after
+    }
+    true
+}
+
+/// How many different validators have built on a block of the main chain, not counting its own proposer. Skip blocks
+/// have no proposer, so they don't count either.
+priv fn backers_of(chain: albatross_light.chain.Blockchain, hash: albatross_light.block.BlockHash) -> u64 {
+    let .Some(info) = chain.info(hash) else { return 0 }
+    let own: Option<[u8; 20]> = .None
+    if !info.block.is_skip() {
+        own = proposer_address(chain, hash)
+        if own is .None { return 0 }
+    }
+    let backers: Vec<[u8; 20]> = []
+    let at: view albatross_light.chain.ChainInfo = info
+    while at.main_chain_successor is .Some(next) && chain.info(next) is .Some(after) {
+        at = after
+        if at.block.is_skip() { continue }
+        if proposer_address(chain, next) is .Some(address) && own != .Some(address) && !backers.contains(address) {
+            backers.push(address)
+        }
+    }
+    backers.len()
+}
+
+priv fn proposer_address(
+    chain: albatross_light.chain.Blockchain, hash: albatross_light.block.BlockHash,
+) -> Option<[u8; 20]> {
+    let slot = try chain.proposer_of(hash)
+    if slot is .Ok(found) { .Some(found.validator.address) } else { .None }
+}
+
+/// The block that something is proven for.
+@derive(Copy, Eq)
+pub struct AsOf {
+    pub number: u32
+    pub hash: albatross_light.block.BlockHash
+    /// Unix time in milliseconds.
+    pub time: u64
+    /// Whether nothing can replace the block any more. Until then it can turn out that what was proven never happened.
+    /// That takes a minute at most, if the chain goes on.
+    pub is_final: bool
+    /// How many validators have built on the block, beside the one who made it. The more there are, the less likely it
+    /// is that the block is replaced. This says nothing about final blocks.
+    pub backers: u64
+}
+
+/// Describes a block that is stored.
+priv fn as_of(chain: albatross_light.chain.Blockchain, hash: albatross_light.block.BlockHash) -> Option<AsOf> {
+    let .Some(block) = chain.block(hash) else { return .None }
+    .Some(AsOf {
+        number: block.block_number(), hash, time: block.timestamp()
+        is_final: is_final(chain, hash), backers: backers_of(chain, hash)
+    })
+}
+
+/// What has become of a block for which something was proven while it was `Open`. If it's `Replaced` or `Missed`, that
+/// has to be proven again.
+@derive(Copy, Eq, Show)
+priv enum Fate {
+    /// Nothing can replace it any more. The chain forgets it soon, so whoever waits for this has to remember it.
+    Final
+    /// It's still on the main chain.
+    Waiting
+    /// The chain has another block in its place, or another one before it.
+    Replaced
+    /// The chain has jumped over it, or started anew. Nobody can tell whether it belongs to the chain.
+    Missed
+}
+
+priv fn fate_of(chain: albatross_light.chain.Blockchain, at: Place) -> Fate {
+    let standing = standing_of(chain, at.hash)
+    match standing {
+        .Final => .Final,
+        // If other blocks take the place of those after a skip block, nobody may answer for it for a while.
+        .Open | .Unvouched => .Waiting,
+        _ if at.number > macro_number(chain) =>
+            // No block is missing there.
+            if standing is .Aside || chain.block_at(at.number) is .Some(_) { .Replaced } else { .Missed },
+        _ => match final_at(chain, at.number) {
+            .Some(hash) => if hash == at.hash { .Final } else { .Replaced },
+            .None => .Missed,
+        },
+    }
+}
+
+/// The last block of the main chain that has the signature of its own proposer. If a node is to prove something with
+/// the end of our chain, this is the block to name.
+priv fn last_signed(chain: albatross_light.chain.Blockchain) -> view albatross_light.block.Block {
+    let at: view albatross_light.block.Block = chain.head()
+    while at.is_skip() && chain.block(at.parent_hash()) is .Some(before) { at = before }
+    at
+}

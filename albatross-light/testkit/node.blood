@@ -1,0 +1,200 @@
+/// The end of a connection that belongs to a node, for tests that play one: the encrypted channel and the streams in
+/// it. What goes over the streams is up to the caller.
+namespace albatross_light.testkit
+
+/// What a node did on one stream, by the number that the stream has for the node.
+pub struct Heard {
+    pub stream: u32
+    pub bytes: Vec<u8> = []
+    pub finished: bool = false
+    pub reset: bool = false
+}
+
+priv const NODE_EPHEMERAL: [u8; 32] = [0x22; 32]
+priv const NODE_STATIC: [u8; 32] = [0x33; 32]
+
+/// The other side of a connection up to its streams.
+pub struct Node {
+    priv identity: albatross_light.noise.Identity
+    priv noise: albatross_light.multistream.Listener
+    /// The handshake of Noise after the client's first message: none or one.
+    priv handshake: Vec<albatross_light.noise.Symmetric> = []
+    /// After it: the key of the client and that of the node.
+    priv ciphers: Vec<albatross_light.noise.Cipher> = []
+    priv yamux: albatross_light.multistream.Listener
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The input, decrypted.
+    priv plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// A session of the side that dialed, with the numbers of all streams changed on their way.
+    priv session: albatross_light.yamux.Session
+    /// Whether it lets the client send more once it has read something.
+    pub is_generous: bool = true
+    pub heard: Vec<Heard> = []
+    /// What goes to the client next, encrypted.
+    pub output: Vec<u8> = []
+}
+
+/// A node with this identity, before the first byte of the client.
+pub fn Node.new(identity: albatross_light.noise.Identity) -> Node {
+    Node {
+        identity: identity.clone(), noise: albatross_light.multistream.Listener.new(["/noise"])
+        yamux: albatross_light.multistream.Listener.new(["/yamux/1.0.0"])
+        session: albatross_light.yamux.Session.new(1000)
+    }
+}
+
+/// The number of a stream for the other side of a session.
+priv fn mirrored(stream: u32) -> u32 { if stream % 2 == 1 { stream + 1 } else { stream - 1 } }
+
+/// Changes the numbers of the streams in whole frames of Yamux.
+priv fn mirror(mut frames: Vec<u8>) {
+    let at: u64 = 0
+    while at < frames.len() {
+        let stream = std.bytes.load_u32_be(frames, at + 4)
+        if stream != 0 { frames.put_u32_be(at + 4, mirrored(stream)) }
+        at += 12 + (if frames[at + 1] == 0 { std.bytes.load_u32_be(frames, at + 8).to_u64() } else { 0 })
+    }
+}
+
+/// Takes what the client sent.
+pub fn Node.receive(mut n: Node, bytes: [u8]) fails {
+    albatross_light.noise.ChannelError, albatross_light.multistream.Failure, albatross_light.yamux.Violation
+} {
+    n.input.push_bytes(bytes)
+    if n.noise.receive(mut n.input, mut n.output)? is .None { return }
+    while n.input.len() >= 2 && n.input.len() >= 2 + std.bytes.load_u16_be(n.input, 0).to_u64() {
+        let end = 2 + std.bytes.load_u16_be(n.input, 0).to_u64()
+        let frame = n.input.view_range(2, end).to_vec()
+        n.input.consume(end)
+        if n.ciphers.is_empty() { n.shake_hands(frame)? } else { assert n.ciphers[0].open("", frame, mut n.plain) }
+    }
+    if n.ciphers.is_empty() { return }
+    let reply: Vec<u8> = []
+    let agreed = n.yamux.receive(mut n.plain, mut reply)?
+    n.seal(reply)
+    if agreed is .None { return }
+    let frames = std.mem.take(mut n.plain).into_vec()
+    mirror(mut frames)
+    let input = std.bytes.Bytes.from_vec(frames)
+    let events: Vec<albatross_light.yamux.Event> = []
+    n.session.receive(mut input, mut events)?
+    for event in events {
+        match event {
+            .Opened { stream } => n.heard.push(Heard { stream: mirrored(stream) })
+            .Data { stream, bytes: data } => {
+                let i = n.place(mirrored(stream))
+                n.heard[i].bytes.push_bytes(data)
+                if n.is_generous { n.session.consumed(stream, data.len()) }
+            }
+            .Finished { stream } => {
+                let i = n.place(mirrored(stream))
+                n.heard[i].finished = true
+            }
+            .Reset { stream } => {
+                let i = n.place(mirrored(stream))
+                n.heard[i].reset = true
+            }
+        }
+    }
+}
+
+/// Acts on a message of the Noise handshake.
+priv fn Node.shake_hands(mut n: Node, message: [u8]) fails { albatross_light.noise.ChannelError } {
+    let dialer: [u8; 32] = [0; 32]
+    if n.handshake.is_empty() {
+        let _ = std.slice.copy_bytes(mut dialer, message)
+        let s = albatross_light.noise.Symmetric.new()
+        s.mix_hash(dialer)
+        s.mix_hash("")
+        // The payload: the public key of the node, and its signature for the static key.
+        let public_static = std.crypto.x25519_public(NODE_STATIC)
+        let payload: Vec<u8> = [0x0a, 36]
+        payload.push_bytes(n.identity.id().to_bytes().view_of()[2..])
+        payload.push_bytes([0x12, 64])
+        let signed = std.bytes.of_str("noise-libp2p-static-key:")
+        signed.push_bytes(public_static)
+        payload.push_bytes(n.identity.sign(signed))
+        let public_ephemeral = std.crypto.x25519_public(NODE_EPHEMERAL)
+        n.output.push_u16_be((32 + 48 + payload.len() + 16).to_u16())
+        n.output.push_bytes(public_ephemeral)
+        s.mix_hash(public_ephemeral)
+        s.mix_key(NODE_EPHEMERAL, dialer)?
+        s.seal(public_static, mut n.output)?
+        s.mix_key(NODE_STATIC, dialer)?
+        s.seal(payload, mut n.output)?
+        n.handshake.push(s)
+        return
+    }
+    let plain = std.bytes.Bytes.new()
+    n.handshake[0].open(message[..48], mut plain)?
+    let _ = std.slice.copy_bytes(mut dialer, plain)
+    n.handshake[0].mix_key(NODE_EPHEMERAL, dialer)?
+    n.handshake[0].open(message[48..], mut plain)?
+    let (client, node) = n.handshake[0].split()
+    n.ciphers = [client, node]
+}
+
+/// Encrypts bytes for the client.
+pub fn Node.seal(mut n: Node, plain: [u8]) {
+    let at: u64 = 0
+    while at < plain.len() {
+        let to = std.num.min(at + 65519, plain.len())
+        n.output.push_u16_be((to - at + 16).to_u16())
+        assert n.ciphers[1].seal("", plain[at..to], mut n.output)
+        at = to
+    }
+}
+
+/// What has to go to the client.
+pub fn Node.take_output(mut n: Node) -> Vec<u8> {
+    let frames: Vec<u8> = []
+    n.session.take_output(mut frames)
+    mirror(mut frames)
+    n.seal(frames)
+    std.mem.take(mut n.output)
+}
+
+/// Opens a stream and proposes a protocol. Returns the stream's number.
+pub fn Node.open(mut n: Node, protocol: str) -> u32 {
+    let stream = n.session.open(0)
+    n.session.send(stream, albatross_light.multistream.opening(protocol))
+    n.heard.push(Heard { stream: mirrored(stream) })
+    mirrored(stream)
+}
+
+pub fn Node.send(mut n: Node, stream: u32, bytes: [u8]) { n.session.send(mirrored(stream), bytes) }
+
+pub fn Node.finish(mut n: Node, stream: u32) { n.session.finish(mirrored(stream)) }
+
+pub fn Node.reset(mut n: Node, stream: u32) { n.session.reset(mirrored(stream)) }
+
+/// The place of a stream in `heard`.
+priv fn Node.place(n: Node, stream: u32) -> u64 {
+    let found = n.heard.find_index({ h => h.stream == stream })
+    assert found.is_some()
+    found ?? 0
+}
+
+/// What came on a stream since the last call.
+pub fn Node.take(mut n: Node, stream: u32) -> Vec<u8> {
+    let i = n.place(stream)
+    std.mem.take(mut n.heard[i].bytes)
+}
+
+pub fn Node.has_finished(n: Node, stream: u32) -> bool { n.heard[n.place(stream)].finished }
+
+pub fn Node.was_reset(n: Node, stream: u32) -> bool { n.heard[n.place(stream)].reset }
+
+/// What came on a stream after the lines with which the client proposes a protocol, or agrees to it.
+pub fn Node.take_after(mut n: Node, stream: u32, protocol: str) -> Vec<u8> {
+    let lines = albatross_light.multistream.opening(protocol)
+    let bytes = n.take(stream)
+    assert bytes.view_of().starts_with(lines)
+    bytes.view_of()[lines.len()..].to_vec()
+}
+
+/// Agrees to the protocol that the client proposes on a stream, and returns what else came on it.
+pub fn Node.agree(mut n: Node, stream: u32, protocol: str) -> Vec<u8> {
+    n.send(stream, albatross_light.multistream.opening(protocol))
+    n.take_after(stream, protocol)
+}

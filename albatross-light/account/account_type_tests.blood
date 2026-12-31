@@ -1,0 +1,13 @@
+namespace albatross_light.account
+
+test "only the bytes 0 to 3 stand for a kind of account" {
+    let known: Vec<u64> = []
+    for byte in 0u64..256 {
+        if AccountType.of(byte.to_u8()) is .Some(kind) {
+            assert kind.to_u8() == byte
+            known.push(byte)
+        }
+    }
+    assert known == [0, 1, 2, 3]
+    assert AccountType.of(3) == .Some(.Staking)
+}

@@ -1,0 +1,43 @@
+namespace albatross_light.noise
+
+test "ids have the same forms as in libp2p" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("noise.json")?
+        let dialer = std.json.Cursor.new(raw).field("dialer")?
+        let identity = Identity.from_seed(albatross_light.testkit.unhex_32(dialer.field("identity_seed")?.as_str()?)?)
+        let id = identity.id()
+        assert "$id" == dialer.field("peer_id")?.as_str()?
+        assert std.enc.hex_str(id.to_bytes()) == dialer.field("peer_id_bytes")?.as_str()?
+    }
+}
+
+test "the smallest and the largest id are as long as all others" {
+    for (byte, text) in [
+        (0u8, "12D3KooW9pNAk8aiBuGVQtWRdbkLmo5qVL3e2h5UxbN2Nz9ttwiw"),
+        (255, "12D3KooWT3gYEvLJyx1FyyHqrmvdy1tMjpgxmu9aSeKMEuafQtyC"),
+    ] {
+        assert PeerId { key: [byte; 32] }.to_text() == text
+    }
+}
+
+test "a signature is good for one signer and one text" {
+    let identity = Identity.from_seed([1; 32])
+    let signature = identity.sign("text")
+    assert identity.id().verifies("text", signature)
+    assert !identity.id().verifies("test", signature)
+    assert !identity.id().verifies("", signature)
+    assert !Identity.from_seed([2; 32]).id().verifies("text", signature)
+    for i in 0..64u64 {
+        let other = signature
+        other[i] ^= 1
+        assert !identity.id().verifies("text", other)
+    }
+    // Not a point of the curve, and the neutral element, for which a signature could be made up.
+    let unsigned: [u8; 64] = [0; 64]
+    unsigned[0] = 1
+    let neutral: [u8; 32] = [0; 32]
+    neutral[0] = 1
+    for key in [[2u8; 32], [255u8; 32], [0u8; 32], neutral] {
+        assert !PeerId { key }.verifies("text", unsigned)
+    }
+}

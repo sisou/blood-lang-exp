@@ -1,0 +1,95 @@
+namespace albatross_light.bls.mnt6
+
+/// Random bytes for a coordinate, with only the lowest of the top 15 bits possibly set, so that
+/// about half are below the modulus.
+priv fn fill_coordinate(mut bytes: [u8], at: u64, mut state: u64) {
+    for i in 0..12 {
+        let word = next_word(mut state)
+        for j in 0..8 {
+            let k = 8 * i + j
+            if k < 95 { bytes[at + k] = (word >> (8 * j)).to_u8() }
+        }
+    }
+    bytes[at + 94] &= 1
+}
+
+/// The flags in the top two bits of `byte`, from `word`.
+priv fn with_flags(byte: u8, word: u64) -> u8 { byte | (word & 0xc0).to_u8() }
+
+/// Writes `MODULUS - 1` or `MODULUS` as the coordinate at `at`.
+priv fn put_modulus(mut bytes: [u8], at: u64, less_one: bool) {
+    for i in 0..95 { bytes[at + i] = (MODULUS[i / 8] >> (i % 8 * 8)).to_u8() }
+    if less_one { bytes[at] -= 1 }
+}
+
+test "infinity needs coordinates below the modulus but ignores them" {
+    let g1: [u8; 95] = [0; 95]
+    put_modulus(mut g1, 0, true)
+    g1[94] |= 0x40
+    assert decode_g1(g1) is .Some(p) && p.is_infinity()
+    put_modulus(mut g1, 0, false)
+    g1[94] |= 0x40
+    assert decode_g1(g1).is_none()
+    for c in 0..3 {
+        let g2: [u8; 285] = [0; 285]
+        put_modulus(mut g2, 95 * c, true)
+        g2[284] |= 0x40
+        assert decode_g2(g2) is .Some(p) && p.is_infinity()
+        put_modulus(mut g2, 95 * c, false)
+        g2[284] |= 0x40
+        assert decode_g2(g2).is_none()
+    }
+}
+
+test "decoding random g1 bytes finds points of the curve or nothing" {
+    let state: u64 = 0x0bad_5eed_0bad_5eed
+    let points: u64 = 0
+    for case in 0..96 {
+        let bytes: [u8; 95] = [0; 95]
+        if case == 0 { bytes = [0xff; 95] }
+        if case > 1 {
+            fill_coordinate(mut bytes, 0, mut state)
+            bytes[94] = with_flags(bytes[94], next_word(mut state))
+        }
+        let flags = bytes[94] >> 6
+        let got = decode_g1(bytes)
+        if flags == 3 { assert got.is_none() }
+        if got is .Some(p) {
+            if p.to_affine() is .Some(a) {
+                assert flags != 1 && Affine.from_x(a.x, flags == 2) == .Some(a) && a.y.is_larger_root() == (flags == 2)
+                points += 1
+            } else {
+                assert flags == 1
+            }
+        }
+    }
+    assert points > 10
+}
+
+test "decoding random g2 bytes finds points of g2 or nothing" {
+    let state: u64 = 0x5eed_0bad_5eed_0bad
+    let refused: u64 = 0
+    for case in 0..40 {
+        let bytes: [u8; 285] = [0; 285]
+        if case == 0 { bytes = [0xff; 285] }
+        if case > 1 {
+            // Most of these are in range and about half of those on the curve, but none in G2.
+            for c in 0..3 { fill_coordinate(mut bytes, 95 * c, mut state) }
+            if case % 4 != 0 { bytes[94] = 0; bytes[189] = 0; bytes[284] = 0 }
+            bytes[284] = with_flags(bytes[284], next_word(mut state))
+        }
+        let flags = bytes[284] >> 6
+        let got = decode_g2(bytes)
+        if flags == 3 { assert got.is_none() }
+        if got is .Some(p) {
+            if p.to_affine() is .Some(a) {
+                assert is_in_g2(a) && Affine.from_x(a.x, flags == 2) == .Some(a)
+            } else {
+                assert flags == 1
+            }
+        } else {
+            refused += 1
+        }
+    }
+    assert refused > 20
+}

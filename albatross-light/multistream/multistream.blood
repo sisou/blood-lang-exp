@@ -1,0 +1,135 @@
+/// multistream-select 1.0.0: how the two ends of a connection or a stream agree on its protocol. State
+/// machines without input or output. The specification is the crate `multistream-select`.
+///
+/// Each side sends lines: a length, which counts the newline, then text, then the newline. Both begin with
+/// the same header. The side that opened proposes a protocol, and the other repeats it to agree or answers
+/// `na`.
+namespace albatross_light.multistream
+
+/// Why there is no agreement. The connection or stream is of no use then.
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    /// The other side doesn't speak the protocol.
+    NotAvailable
+    /// The other side breaks the rules, or proposes one unknown protocol after the other.
+    Broken
+}
+
+priv const HEADER: str = "/multistream/1.0.0"
+priv const NOT_AVAILABLE: str = "na"
+/// The question for all protocols. It needs no answer other than `na`.
+priv const LIST: str = "ls"
+
+/// The longest line that is read, with its newline: what a length of one byte can say. The format has lengths
+/// of two bytes as well, but no protocol in use has such a long name.
+pub const MAX_LINE: u64 = 127
+
+/// How many proposals a listener refuses. The next unknown one ends it.
+priv const MAX_REFUSED: u64 = 8
+
+/// Appends a line.
+priv fn push_line(mut out: Vec<u8>, text: str) requires text.len() < MAX_LINE {
+    out.push(text.len().to_u8() + 1)
+    out.push_str(text)
+    out.push('\n')
+}
+
+/// The line that starts at `at`, without its newline, or `None` if it isn't there in full. Moves `at` behind it.
+priv fn read_line(input: [u8], mut at: u64) -> Option<[u8]> fails { Failure } {
+    if at >= input.len() { return .None }
+    let len = input[at].to_u64()
+    if len == 0 || len > MAX_LINE { fail .Broken }
+    let newline = at + len
+    if newline >= input.len() { return .None }
+    if input[newline] != '\n' { fail .Broken }
+    let line = input[at + 1..newline]
+    at = newline + 1
+    .Some(line)
+}
+
+/// What the side that opens sends: the header and its proposal. Bytes of the protocol itself may follow
+/// without waiting for the answer. They are lost if the other side doesn't agree.
+pub fn opening(protocol: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_line(mut out, HEADER)
+    push_line(mut out, protocol)
+    out
+}
+
+/// Reads the answer to `opening`.
+pub struct Dialer {
+    priv protocol: str
+    /// Whether the other side's header has arrived.
+    priv greeted: bool
+    priv agreed: bool
+}
+
+/// For the answer to a proposal of this protocol.
+pub fn Dialer.new(protocol: str) -> Dialer { Dialer { protocol: protocol.clone(), greeted: false, agreed: false } }
+
+/// Takes the answer from the front of `input` and returns whether it is complete. What follows it is left
+/// there. An incomplete line, which is at most `MAX_LINE` bytes, stays too, to be passed again with more
+/// behind it. After a failure the dialer must not be used any more.
+pub fn Dialer.receive(mut d: Dialer, mut input: std.bytes.Bytes) -> bool fails { Failure } {
+    let at: u64 = 0
+    while !d.agreed {
+        let .Some(line) = read_line(input.view_of(), mut at)? else { break }
+        if !d.greeted {
+            if !std.bytes.eq(line, HEADER) { fail .Broken }
+            d.greeted = true
+        } else if std.bytes.eq(line, d.protocol) {
+            d.agreed = true
+        } else {
+            fail if std.bytes.eq(line, NOT_AVAILABLE) { Failure.NotAvailable } else { Failure.Broken }
+        }
+    }
+    input.consume(at)
+    d.agreed
+}
+
+/// Answers the side that opened.
+pub struct Listener {
+    priv protocols: Vec<str>
+    /// Whether the other side's header has arrived.
+    priv greeted: bool
+    /// How many proposals were answered with `na`.
+    priv refused: u64
+    priv agreed: Option<u64>
+}
+
+/// Agrees to any of these protocols.
+pub fn Listener.new(protocols: [str]) -> Listener {
+    Listener { protocols: protocols.to_vec(), greeted: false, refused: 0, agreed: .None }
+}
+
+/// Takes proposals from the front of `input` and appends the answers to `out`. Returns the index of the
+/// protocol that both sides agreed on. What follows its proposal is left in `input`. So is an incomplete line,
+/// like in `Dialer.receive`. After a failure the listener must not be used any more.
+pub fn Listener.receive(
+    mut l: Listener, mut input: std.bytes.Bytes, mut out: Vec<u8>,
+) -> Option<u64> fails { Failure } {
+    let at: u64 = 0
+    while l.agreed is .None {
+        let .Some(line) = read_line(input.view_of(), mut at)? else { break }
+        if !l.greeted {
+            if !std.bytes.eq(line, HEADER) { fail .Broken }
+            l.greeted = true
+            push_line(mut out, HEADER)
+            continue
+        }
+        for i in 0..l.protocols.len() {
+            if std.bytes.eq(line, l.protocols[i]) {
+                l.agreed = .Some(i)
+                push_line(mut out, l.protocols[i])
+                break
+            }
+        } else {
+            let is_question = line.starts_with("/") || std.bytes.eq(line, LIST)
+            if !is_question || l.refused == MAX_REFUSED { fail .Broken }
+            l.refused += 1
+            push_line(mut out, NOT_AVAILABLE)
+        }
+    }
+    input.consume(at)
+    l.agreed
+}

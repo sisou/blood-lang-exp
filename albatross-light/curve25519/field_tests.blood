@@ -1,0 +1,97 @@
+namespace albatross_light.curve25519
+
+/// p, 2p and 2^256 with their neighbours, and limbs that carry or borrow all the way through.
+priv const EDGES: [[u64; 4]; 20] = [
+    [0, 0, 0, 0],
+    [1, 0, 0, 0],
+    [19, 0, 0, 0],
+    [37, 0, 0, 0],
+    [38, 0, 0, 0],
+    [0, 0, 0, 0x8000000000000000],
+    [0xffffffffffffffec, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff],
+    [0xffffffffffffffed, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff],
+    [0xffffffffffffffee, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff],
+    [0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff],
+    [0xffffffffffffffd9, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff],
+    [0xffffffffffffffda, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff],
+    [0xffffffffffffffdb, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff],
+    [0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff],
+    [0xffffffffffffffff, 0, 0, 0],
+    [0, 0xffffffffffffffff, 0, 0xffffffffffffffff],
+    [0xffffffffffffffff, 0, 0xffffffffffffffff, 0],
+    [0, 0, 0, 0xffffffffffffffff],
+    [0x243f6a8885a308d3, 0x13198a2e03707344, 0xa4093822299f31d0, 0x082efa98ec4e6c89],
+    [0xb7e151628aed2a6a, 0xbf7158809cf4f3c7, 0x62e7160f38b4da56, 0xa784d9045190cfef],
+]
+priv const PRIME: [u64; 4] = [
+    0xffffffffffffffed,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+    0x7fffffffffffffff,
+]
+
+priv fn slow_reduce(a: [u64; 4]) -> [u64; 4] {
+    let r = a
+    loop {
+        let (less, borrow) = sub_limbs(r, PRIME)
+        if borrow == 1 { return r }
+        r = less
+    }
+}
+
+/// The sum of two values below p.
+priv fn slow_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { slow_reduce(add_limbs(a, b)) }
+
+/// The product of two values below p, one bit at a time.
+priv fn slow_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let r: [u64; 4] = [0; 4]
+    for i in 0..256 {
+        let bit = 255 - i
+        r = slow_add(r, r)
+        if b[bit / 64] >> (bit % 64) & 1 == 1 { r = slow_add(r, a) }
+    }
+    r
+}
+
+test "field arithmetic agrees with a bit by bit reference at the edges" {
+    for i in 0..EDGES.len() {
+        let x = Fe { limbs: EDGES[i] }
+        let a = slow_reduce(EDGES[i])
+        assert fe_canonical(x) == a
+        assert fe_canonical(fe_sq(x)) == slow_mul(a, a)
+        for j in 0..EDGES.len() {
+            let y = Fe { limbs: EDGES[j] }
+            let b = slow_reduce(EDGES[j])
+            assert fe_canonical(fe_add(x, y)) == slow_add(a, b)
+            assert slow_add(fe_canonical(fe_sub(x, y)), b) == a
+            assert fe_canonical(fe_mul(x, y)) == slow_mul(a, b)
+            assert fe_eq(x, y) == (a == b)
+        }
+    }
+}
+
+test "inversion undoes multiplication and sends 0 to 0" {
+    for i in 0..EDGES.len() {
+        let x = Fe { limbs: EDGES[i] }
+        let product = fe_mul(x, fe_invert(x))
+        assert fe_eq(product, if fe_is_zero(x) { FE_ZERO } else { FE_ONE })
+    }
+}
+
+test "square roots of ratios follow curve25519-dalek" {
+    let two = fe_add(FE_ONE, FE_ONE)
+    let four = fe_add(two, two)
+    // 0/0, 1/0, 2/1, 4/1 and 1/4, as in the crate's own test.
+    let (square, root) = fe_sqrt_ratio(FE_ZERO, FE_ZERO)
+    assert square && fe_is_zero(root)
+    let (square, root) = fe_sqrt_ratio(FE_ONE, FE_ZERO)
+    assert !square && fe_is_zero(root)
+    let (square, root) = fe_sqrt_ratio(two, FE_ONE)
+    assert !square && !fe_is_odd(root) && fe_eq(fe_sq(root), fe_mul(two, SQRT_M1))
+    let (square, root) = fe_sqrt_ratio(four, FE_ONE)
+    assert square && !fe_is_odd(root) && fe_eq(fe_sq(root), four)
+    let (square, root) = fe_sqrt_ratio(FE_ONE, four)
+    assert square && !fe_is_odd(root) && fe_eq(fe_mul(fe_sq(root), four), FE_ONE)
+}
+
+test "the square root of -1 is one" { assert fe_eq(fe_sq(SQRT_M1), fe_neg(FE_ONE)) && !fe_is_odd(SQRT_M1) }

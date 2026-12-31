@@ -1,0 +1,146 @@
+namespace albatross_light.bls.mnt6
+
+/// An element of the prime field, stored as `x * 2^768` modulo `MODULUS`.
+///
+/// It is always fully reduced, so equal elements have equal limbs.
+@derive(Copy, Eq)
+pub struct Fq { priv limbs: [u64; 12] }
+
+/// `2^1536` modulo `MODULUS`: multiplying by it converts to the stored form.
+priv const TO_STORED: [u64; 12] = [
+    0x3f9c69c7b7f4c8d1, 0x70a50fa9ee48d127, 0xcdbe6702009569cb, 0x6bd8c6c6c49edc38,
+    0x7955876cc35ee94e, 0xc7285529be54a3f4, 0xded52121ecec77cf, 0x99be80f2ee12ee8e,
+    0xc8a0ff01493bdcef, 0xacc27988f3d9a316, 0xd9e817a8fb44b3c9, 0x000005b58037e0e4,
+]
+
+/// `(MODULUS - 1) / 2^30` is odd. This is what remains of it after a further halving.
+priv const HALF_TRACE: [u64; 12] = [
+    0x1f42749fb20eedc4, 0x7e00af2e9d41322e, 0x69327549ad870378, 0x52424c6d73bff2ec,
+    0x90b353367dd79528, 0x42b5ef3b64d8b851, 0xd141db1b33a249b3, 0xd92fb0e60ffb724b,
+    0xb71f5fdabd6fd1f2, 0xddc59b5b6ff32ea0, 0x5b25882220452045, 0x000000000003898c,
+]
+
+/// `17^((MODULUS - 1) / 2^30)`, an element of order `2^30`. 17 is the field's generator upstream.
+priv const ROOT_OF_UNITY: Fq = Fq.from_limbs([
+    0xef0f1050acbb759b, 0x14fbaaff15a8687f, 0xcb7d1fcfd6ee3809, 0xd55c78900b33b672,
+    0x57a63011058f69e5, 0xcb05d1f14365bd59, 0xa02f96c6f7c526a7, 0x6174179a60b63269,
+    0x3bac2d980f26d659, 0x2798a4a5f6ef7022, 0xe95f302b7aa50fe1, 0x00003ab21ec4c2f1,
+])
+
+/// `MODULUS - 2`: raising to it inverts, by Fermat's little theorem.
+priv const MODULUS_MINUS_TWO: [u64; 12] = [
+    0xd90776e23fffffff, 0x4ea099170fa13a4f, 0xd6c381bc3f005797, 0xb9dff97634993aa4,
+    0x3eebca9429212636, 0xb26c5c28c859a99b, 0x99d124d9a15af79d, 0x07fdb925e8a0ed8d,
+    0x5eb7e8f96c97d873, 0xb7f997505b8fafed, 0x10229022eee2cdad, 0x0001c4c62d92c411,
+]
+
+/// `a k`, for a result below 2^768.
+@inline(always)
+priv fn scale(a: [u64; 12], k: u64) -> [u64; 12] {
+    let t: [u64; 24] = [0; 24]
+    let _ = add_row(mut t, 0, a, k)
+    let r: [u64; 12] = [0; 12]
+    for i in 0..12 { r[i] = t[i] }
+    r
+}
+
+/// The element that an integer below `2^15 * MODULUS` stands for.
+///
+/// The quotient is estimated from the top limbs and is at most one too small.
+@inline
+priv fn fold(a: [u64; 12]) -> Fq {
+    let (r, _) = difference(a, scale(MODULUS, a[11] / (MODULUS[11] + 1)))
+    Fq { limbs: subtract_modulus(r) }
+}
+
+/// The element with this value, given as any integer below 2^768.
+pub fn Fq.from_limbs(value: [u64; 12]) -> Fq { Fq { limbs: reduce(multiply(value, TO_STORED)) } }
+
+/// The element with this value, given as little-endian bytes, at most 96. There is none for an
+/// integer of `MODULUS` or more.
+pub fn Fq.from_bytes(bytes: [u8]) -> Option<Fq> {
+    let value = limbs_of(bytes)
+    let (_, below) = difference(value, MODULUS)
+    if below { .Some(Fq.from_limbs(value)) } else { .None }
+}
+
+/// The value as an integer below `MODULUS`.
+priv fn value_of(a: Fq) -> [u64; 12] {
+    let wide: [u64; 24] = [0; 24]
+    for i in 0..12 { wide[i] = a.limbs[i] }
+    reduce(wide)
+}
+
+/// `r` with `a r^2 = 1`, or none if `a` is zero or not a square. The root itself is `a r`.
+///
+/// This is the Tonelli-Shanks loop of `ark-ff/src/fields/sqrt.rs`.
+priv fn inverse_sqrt(a: Fq) -> Option<Fq> {
+    if a.is_zero() { return .None }
+    let one = Field.one<Fq>()
+    let r = pow(a, HALF_TRACE)
+    // Invariant: b = a r^2, and the order of b divides 2^(v - 1) if a is a square.
+    let b = a.mul(r.sqr())
+    let z = ROOT_OF_UNITY
+    let v: u64 = 30
+    while b != one {
+        let k: u64 = 0
+        let power = b
+        while power != one {
+            power = power.sqr()
+            k += 1
+        }
+        if k >= v { return .None }
+        let w = z
+        for _ in 1..v - k { w = w.sqr() }
+        z = w.sqr()
+        b = b.mul(z)
+        r = r.mul(w)
+        v = k
+    }
+    .Some(r)
+}
+
+impl Field for Fq {
+    fn zero() -> Fq { Fq { limbs: [0; 12] } }
+    fn one() -> Fq { ONE }
+    fn is_zero(a: Fq) -> bool { a.limbs == [0; 12] }
+
+    @inline
+    fn add(a: Fq, b: Fq) -> Fq { Fq { limbs: subtract_modulus(sum(a.limbs, b.limbs)) } }
+
+    @inline
+    fn sub(a: Fq, b: Fq) -> Fq {
+        let (d, below) = difference(a.limbs, b.limbs)
+        Fq { limbs: if below { sum(d, MODULUS) } else { d } }
+    }
+
+    fn neg(a: Fq) -> Fq { Field.zero<Fq>().sub(a) }
+    fn mul(a: Fq, b: Fq) -> Fq { Fq { limbs: reduce(multiply(a.limbs, b.limbs)) } }
+    fn sqr(a: Fq) -> Fq { Fq { limbs: reduce(square(a.limbs)) } }
+    fn mul_sub_mul(a: Fq, b: Fq, c: Fq, d: Fq) -> Fq {
+        let r = product(a.limbs, b.limbs)
+        add_product(mut r, product(c.neg().limbs, d.limbs))
+        Fq { limbs: reduce(r.limbs) }
+    }
+    fn inverse(a: Fq) -> Fq { pow(a, MODULUS_MINUS_TWO) }
+    fn sqrt(a: Fq) -> Option<Fq> {
+        if a.is_zero() { return .Some(a) }
+        let .Some(r) = inverse_sqrt(a) else { return .None }
+        .Some(a.mul(r))
+    }
+    /// Elements compare as integers.
+    fn is_larger_root(a: Fq) -> bool {
+        let v = value_of(a)
+        let (_, below) = difference(sum(v, v), MODULUS)
+        !below
+    }
+    fn curve_b() -> Fq { G1_B }
+    fn slope(xx: Fq, zzzz: Fq) -> Fq { fold(sum(scale(xx.limbs, 3), scale(zzzz.limbs, G1_A))) }
+}
+
+/// `2^768` modulo `MODULUS`: the stored form of one.
+priv const ONE: Fq = Fq { limbs: [
+    0xb99680147fff6f42, 0x4eb16817b589cea8, 0xa1ebd2d90c79e179, 0x0f725caec549c0da,
+    0xab0c4ee6d3e6dad4, 0x9fbca908de0ccb62, 0x320c3bb713338498, 0x598b4302d2f00a62,
+    0x4074c9cbfd8ca621, 0x0fa47edb3865e88c, 0x95455fb31ff9a195, 0x00007b479ec8e242,
+] }

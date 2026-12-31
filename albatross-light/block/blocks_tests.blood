@@ -1,0 +1,66 @@
+namespace albatross_light.block
+
+test "blocks decode and hash like upstream" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("blocks.json")?
+        let blocks = std.json.Cursor.new(raw).field("blocks")?
+        let count: u64 = 0
+        while blocks.next_elem()? is .Some(c) {
+            check_description(Block.decode(bytes_of(c, "bytes")?)?, c)?
+            count += 1
+        }
+        assert count == 18
+    }
+}
+
+/// What the oracle checked the mutated blocks with.
+priv const MUTATED_MAX_TIMESTAMP: u64 = 1_800_000_000_000
+
+test "mutated blocks decode and verify like upstream" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("blocks.json")?
+        let cases = std.json.Cursor.new(raw).field("mutated")?
+        let good: u64 = 0
+        let bad: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let bytes = bytes_of(c, "bytes")?
+            let decoded = try Block.decode_prefix(bytes)
+            if !c.field("ok")?.as_bool()? {
+                assert decoded.is_err()
+                assert (try Block.decode(bytes)).is_err()
+                bad += 1
+                continue
+            }
+            let (b, used) = decoded?
+            assert c.field("used")?.as_u64()? == used
+            assert (try Block.decode(bytes)).is_ok() == (used == bytes.len())
+            assert holds(c, "hash", b.hash().bytes)?
+            let again = b.encode()
+            assert holds(c, "again", std.crypto.blake2s_256(again))?
+            assert c.field("canonical")?.as_bool()? == (again[..] == bytes[..used])
+            let result = try b.verify(.UnitAlbatross, Policy.unit(), MUTATED_MAX_TIMESTAMP)
+            assert c.field("verify")?.as_str()? == outcome(result)
+            good += 1
+        }
+        assert (good, bad) == (674, 196)
+    }
+}
+
+test "intrinsic checks fail like upstream" {
+    provide { std.sys.SystemFs } {
+        let raw = albatross_light.testkit.load("blocks.json")?
+        let doc = std.json.Cursor.new(raw)
+        let blocks: Vec<Block> = []
+        let listed = doc.field("blocks")?
+        while listed.next_elem()? is .Some(c) { blocks.push(Block.decode(bytes_of(c, "bytes")?)?) }
+        let cases = doc.field("verify")?
+        let count: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let b = blocks[c.field("block")?.as_u64()?]
+            let result = try b.verify(.UnitAlbatross, Policy.unit(), c.field("max_timestamp")?.as_u64()?)
+            assert c.field("result")?.as_str()? == outcome(result)
+            count += 1
+        }
+        assert count == 54
+    }
+}
