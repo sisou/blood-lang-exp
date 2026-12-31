@@ -32,7 +32,7 @@ Not ported:
 
 ## Try it
 
-Install [Blood](https://blood-lang.org) 0.0.26, then:
+Install [Blood](https://blood-lang.org) 0.0.27, then:
 
 ```sh
 ./build.sh                                      # makes ./albatross-light
