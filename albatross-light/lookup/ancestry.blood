@@ -11,19 +11,20 @@ namespace albatross_light.lookup
 /// The ways to so many blocks are asked for at once. With more, the answer could get too long.
 priv const MAX_TARGETS: u64 = 4
 
-/// Which election blocks are known to be in the chain.
+/// Which election blocks are known to be in the chain. All questions of a desk share this, so the way to a block is
+/// asked for once and not for each question. It's only hashes, and what they lead to doesn't change.
 priv struct Ancestry {
     /// The number of the last election head.
     head: u32
     /// What it and those before it have led to.
     links: albatross_light.history.Links
-    searches: Vec<Search>
 }
 
-/// An open request for links to the blocks with these numbers, with which one peer has proven something.
+/// An open request for links to the blocks with these numbers, with which one peer has proven something. Each belongs
+/// to the question whose proofs need it.
 priv struct Search { giver: u64, errand: u64, numbers: Vec<u32> }
 
-priv fn new_ancestry() -> Ancestry { Ancestry { head: 0, links: albatross_light.history.Links.new(), searches: [] } }
+priv fn new_ancestry() -> Ancestry { Ancestry { head: 0, links: albatross_light.history.Links.new() } }
 
 /// What the block of a proof is worth.
 @derive(Copy, Eq, Show)
@@ -59,16 +60,16 @@ priv fn worth_of(a: Ancestry, chain: albatross_light.chain.Blockchain, e: Eviden
 
 /// Adds the links that have come: those that were asked for, and those in the blocks that came with proofs.
 priv fn learn_links(
-    mut a: Ancestry, mut c: Courier, chain: albatross_light.chain.Blockchain, mut inquiries: Vec<Inquiry>,
+    mut searches: Vec<Search>, mut c: Courier, chain: albatross_light.chain.Blockchain, mut inquiries: Vec<Inquiry>,
 ) {
     let election = chain.election_head()
-    if a.head != election.header().block_number {
-        a.head = election.header().block_number
-        a.links.trust(election)
+    if c.ancestry.head != election.header().block_number {
+        c.ancestry.head = election.header().block_number
+        c.ancestry.links.trust(election)
     }
-    add_held(mut a, inquiries)
-    for s in move std.mem.take(mut a.searches) {
-        if read_links(mut a, mut c, s, mut inquiries) { finish(mut c, s.errand) } else { a.searches.push(s) }
+    add_held(mut c.ancestry, inquiries)
+    for s in move std.mem.take(mut searches) {
+        if read_links(mut c, s, mut inquiries) { finish(mut c, s.errand) } else { searches.push(s) }
     }
 }
 
@@ -91,20 +92,20 @@ priv fn add_held(mut a: Ancestry, inquiries: Vec<Inquiry>) {
 
 /// Reads the answers to a request for links, and says whether it is done. If there is an error, somebody has to be
 /// asked again.
-priv fn read_links(mut a: Ancestry, mut c: Courier, s: Search, mut inquiries: Vec<Inquiry>) -> bool {
+priv fn read_links(mut c: Courier, s: Search, mut inquiries: Vec<Inquiry>) -> bool {
     let is_done = false
     for answer in take_answers(mut c, s.errand) {
         let .Elections(blocks) = answer.response else {
             blame(mut c, s.errand, answer.peer)
             continue
         }
-        for block in blocks { let _ = a.links.add(block) }
-        add_held(mut a, inquiries)
+        for block in blocks { let _ = c.ancestry.links.add(block) }
+        add_held(mut c.ancestry, inquiries)
         let has_missed = false
         for q in mut inquiries {
             for e in mut q.held {
                 if e.peer != s.giver || !s.numbers.contains(e.block.block_number()) { continue }
-                if a.links.contains(e.block.hash()) { continue }
+                if c.ancestry.links.contains(e.block.hash()) { continue }
                 e.missed_by.push(answer.peer)
                 has_missed = true
             }
@@ -119,35 +120,37 @@ priv fn links_order(head: u32, move blocks: Vec<u32>) -> Order {
     Order { what: .Elections { head, blocks }, services: albatross_light.messages.FULL_BLOCKS }
 }
 
-priv fn end_links(mut a: Ancestry, mut c: Courier) {
-    for s in move std.mem.take(mut a.searches) { finish(mut c, s.errand) }
+priv fn end_links(mut searches: Vec<Search>, mut c: Courier) {
+    for s in move std.mem.take(mut searches) { finish(mut c, s.errand) }
 }
 
 /// Asks for links to the blocks of the answers that wait for them.
 priv fn link_up(
-    mut a: Ancestry, mut c: Courier, chain: albatross_light.chain.Blockchain, inquiries: Vec<Inquiry>,
+    mut searches: Vec<Search>, mut c: Courier, chain: albatross_light.chain.Blockchain, inquiries: Vec<Inquiry>,
 ) {
     // Whose proofs need links to which blocks, and who has been asked in vain.
     let needs: Vec<(u64, u32, Vec<u64>)> = []
     for q in inquiries {
         for e in q.held {
-            if worth_of(a, chain, e) is .Unlinked { needs.push((e.peer, e.block.block_number(), e.missed_by.clone())) }
+            if worth_of(c.ancestry, chain, e) is .Unlinked {
+                needs.push((e.peer, e.block.block_number(), e.missed_by.clone()))
+            }
         }
     }
-    for s in move std.mem.take(mut a.searches) {
+    for s in move std.mem.take(mut searches) {
         let is_needed = needs.any { n => n.0 == s.giver && s.numbers.contains(n.1) }
-        if is_needed && !is_orphaned(c, s.errand) { a.searches.push(s) } else { finish(mut c, s.errand) }
+        if is_needed && !is_orphaned(c, s.errand) { searches.push(s) } else { finish(mut c, s.errand) }
     }
     for (giver, _, missed_by) in needs {
-        if a.searches.any({ s => s.giver == giver }) { continue }
+        if searches.any({ s => s.giver == giver }) { continue }
         let numbers: Vec<u32> = []
         for (other, number, _) in needs {
             if other != giver || numbers.contains(number) { continue }
             if numbers.len() < MAX_TARGETS { numbers.push(number) }
         }
-        let order = links_order(a.head, numbers.clone())
+        let order = links_order(c.ancestry.head, numbers.clone())
         if c.peers.any({ p => p.id == giver && is_fit(p, order) }) { order.only = [giver] }
         else { order.avoid = missed_by.clone() }
-        a.searches.push(Search { giver, errand: give(mut c, order), numbers })
+        searches.push(Search { giver, errand: give(mut c, order), numbers })
     }
 }

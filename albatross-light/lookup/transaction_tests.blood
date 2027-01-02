@@ -1027,12 +1027,45 @@ test "links are followed to the end if the epoch ends in the meantime" {
         assert s.chain.election_head().header().block_number == 1224 && s.asked.len() == 1
         answer_truly(mut s, past, 2)?
         assert told_transaction(mut s)? == shown(entry, true)
-        // The next question begins with the new one.
-        let older = old_entry(past, 330)?
+        // The next question that needs links begins with the new one.
+        let older = old_entry(past, 720)?
         let _ = ask_for(mut s, older.hash())
         answer_truly(mut s, past, 1)?
-        assert asked_of(s, 2)?.what == .Elections { head: 1224, blocks: [456] }
+        assert asked_of(s, 2)?.what == .Elections { head: 1224, blocks: [840] }
         answer_truly(mut s, past, 2)?
         assert told_transaction(mut s)? == shown(older, true)
+    }
+}
+
+test "the way to an old election block is asked for once, for all questions" {
+    provide { std.sys.SystemFs } {
+        let (s, past) = old_scene(1167)?
+        let _ = join(mut s, albatross_light.messages.TRANSACTION_INDEX)
+        let _ = join(mut s, albatross_light.messages.FULL_BLOCKS)
+        let entry = old_entry(past, 269)?
+        let _ = ask_for(mut s, entry.hash())
+        answer_truly(mut s, past, 1)?
+        assert asked_of(s, 2)?.what == .Elections { head: 1096, blocks: [328] }
+        answer_truly(mut s, past, 2)?
+        assert told_transaction(mut s)? == shown(entry, true)
+        s.log.clear()
+        // The same epoch, and one that the way to it led through: a proof is enough now, also if the first question is
+        // over.
+        for number in [273u32, 330] {
+            let entry = old_entry(past, number)?
+            let question = ask_for(mut s, entry.hash())
+            answer_truly(mut s, past, 1)?
+            assert told_transaction(mut s)? == shown(entry, true) && s.ended.contains(question) && s.asked.is_empty()
+            expect_log(mut s, ["ask 1: 1 proofs", "tell $question: transaction in $number, final"])
+        }
+        // An epoch beside that way isn't known yet.
+        let entry = old_entry(past, 720)?
+        let _ = ask_for(mut s, entry.hash())
+        answer_truly(mut s, past, 1)?
+        assert take_findings(mut s).is_empty()
+        assert asked_of(s, 2)?.what == .Elections { head: 1096, blocks: [840] }
+        // A node can't add a block that no known one names: its own election block in place of ours leads nowhere.
+        reply(mut s, 2, .Elections(fakes_of(past, [840])?))?
+        assert take_findings(mut s).is_empty() && !s.desk.courier.ancestry.links.contains(fakes_of(past, [840])?[0].hash())
     }
 }

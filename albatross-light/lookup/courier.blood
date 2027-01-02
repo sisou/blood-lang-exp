@@ -81,6 +81,8 @@ priv struct Courier {
     macro_number: u32
     /// When the last macro block came or the last blocks were replaced.
     turned_at: Option<u64>
+    /// What the questions so far have learned of the election blocks before ours.
+    ancestry: Ancestry
     /// When to look at all questions again if nothing happens. Each look finds that out anew.
     alarm: Option<u64>
     last_errand: u64
@@ -94,8 +96,8 @@ priv struct Courier {
 priv fn new_courier() -> Courier {
     Courier {
         peers: [], errands: [], publications: [], question: 0, now: 0, had_peers: false, awake: 0, head: .None
-        macro_number: 0, turned_at: .None, alarm: .None, last_errand: 0, last_request: FIRST_REQUEST, uses: 0
-        actions: []
+        macro_number: 0, turned_at: .None, ancestry: new_ancestry(), alarm: .None, last_errand: 0
+        last_request: FIRST_REQUEST, uses: 0, actions: []
     }
 }
 

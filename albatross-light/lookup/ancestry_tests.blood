@@ -12,13 +12,13 @@ priv fn inquiry_with(peer: u64, blocks: Vec<albatross_light.block.MacroBlock>) -
 }
 
 /// The open requests for links: whose proofs they are for, for which blocks, and who may or may not be asked.
-priv fn searches_of(a: Ancestry, c: Courier) -> Vec<(u64, Vec<u32>, Vec<u64>, Vec<u64>)> {
+priv fn searches_of(a: Vec<Search>, c: Courier) -> Vec<(u64, Vec<u32>, Vec<u64>, Vec<u64>)> {
     let all: Vec<(u64, Vec<u32>, Vec<u64>, Vec<u64>)> = []
-    for s in a.searches {
+    for s in a {
         let .Some(i) = errand_at(c, s.errand) else { continue }
         let order = c.errands[i].order
         let .Elections { head, blocks } = order.what else { continue }
-        assert head == a.head && blocks == s.numbers
+        assert head == c.ancestry.head && blocks == s.numbers
         all.push((s.giver, blocks.clone(), order.only.clone(), order.avoid.clone()))
     }
     all
@@ -31,15 +31,16 @@ priv fn fakes_of(past: Past, numbers: Vec<u32>) -> Vec<albatross_light.block.Mac
 }
 
 /// Has a peer answer the search at this place.
-priv fn answer_search(a: Ancestry, mut c: Courier, i: u64, peer: u64, move response: albatross_light.messages.Response)
-{
-    if errand_at(c, a.searches[i].errand) is .Some(e) { c.errands[e].answers.push(Answer { peer, response }) }
+priv fn answer_search(
+    a: Vec<Search>, mut c: Courier, i: u64, peer: u64, move response: albatross_light.messages.Response,
+) {
+    if errand_at(c, a[i].errand) is .Some(e) { c.errands[e].answers.push(Answer { peer, response }) }
 }
 
 test "each node is asked for the links to its own proofs, to four blocks at a time, and to each only once" {
     provide { std.sys.SystemFs } {
         let (s, past) = old_scene(1167)?
-        let a = new_ancestry()
+        let a: Vec<Search> = []
         let c = s.desk.courier
         enter(mut c, 1, INDEX)
         enter(mut c, 2, INDEX)
@@ -57,14 +58,14 @@ test "each node is asked for the links to its own proofs, to four blocks at a ti
         link_up(mut a, mut c, s.chain, open[1..].to_vec())
         assert searches_of(a, c) == [(2, [328, 712], [2], [])] && c.errands.len() == 1
         end_links(mut a, mut c)
-        assert a.searches.is_empty() && c.errands.is_empty()
+        assert a.is_empty() && c.errands.is_empty()
     }
 }
 
 test "only the node that has proven something with a block can show that there is no way to it" {
     provide { std.sys.SystemFs } {
         let (s, past) = old_scene(1167)?
-        let a = new_ancestry()
+        let a: Vec<Search> = []
         let c = s.desk.courier
         let index = albatross_light.messages.TRANSACTION_INDEX
         // Node 1 has no old blocks, so others are asked for the links.
@@ -76,11 +77,11 @@ test "only the node that has proven something with a block can show that there i
             link_up(mut a, mut c, s.chain, open)
             let expected: (u64, Vec<u32>, Vec<u64>, Vec<u64>) = (1, [840, 584], [], missed_by.clone())
             assert searches_of(a, c) == [expected]
-            assert open[0].held.all({ e => worth_of(a, s.chain, e) == .Unlinked })
+            assert open[0].held.all({ e => worth_of(c.ancestry, s.chain, e) == .Unlinked })
             // They have no other blocks than we.
             answer_search(a, mut c, 0, 2 + missed_by.len(), .Elections([]))
             learn_links(mut a, mut c, s.chain, mut open)
-            assert a.searches.is_empty() && c.errands.is_empty()
+            assert a.is_empty() && c.errands.is_empty()
         }
         // If the node itself doesn't know a way, it has another chain. The other proofs don't suffer from that.
         let open: Vec<Inquiry> = [inquiry_with(3, fakes_of(past, [840])?), inquiry_with(2, fakes_of(past, [840])?)]
@@ -88,14 +89,14 @@ test "only the node that has proven something with a block can show that there i
         assert searches_of(a, c) == [(3, [840], [3], []), (2, [840], [2], [])]
         answer_search(a, mut c, 0, 3, .Elections([]))
         learn_links(mut a, mut c, s.chain, mut open)
-        assert [worth_of(a, s.chain, q.held[0]) for q in open] == [.Nothing, .Unlinked]
+        assert [worth_of(c.ancestry, s.chain, q.held[0]) for q in open] == [.Nothing, .Unlinked]
     }
 }
 
 test "an error says nothing about a block, so the same node is asked again" {
     provide { std.sys.SystemFs } {
         let (s, past) = old_scene(1167)?
-        let a = new_ancestry()
+        let a: Vec<Search> = []
         let c = s.desk.courier
         enter(mut c, 1, INDEX)
         let real = macro_at(past, 328)?
@@ -106,19 +107,19 @@ test "an error says nothing about a block, so the same node is asked again" {
         for _ in 0..5 {
             answer_search(a, mut c, 0, 1, .Unknown)
             learn_links(mut a, mut c, s.chain, mut open)
-            assert worth_of(a, s.chain, open[0].held[0]) == .Unlinked
+            assert worth_of(c.ancestry, s.chain, open[0].held[0]) == .Unlinked
             assert searches_of(a, c) == [(1, [328], [1], [])]
         }
         answer_search(a, mut c, 0, 1, links_from(past, 1096, [328]))
         learn_links(mut a, mut c, s.chain, mut open)
-        assert worth_of(a, s.chain, open[0].held[0]) == .Final && a.searches.is_empty()
+        assert worth_of(c.ancestry, s.chain, open[0].held[0]) == .Final && a.is_empty()
     }
 }
 
 test "if the node that has given a proof leaves, others are asked for the links to it" {
     provide { std.sys.SystemFs } {
         let (s, past) = old_scene(1167)?
-        let a = new_ancestry()
+        let a: Vec<Search> = []
         let c = s.desk.courier
         enter(mut c, 1, INDEX)
         enter(mut c, 2, INDEX)
@@ -135,19 +136,20 @@ test "if the node that has given a proof leaves, others are asked for the links 
 test "links stay when a new election block comes" {
     provide { std.sys.SystemFs } {
         let (s, past) = old_scene(1167)?
-        let a = new_ancestry()
+        let a: Vec<Search> = []
         let .Macro(known) = macro_at(past, 712)? else { fail std.NotFound {} }
         let open: Vec<Inquiry> = [inquiry_with(1, [known])]
         learn_links(mut a, mut s.desk.courier, s.chain, mut open)
         // 712 names this one, but no later block does.
         let old = macro_at(past, 584)?.hash()
-        assert a.head == 1096 && a.links.contains(old)
+        assert s.desk.courier.ancestry.head == 1096 && s.desk.courier.ancestry.links.contains(old)
         open = []
         jump(mut s, 1224)?
         let (new, before) = (albatross_light.history.Links.of(s.chain.election_head()), macro_at(past, 1096)?.hash())
-        assert !new.contains(old) && new.contains(before) && !a.links.contains(before)
+        assert !new.contains(old) && new.contains(before) && !s.desk.courier.ancestry.links.contains(before)
         learn_links(mut a, mut s.desk.courier, s.chain, mut open)
-        assert a.head == 1224 && a.links.contains(old) && a.links.contains(before)
+        let known = s.desk.courier.ancestry
+        assert known.head == 1224 && known.links.contains(old) && known.links.contains(before)
     }
 }
 
@@ -158,14 +160,14 @@ test "what comes with proofs leads to other blocks, in whatever order it comes" 
         for number in [328u32, 456, 712] {
             if macro_at(past, number)?.as_macro() is .Some(block) { blocks.push(block.to_owned()) }
         }
-        let a = new_ancestry()
+        let a: Vec<Search> = []
         let open: Vec<Inquiry> = [inquiry_with(1, blocks)]
         learn_links(mut a, mut s.desk.courier, s.chain, mut open)
-        for e in open[0].held { assert worth_of(a, s.chain, e) == .Final }
+        for e in open[0].held { assert worth_of(s.desk.courier.ancestry, s.chain, e) == .Final }
         // Without the last one, there is no way to the others.
-        let a = new_ancestry()
+        let (s, _) = old_scene(1167)?
         let open: Vec<Inquiry> = [inquiry_with(1, blocks[..2].to_vec())]
         learn_links(mut a, mut s.desk.courier, s.chain, mut open)
-        for e in open[0].held { assert worth_of(a, s.chain, e) == .Unlinked }
+        for e in open[0].held { assert worth_of(s.desk.courier.ancestry, s.chain, e) == .Unlinked }
     }
 }

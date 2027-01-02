@@ -141,12 +141,13 @@ priv struct Claims {
     /// Each keeps its place for ever.
     all: Vec<Claim>
     inquiries: Vec<Inquiry>
-    ancestry: Ancestry
+    /// The requests for the links that these proofs need.
+    searches: Vec<Search>
     /// How often a claim was proven or a proof was lost.
     changes: u64
 }
 
-priv fn new_claims() -> Claims { Claims { all: [], inquiries: [], ancestry: new_ancestry(), changes: 0 } }
+priv fn new_claims() -> Claims { Claims { all: [], inquiries: [], searches: [], changes: 0 } }
 
 /// `named_by` can be empty. Then everybody is asked who might know.
 priv fn new_claim(
@@ -165,7 +166,7 @@ priv fn look_at_claims(mut cs: Claims, mut c: Courier, chain: albatross_light.ch
     check_proofs(mut cs, chain)
     let open = std.mem.take(mut cs.inquiries)
     for q in mut open { collect(mut cs, mut c, mut q) }
-    learn_links(mut cs.ancestry, mut c, chain, mut open)
+    learn_links(mut cs.searches, mut c, chain, mut open)
     for q in move open {
         if is_still_open(mut cs, mut c, chain, mut q) { cs.inquiries.push(q) } else { close_inquiry(mut cs, mut c, q) }
     }
@@ -315,7 +316,7 @@ priv fn is_still_open(
     q.held.retain { e => is_undecided(c, errand, e.peer) }
     let i: u64 = 0
     while i < q.held.len() {
-        let worth = worth_of(cs.ancestry, chain, q.held[i])
+        let worth = worth_of(c.ancestry, chain, q.held[i])
         if worth is .Later | .Unlinked && is_worth_waiting(q, q.held[i]) {
             if q.target is .None && worth is .Later && takes_hint(mut cs, chain, q, q.held[i]) { return false }
             i += 1
@@ -326,7 +327,7 @@ priv fn is_still_open(
         let counts = worth is .Final | .Open
         // A peer that has other election blocks won't have ours in a moment.
         let number = evidence.block.block_number()
-        let is_elsewhere = number < cs.ancestry.head && chain.policy().is_election_block_at(number)
+        let is_elsewhere = number < c.ancestry.head && chain.policy().is_election_block_at(number)
         if !counts && !is_elsewhere { note_shown(mut cs, q, evidence) }
         if !counts || !settle(mut cs, chain, q, evidence, worth is .Final) {
             refuse_answer(mut cs, mut c, q, peer)
@@ -385,7 +386,7 @@ priv fn close_inquiry(mut cs: Claims, mut c: Courier, q: Inquiry) {
 /// Ends all requests. If the question ends, the desk does the same.
 priv fn end_claims(mut cs: Claims, mut c: Courier) {
     for q in move std.mem.take(mut cs.inquiries) { close_inquiry(mut cs, mut c, q) }
-    end_links(mut cs.ancestry, mut c)
+    end_links(mut cs.searches, mut c)
 }
 
 /// If a node has answered with a block that we don't have, it tells nevertheless where the entry should be. Then the
@@ -611,7 +612,7 @@ priv fn pursue(mut cs: Claims, mut c: Courier, chain: albatross_light.chain.Bloc
     for q in cs.inquiries {
         if q.is_hinted && cs.all[q.about[0]].asked_at is .Some(at) { wake_at(mut c, at.saturating_add(HEDGE)) }
     }
-    link_up(mut cs.ancestry, mut c, chain, cs.inquiries)
+    link_up(mut cs.searches, mut c, chain, cs.inquiries)
 }
 
 /// Adds a claim to a request that is about to be sent.
