@@ -212,6 +212,22 @@ test "only secure addresses are learned, and each only once" {
     assert book.entries.len() == 2 && book.entries.count({ entry => entry.seed }) == 1
 }
 
+test "an address that names its node is the same place for what nodes tell" {
+    let id = albatross_light.noise.PeerId { key: [7; 32] }
+    let named = albatross_light.transport.Address { id: .Some(id), ..seed(0) }
+    // The client is started with what it is given, even with both.
+    let book = Book.new([named.clone(), seed(0), named.clone(), seed(1)], 7)
+    assert [entry.address.clone() for entry in book.entries] == [named.clone(), seed(0), seed(1)]
+    let book = Book.new([named.clone(), seed(1)], 7)
+    // What a node tells doesn't make a second entry for the place, which any node could be at.
+    book.learn(seed(0), ACCOUNTS, 0, 5)
+    book.learn(seed(1), ACCOUNTS, 0, 5)
+    assert [entry.address.clone() for entry in book.entries] == [named.clone(), seed(1)]
+    assert book.entries.all { entry => entry.seed && entry.told_at == 5 }
+    let hosts = picked(mut book, 0, 2)
+    assert hosts.len() == 2
+}
+
 test "a hundred learned addresses are enough" {
     let book = book_of(3, 150)
     assert book.entries.len() == 103 && [n for n in 0u64..150 if has(book, n)] == [n for n in 0u64..100]

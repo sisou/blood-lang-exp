@@ -8,6 +8,8 @@ pub struct Address {
     pub host: str
     pub port: u16
     pub secure: bool
+    /// The node that has to be there, if the address names one. Then no other will do, as for libp2p.
+    pub id: Option<albatross_light.noise.PeerId> = .None
 }
 
 /// The text is not the address of a WebSocket listener.
@@ -15,12 +17,16 @@ pub struct Address {
 pub struct BadAddress { pub text: str }
 
 /// Reads a multiaddress such as `/dns4/seed.example/tcp/443/wss`, `/ip4/127.0.0.1/tcp/8443/ws` or
-/// `/ip6/::1/tcp/8443/tls/ws`. A peer id at the end is skipped; anything else is refused.
+/// `/ip6/::1/tcp/8443/tls/ws`. There can be `/p2p/` and the id of the node at the end; anything else is refused.
 pub fn Address.parse(text: str) -> Address fails { BadAddress } {
     let refusal = BadAddress { text: text.clone() }
     let parts = text.split("/")
     let n = parts.len()
-    if n >= 2 && parts[n - 2] == "p2p" { n -= 2 }
+    let id: Option<albatross_light.noise.PeerId> = .None
+    if n >= 2 && parts[n - 2] == "p2p" {
+        id = .Some(albatross_light.noise.PeerId.parse(parts[n - 1]) ?? fail refusal)
+        n -= 2
+    }
     if n < 6 || parts[0] != "" || parts[3] != "tcp" { fail refusal }
     let port = std.num.parse_u16(parts[4]) catch { _ => fail refusal }
     let secure = if n == 6 && parts[5] == "ws" {
@@ -39,7 +45,7 @@ pub fn Address.parse(text: str) -> Address fails { BadAddress } {
         _ => fail refusal,
     }
     if port == 0 { fail refusal }
-    Address { host, port, secure }
+    Address { host, port, secure, id }
 }
 
 /// The number of a component of a multiaddress in binary.
@@ -71,6 +77,12 @@ pub fn Address.to_bytes(a: Address) -> Vec<u8> {
     out.push(TCP)
     out.push_u16_be(a.port)
     out.push_bytes(if a.secure { WSS } else { WS })
+    if a.id is .Some(id) {
+        let bytes = id.to_bytes()
+        out.push_bytes(P2P)
+        out.push(bytes.len().to_u8())
+        out.push_bytes(bytes)
+    }
     out
 }
 
@@ -103,9 +115,16 @@ pub fn Address.from_bytes(bytes: [u8]) -> Option<Address> {
     let secure = rest.starts_with(WSS) || rest.starts_with(TLS_WS)
     if port == 0 || !secure && !rest.starts_with(WS) { return .None }
     let end = rest[if rest.starts_with(TLS_WS) { 4 } else { 2 }..]
-    // The length of a peer id takes one byte.
-    let is_id = end.len() > 2 && end.starts_with(P2P) && end.len() == 3 + end[2].to_u64()
-    if end.is_empty() || is_id { .Some(Address { host, port, secure }) } else { .None }
+    if end.is_empty() { return .Some(Address { host, port, secure }) }
+    // The length of a peer id takes one byte. Only the key of a node of Nimiq's is one here.
+    if end.len() < 3 || !end.starts_with(P2P) || end.len() != 3 + end[2].to_u64() { return .None }
+    let id = albatross_light.noise.PeerId.from_bytes(end[3..])?
+    .Some(Address { host, port, secure, id: .Some(id) })
+}
+
+/// Whether both lead to the same host and port in the same way, whichever node they name.
+pub fn Address.same_place(a: Address, b: Address) -> bool {
+    a.host == b.host && a.port == b.port && a.secure == b.secure
 }
 
 /// Host and port, as people write them.

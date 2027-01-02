@@ -127,8 +127,11 @@ pub struct Peer {
 
 /// The connection on a WebSocket that was just opened.
 pub fn Peer.open(setup: Setup, now: u64) -> Peer {
+    let channel = albatross_light.noise.Channel.open(setup.identity, setup.static_secret, setup.ephemeral_secret)
+    // An address can say which node is to be there.
+    if setup.address.id is .Some(id) { channel.expect(id) }
     Peer {
-        channel: albatross_light.noise.Channel.open(setup.identity, setup.static_secret, setup.ephemeral_secret)
+        channel
         plain: std.bytes.Bytes.new()
         session: albatross_light.yamux.Session.new(MAX_INBOUND)
         inbound: []

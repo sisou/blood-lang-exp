@@ -140,6 +140,22 @@ test "addresses that aren't understood are left out" {
     assert contacts[0].addresses == [sound]
 }
 
+test "an address that names another node than the contact is left out" {
+    let we = albatross_light.noise.Identity.from_seed([0x11; 32])
+    let plain = address("/dns4/a.example/tcp/443/wss")
+    let own = address("/dns4/b.example/tcp/443/wss/p2p/${we.id()}")
+    let other = address("/dns4/c.example/tcp/443/wss/p2p/${node().id()}")
+    assert own.id == .Some(we.id()) && other.id == .Some(node().id())
+    // The hash of a key of another kind, which libp2p takes as an id.
+    let hashed = address("/dns4/d.example/tcp/443/wss").to_bytes()
+    hashed.push_bytes(unhex("a503 22 1220 ${"ab".repeat(32)}")?)
+    let addresses: Vec<Vec<u8>> = [plain.to_bytes(), own.to_bytes(), other.to_bytes(), hashed]
+    let contacts = outcome(halfway(), acknowledgement([signed_contact(we, addresses, REST)]))?
+    assert contacts.len() == 1
+    // The one that names the node itself is the place, and no more.
+    assert contacts[0].addresses == [plain, address("/dns4/b.example/tcp/443/wss")]
+}
+
 test "a contact can name a validator" {
     let we = albatross_light.noise.Identity.from_seed([0x11; 32])
     // The latest time that there can be.

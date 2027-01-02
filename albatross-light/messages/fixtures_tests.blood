@@ -230,14 +230,18 @@ priv fn described_contacts() -> Vec<(Vec<u8>, Option<Contact>)>
     let cases = std.json.Cursor.new(raw).field("contacts")?
     let out: Vec<(Vec<u8>, Option<Contact>)> = []
     while cases.next_elem()? is .Some(c) {
-        // Those that aren't addresses of WebSockets are left out.
-        let addresses: Vec<albatross_light.transport.Address> = []
-        for text in c.field("addresses")?.decode<Vec<str>>()? {
-            if (try albatross_light.transport.Address.parse(text)) is .Ok(address) { addresses.push(address) }
-        }
         let seed = albatross_light.testkit.unhex_32(text_of(c, "seed")?)?
         let id = albatross_light.noise.Identity.from_seed(seed).id()
         assert "$id" == text_of(c, "peer_id")?
+        // Those that aren't addresses of WebSockets are left out. One names the node itself, which isn't kept.
+        let addresses: Vec<albatross_light.transport.Address> = []
+        for text in c.field("addresses")?.decode<Vec<str>>()? {
+            if (try albatross_light.transport.Address.parse(text)) is .Ok(address) {
+                assert address.id is .None || address.id == .Some(id)
+                address.id = .None
+                addresses.push(address)
+            }
+        }
         let contact = Contact {
             id
             addresses

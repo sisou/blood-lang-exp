@@ -127,6 +127,27 @@ test "the client has another name on each connection" {
     }
 }
 
+test "an address that names a node leads to that node or to none" {
+    provide { std.sys.SystemFs, albatross_light.testkit.Network } {
+        albatross_light.testkit.found_network(456, 457, 457, 2)?
+        let first: Vec<albatross_light.block.Block> = []
+        albatross_light.testkit.Town.change { mut w => first.push(w.blocks[0].clone()) }
+        let .Some(genesis) = first[0].as_macro() else { fail std.NotFound {} }
+        let chain = albatross_light.chain.Blockchain.with_genesis(
+            genesis.header().network, albatross_light.block.Policy.unit(), genesis.to_owned()) ?? fail std.NotFound {}
+        // The first address names the node that is there, the second one names another.
+        let id = albatross_light.testkit.identity(1).id()
+        let nodes = [albatross_light.transport.Address { id: .Some(id), ..local(n) } for n in 1..3u8]
+        let c = Client.open(chain, .None, nodes, tls.TrustStore.new())?
+        defer c.close()
+        let told = run(mut c, 30 * SECOND)?
+        assert told.len() == 3 && told.contains("connected to 9001, 1 ready") && told.contains("head 457")
+        assert told.contains("no 9002: Unfit: Channel: ChannelError.WrongPeer")
+        // The other node isn't even told who dialed it.
+        assert look_at(1).guests.len() == 1 && look_at(2).guests.is_empty() && look_at(2).calls >= 1
+    }
+}
+
 test "one connection to a node is enough" {
     provide { std.sys.SystemFs, albatross_light.testkit.Network } {
         albatross_light.testkit.found_network(456, 457, 457, 2)?

@@ -17,6 +17,8 @@ pub enum ChannelError {
     BadIdentity
     /// It has our own identity: we dialed ourselves.
     OwnPeer
+    /// It isn't the node that was to be reached.
+    WrongPeer
     /// A frame after the handshake was forged or damaged, or isn't the next one. Also if there were so many
     /// that a key is used up.
     BadFrame
@@ -52,6 +54,8 @@ pub struct Channel {
     priv phase: Phase
     priv own: PeerId
     priv remote: Option<PeerId>
+    /// The node that is to be reached, if only one will do.
+    priv expected: Option<PeerId>
     /// Reads the node's answer to the latest proposal.
     priv dialer: albatross_light.multistream.Dialer
     /// The handshake, as long as it lasts: none or one. The secrets are in a `Vec` so that moving the channel
@@ -78,6 +82,7 @@ pub fn Channel.open(identity: Identity, static_secret: [u8; 32], ephemeral_secre
         phase: .Noise
         own: identity.id()
         remote: .None
+        expected: .None
         dialer: albatross_light.multistream.Dialer.new(NOISE)
         handshake: [handshake]
         ciphers: []
@@ -156,11 +161,16 @@ priv fn Channel.read_frame(mut c: Channel, frame: [u8], mut plain: std.bytes.Byt
     }
 }
 
-/// Reads the node's message of the handshake and answers it, unless we dialed ourselves. The answer tells the
-/// node who we are.
+/// From now on the handshake only succeeds with this node, as for libp2p if the address that it dials names one. To
+/// be called before the node's message of the handshake has come.
+pub fn Channel.expect(mut c: Channel, id: PeerId) { c.expected = .Some(id) }
+
+/// Reads the node's message of the handshake and answers it, unless we dialed ourselves or another node than the one
+/// that was to be reached. The answer tells the node who we are.
 priv fn Channel.end_handshake(mut c: Channel, message: [u8]) fails { ChannelError } {
     let id = c.handshake[0].read_answer(message)?
     if id == c.own { fail .OwnPeer }
+    if c.expected is .Some(expected) && expected != id { fail .WrongPeer }
     let (sending, receiving) = c.handshake[0].finish(mut c.output)?
     c.ciphers = [sending, receiving]
     c.handshake[0].wipe()

@@ -42,6 +42,30 @@ pub fn PeerId.to_bytes(id: PeerId) -> Vec<u8> {
     out
 }
 
+/// Reads the 38 bytes. Keys of other kinds have other bytes, and are no nodes of Nimiq's.
+pub fn PeerId.from_bytes(bytes: [u8]) -> Option<PeerId> {
+    if bytes.len() != ID_LEN || !bytes.starts_with(ID_PREFIX) { return .None }
+    read_public_key(bytes[2..])
+}
+
+/// Reads the text form.
+pub fn PeerId.parse(text: str) -> Option<PeerId> {
+    if text.len() != TEXT_LEN { return .None }
+    let number = Vec.filled<u8>(ID_LEN, 0)
+    for i in 0..TEXT_LEN {
+        // Multiplies the number by 58 and adds the digit.
+        let carry: u32 = std.bytes.find_byte(DIGITS, 0, 58, text.byte(i)).to_u32()
+        if carry == 58 { return .None }
+        for k in 0..ID_LEN {
+            let byte = number[ID_LEN - 1 - k].to_u32() * 58 + carry
+            number[ID_LEN - 1 - k] = (byte & 0xff).to_u8()
+            carry = byte >> 8
+        }
+        if carry != 0 { return .None }
+    }
+    PeerId.from_bytes(number)
+}
+
 /// The usual text form, Base58 of the bytes: 52 characters that start with `12D3KooW`.
 pub fn PeerId.to_text(id: PeerId) -> str {
     let number = id.to_bytes()

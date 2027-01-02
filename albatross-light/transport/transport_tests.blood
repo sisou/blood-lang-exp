@@ -224,7 +224,7 @@ test "no more than sixteen addresses of a host are tried" {
         let dead = ["127.0.1.$n" for n in 1u64..=16]
         let addresses: Vec<str> = ["127.0.0.1"]
         addresses.append_cloned(dead)
-        std.sys.DnsTable.set("crowd.example", addresses.clone())
+        std.sys.DnsTable.set("crowd.example", addresses)
         let id = t.dial(Address { host: "crowd.example", port: 9000, secure: false })
         assert run(mut t, 1)? == [.Closed { id, why: .Unreachable { kind: .Other { code: std.os.ECONNREFUSED } } }]
         assert (try s.accept()).is_err()

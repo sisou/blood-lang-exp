@@ -108,6 +108,11 @@ priv fn find_address(book: Book, address: albatross_light.transport.Address) -> 
     book.entries.find_index { entry => entry.address == address }
 }
 
+/// The first entry for this host and port, whichever node its address names.
+priv fn find_place(book: Book, address: albatross_light.transport.Address) -> Option<u64> {
+    book.entries.find_index { entry => entry.address.same_place(address) }
+}
+
 priv fn Book.add(mut book: Book, move entry: Entry) {
     entry.place = book.next_place
     book.next_place += 1
@@ -121,7 +126,9 @@ pub fn Book.learn(
     mut book: Book, address: albatross_light.transport.Address, services: u32, teller: u64, now: u64,
 ) {
     if !address.secure { return }
-    if find_address(book, address) is .Some(i) {
+    // An address that the client was started with can name the node that has to be there. What nodes tell is no other
+    // place then, and doesn't take that away.
+    if find_place(book, address) is .Some(i) {
         let entry = book.entries[i].clone()
         entry.told_at = now
         // Anybody can claim to be at the address of a seed.

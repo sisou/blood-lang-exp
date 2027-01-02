@@ -4,10 +4,11 @@ namespace albatross_light.cli
 /// How to get into a network.
 @derive(cli.Command)
 priv struct Reach {
-    // Trust comes from the signatures of the validators, not from who a node is.
+    // Trust comes from the signatures of the validators, not from who a node is. An address can say who it is all the
+    // same, and then libp2p takes no other node, and neither does this client.
     @cli.Command(
         value_name: "ADDRESS"
-        help: "Call this node first instead of the built-in ones; can be repeated. A peer id at its end isn't checked"
+        help: "Call this node first instead of the built-in ones; can be repeated. A peer id at its end is checked"
     )
     node: Vec<str>
     @cli.Command(value_name: "FILE", help: "The first block of the chain, an election block, for a network of your own")

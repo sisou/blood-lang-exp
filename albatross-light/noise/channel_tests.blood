@@ -223,6 +223,20 @@ test "a node with our own identity is ourselves" {
     assert taken(mut c) == []
 }
 
+test "a node that isn't the one that was to be reached is refused" {
+    let (bytes, _) = answer(node_payload())?
+    let c = dialed()
+    c.expect(Identity.from_seed([0x56; 32]).id())
+    assert received(mut c, bytes) == .Err(.WrongPeer)
+    assert taken(mut c) == []
+    assert c.remote() is .None
+    // The one that was to be reached is as good as any node is for a channel that expects none.
+    let c = dialed()
+    c.expect(node().id())
+    assert received(mut c, bytes) == .Ok([])
+    assert taken(mut c).len() > 170
+}
+
 test "a wrong bit anywhere in the handshake ends it" {
     let (bytes, _) = answer(node_payload())?
     for i in 28..bytes.len() {

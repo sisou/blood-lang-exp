@@ -48,6 +48,7 @@ priv fn unfit_text(why: albatross_light.peer.Why) -> str {
         .Discovery(.WrongNetwork) => "it belongs to another network",
         .Discovery(.BadContact) | .Discovery(.BadSignature) | .Channel(.BadIdentity) => "it didn't prove who it is",
         .Channel(.OwnPeer) => "it is this program itself",
+        .Channel(.WrongPeer) => "it isn't the node that its address names",
         .Channel(.NoNoise) | .Channel(.NoYamux) | .NoDiscovery => "it doesn't speak the protocols of Nimiq's nodes",
         .Channel(.BadHandshake) | .Channel(.BadFrame) => "it sent something that can't be decrypted",
         .SetupTooSlow => "it took too long to introduce itself",

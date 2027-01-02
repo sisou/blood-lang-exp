@@ -8,6 +8,8 @@ test "ids have the same forms as in libp2p" {
         let id = identity.id()
         assert "$id" == dialer.field("peer_id")?.as_str()?
         assert std.enc.hex_str(id.to_bytes()) == dialer.field("peer_id_bytes")?.as_str()?
+        assert PeerId.parse(dialer.field("peer_id")?.as_str()?) == .Some(id)
+        assert PeerId.from_bytes(id.to_bytes()) == .Some(id)
     }
 }
 
@@ -17,6 +19,41 @@ test "the smallest and the largest id are as long as all others" {
         (255, "12D3KooWT3gYEvLJyx1FyyHqrmvdy1tMjpgxmu9aSeKMEuafQtyC"),
     ] {
         assert PeerId { key: [byte; 32] }.to_text() == text
+        assert PeerId.parse(text) == .Some(PeerId { key: [byte; 32] })
+    }
+}
+
+test "an id is read from its text" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let key: [u8; 32] = [0; 32]
+    for byte in mut key { byte = r.below(256).to_u8() }
+    let id = PeerId { key }
+    assert PeerId.parse(id.to_text()) == .Some(id)
+    assert PeerId.from_bytes(id.to_bytes()) == .Some(id)
+}
+
+test "a text that isn't the id of a node of Nimiq's is none" {
+    let text = "12D3KooWT3gYEvLJyx1FyyHqrmvdy1tMjpgxmu9aSeKMEuafQtyC"
+    assert PeerId.parse(text).is_some()
+    for other in [
+        "", "12D3KooW", text[1..].clone(), "1$text", "${text}1",
+        // Characters that aren't digits: the alphabet has no `0`, `O`, `I` or `l`.
+        text.replace("Q", "0"), text.replace("Q", "O"), text.replace("Q", "I"), text.replace("Q", "l"),
+        text.replace("Q", "/"), text.replace("Q", " "),
+        // One more than the largest id, which is another length or kind of key, and a number that doesn't fit into 38
+        // bytes.
+        "12D3KooWT3gYEvLJyx1FyyHqrmvdy1tMjpgxmu9aSeKMEuafQtyD", "z".repeat(52),
+        // An id that libp2p takes: the hash of a key of another kind.
+        "QmYyQSo1c1Ym7orWxLYvCrM2EmxFTANf8wXmmE7DWjhx5N",
+    ] {
+        assert PeerId.parse(other) is .None
+    }
+    let bytes = PeerId { key: [7; 32] }.to_bytes()
+    for len in 0..bytes.len() { assert PeerId.from_bytes(bytes.view_of()[..len]) is .None }
+    for i in 0..6u64 {
+        let other = bytes.clone()
+        other[i] ^= 1
+        assert PeerId.from_bytes(other) is .None
     }
 }
 
