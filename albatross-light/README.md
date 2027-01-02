@@ -225,6 +225,7 @@ The file holds blocks, results and the time of the recording, and nothing about 
 
 - Questions without an answer, such as the last macro block before genesis, return nothing or an error. Upstream treats some of them as a bug in the caller and panics.
 - Nothing follows a block with the highest possible number, time or version. Upstream's release builds start again at zero.
+- An amount of more luna than fit into 64 bits is refused. Upstream's release builds start again at zero there as well, and read another amount.
 - `push` returns the events, and fork proofs among them, instead of sending them to subscribers.
 - The rules of a network are a value (`Policy`), not a global setting.
 - At each height, only about 16 blocks beside the main chain are kept. The oldest makes room, and is fetched again if the chain goes on from it.
