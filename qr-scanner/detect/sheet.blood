@@ -1,0 +1,61 @@
+/// How a symbol lies in a picture if it's bent.
+namespace qr_scanner.detect
+
+/// A plane that's bent so that it has the right directions at four places: the middles of the finder patterns and the
+/// one that would be in the last corner.
+priv struct Sheet {
+    plane: Plane
+    /// The number of modules between these places.
+    span: f64
+    /// How much more a module to the right and one down lean than on the plane, in pixels: at the top left, top right,
+    /// bottom left and bottom right.
+    rights: [Point; 4]
+    downs: [Point; 4]
+}
+
+priv fn flat_sheet(plane: Plane, size: u64) -> Sheet {
+    let none = Point { x: 0.0, y: 0.0 }
+    Sheet { plane: plane.clone(), span: (size - 7).to_f64(), rights: [none; 4], downs: [none; 4] }
+}
+
+/// Where a place of the symbol is in the picture.
+priv fn place_on(sheet: Sheet, x: f64, y: f64) -> Point {
+    let p = place(sheet.plane, x, y)
+    let (s, t) = ((x - 3.5) / sheet.span, (y - 3.5) / sheet.span)
+    for k in 0..4u64 {
+        // Cubic polynomials keep the corners in place and only lean at one of them. `u` and `v` are how far it is from
+        // this corner to the next ones, from 0 to 1.
+        let (u, v) = (if k % 2 == 0 { s } else { 1.0 - s }, if k < 2 { t } else { 1.0 - t })
+        let (rest_u, rest_v) = ((1.0 - u) * (1.0 - u), (1.0 - v) * (1.0 - v))
+        let right = (if k % 2 == 0 { u } else { 0.0 - u }) * rest_u * (1.0 + 2.0 * v) * rest_v * sheet.span
+        let down = (if k < 2 { v } else { 0.0 - v }) * rest_v * (1.0 + 2.0 * u) * rest_u * sheet.span
+        p = plus(p, mix(sheet.rights[k], right, sheet.downs[k], down))
+    }
+    p
+}
+
+/// A module to the right and one down at a place of the symbol, in pixels.
+priv fn ways_on(sheet: Sheet, x: f64, y: f64) -> (Point, Point) {
+    let right = minus(place_on(sheet, x + 0.5, y), place_on(sheet, x - 0.5, y))
+    let down = minus(place_on(sheet, x, y + 0.5), place_on(sheet, x, y - 0.5))
+    (right, down)
+}
+
+/// A sheet that has the finder patterns' own axes at each of them.
+priv fn bent_sheet(plane: Plane, size: u64, seen: [Anchor]) -> Sheet {
+    let flat = flat_sheet(plane, size)
+    let out = flat_sheet(plane, size)
+    for a in seen {
+        let middle = middle_of(a.place, size)
+        let (right, down) = ways_on(flat, middle.x, middle.y)
+        out.rights[a.place] = minus(a.finder.axes[0], right)
+        out.downs[a.place] = minus(a.finder.axes[1], down)
+    }
+    // Mostly, a side is bent like the opposite one.
+    out.rights[3] = fourth(out.rights)
+    out.downs[3] = fourth(out.downs)
+    out
+}
+
+/// What's in the last corner if it goes on like that.
+priv fn fourth(v: [Point; 4]) -> Point { minus(plus(v[1], v[2]), v[0]) }

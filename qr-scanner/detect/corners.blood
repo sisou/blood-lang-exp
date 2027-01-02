@@ -1,0 +1,146 @@
+/// Which finder patterns could be the corners of a symbol.
+namespace qr_scanner.detect
+
+/// The finder patterns of a symbol.
+priv struct Corners {
+    /// All three, or two if the other one can't be seen.
+    seen: Vec<Corner>
+    /// The number of modules from the middle of one to the next.
+    span: f64
+    /// How badly they fit together.
+    doubt: f64
+}
+
+@derive(Copy)
+priv struct Corner {
+    /// Its number in a list of finder patterns.
+    finder: u64
+    /// The corner of the symbol: 0 at the top left, 1 at the top right and 2 at the bottom left. Seen in a mirror, the
+    /// last two change places.
+    place: u64
+    /// Quarter turns from the finder pattern's first axis to the symbol's way to the right.
+    turn: u64
+}
+
+/// A finder pattern seen from another.
+@derive(Copy)
+priv struct Link {
+    finder: u64
+    /// Quarter turns from the other one's first axis to this one, and from this one's first axis to the way back.
+    turn: u64
+    back: u64
+    span: f64
+    doubt: f64
+}
+
+/// The neighbours that are looked at in each direction.
+const LINKS: u64 = 6
+
+/// The largest `doubt` at which it's worth a try, with and without the third finder pattern.
+const MAX_DOUBT: f64 = 1.6
+const MAX_DOUBT_OF_TWO: f64 = 0.3
+
+/// Everything that could be a symbol, the best first. Those with a missing finder pattern are last.
+priv fn find_corners(all: [Finder]) -> Vec<Corners> {
+    let out: Vec<Corners> = []
+    for i in 0..all.len() {
+        let links: [Vec<Link>; 4] = [[], [], [], []]
+        for j in 0..all.len() {
+            if i == j || all[i].flip != all[j].flip { continue }
+            if link_to(all, i, j, false) is .Some(l) {
+                links[l.turn].insert_top_k(l, LINKS, { a, b => a.doubt < b.doubt })
+            } else if link_to(all, i, j, true) is .Some(l) {
+                let right = Corner { finder: i, place: 1, turn: (l.turn + 3) % 4 }
+                let down = Corner { finder: j, place: 2, turn: (l.back + 1) % 4 }
+                add_pair(mut out, right, down, l.span, l.doubt + all[i].error)
+            }
+        }
+        for turn in 0..4u64 {
+            let top = Corner { finder: i, place: 0, turn }
+            for b in links[turn] {
+                let right = Corner { finder: b.finder, place: 1, turn: (b.back + 2) % 4 }
+                for c in links[(turn + 1) % 4] {
+                    let uneven = (b.span / c.span).ln().abs()
+                    let doubt = b.doubt + c.doubt + uneven + all[i].error
+                    if uneven > 0.3 || doubt > MAX_DOUBT { continue }
+                    let down = Corner { finder: c.finder, place: 2, turn: (c.back + 1) % 4 }
+                    out.push(Corners { seen: [top, right, down], span: (b.span + c.span) / 2.0, doubt })
+                }
+                add_pair(mut out, top, right, b.span, b.doubt + all[i].error)
+                // The third one can also be on the other side.
+                let down = Corner { finder: b.finder, place: 2, turn: (b.back + 1) % 4 }
+                add_pair(mut out, Corner { turn: (turn + 3) % 4, ..top }, down, b.span, b.doubt + all[i].error)
+            }
+        }
+    }
+    out.sort_by { a, b => if a.doubt < b.doubt { .Less } else if a.doubt > b.doubt { .Greater } else { .Equal } }
+    out
+}
+
+priv fn add_pair(mut out: Vec<Corners>, a: Corner, b: Corner, span: f64, doubt: f64) {
+    if doubt < MAX_DOUBT_OF_TWO { out.push(Corners { seen: [a, b], span, doubt: MAX_DOUBT + doubt }) }
+}
+
+/// Finder pattern `j` seen from `i`, if it's in the direction of an axis of both or, if that's asked for, diagonally
+/// between two.
+priv fn link_to(all: [Finder], i: u64, j: u64, diagonally: bool) -> Option<Link> {
+    let (there, back) = (seen_from(all[i], all[j].at), seen_from(all[j], all[i].at))
+    if diagonally {
+        there = half_turned(there)
+        back = half_turned(back)
+    }
+    let (turn, far, slant) = direction(there)?
+    let (back_turn, near, tilt) = direction(back)?
+    // The modules get smaller or larger along the way, which makes this mean exactly right.
+    let span = (far * near).sqrt()
+    if span < 12.0 || span > 200.0 { return .None }
+    // All else being equal, the closest belong together.
+    .Some(Link { finder: j, turn, back: back_turn, span, doubt: slant + tilt + all[j].error + span * 0.002 })
+}
+
+/// Turns a place by half a quarter and makes it as far away as the sides of its square are long.
+priv fn half_turned(p: Point) -> Point { Point { x: (p.x + p.y) / 2.0, y: (p.y - p.x) / 2.0 } }
+
+/// Turns the round finder patterns so that each faces the nearest other one. That's a neighbour if it's a symbol.
+priv fn face_each_other(mut all: [Finder]) {
+    for i in 0..all.len() {
+        if !all[i].round { continue }
+        let way = Point { x: 0.0, y: 0.0 }
+        let near = std.f64.INFINITY
+        for j in 0..all.len() {
+            if !all[j].round || all[i].flip != all[j].flip { continue }
+            let to = seen_from(all[i], all[j].at)
+            let back = length(seen_from(all[j], all[i].at))
+            if length(to) >= near || back < 12.0 || (length(to) / back).ln().abs() > 0.4 { continue }
+            way = to
+            near = length(to)
+        }
+        if near == std.f64.INFINITY { continue }
+        way = times(way, 1.0 / near)
+        let (a, b) = (all[i].axes[0], all[i].axes[1])
+        let (right, down) = (mix(a, way.x, b, way.y), mix(b, way.x, a, 0.0 - way.y))
+        all[i].axes = [right, down]
+        for k in 0..4u64 {
+            let side = times(all[i].axes[k % 2], if k < 2 { 3.5 } else { -3.5 })
+            all[i].sides[k] = plus(all[i].at, side)
+        }
+    }
+}
+
+/// Where a place is in the frame of a finder pattern's axes.
+priv fn seen_from(f: Finder, to: Point) -> Point {
+    let way = minus(to, f.at)
+    let size = cross(f.axes[0], f.axes[1])
+    Point { x: cross(way, f.axes[1]) / size, y: cross(f.axes[0], way) / size }
+}
+
+/// The quarter turns from the first axis to a place, the distance along that axis in modules and how far it's off the
+/// axis in relation to that. None if that's too much.
+priv fn direction(p: Point) -> Option<(u64, f64, f64)> {
+    let (turn, far, off): (u64, f64, f64) = if p.x.abs() > p.y.abs() {
+        (if p.x > 0.0 { 0 } else { 2 }, p.x.abs(), p.y.abs())
+    } else {
+        (if p.y > 0.0 { 1 } else { 3 }, p.y.abs(), p.x.abs())
+    }
+    if off < far * 0.3 { .Some((turn, far, off / far)) } else { .None }
+}

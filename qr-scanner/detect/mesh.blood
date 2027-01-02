@@ -1,0 +1,145 @@
+/// Where the modules of a symbol are in a picture.
+namespace qr_scanner.detect
+
+/// The middle of each module in pixels, row by row.
+priv struct Mesh { size: u64, spots: Vec<Point> }
+
+/// The mesh of a symbol on a sheet, moved as its lattice says.
+priv fn mesh_of(sheet: Sheet, lattice: Lattice, size: u64) -> Mesh {
+    let spots: Vec<Point> = Vec.with_capacity(size * size)
+    for y in 0..size {
+        for x in 0..size {
+            let p = place_on(sheet, x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let shift = shift_at(lattice, x.to_f64() + 0.5, y.to_f64() + 0.5)
+            spots.push(plus(p, shift))
+        }
+    }
+    Mesh { size, spots: move spots }
+}
+
+/// One module to the right and one down, in pixels, at a module.
+priv fn axes_at(m: Mesh, x: u64, y: u64) -> (Point, Point) {
+    let at = y * m.size + x
+    let last = m.size - 1
+    let right = minus(m.spots[if x < last { at + 1 } else { at }], m.spots[if x < last { at } else { at - 1 }])
+    let down = minus(m.spots[if y < last { at + m.size } else { at }], m.spots[if y < last { at } else { at - m.size }])
+    (right, down)
+}
+
+/// A corner of the symbol: the outer one of a module at its corner.
+priv fn outer_corner(m: Mesh, right: bool, bottom: bool) -> Point {
+    let x = if right { m.size - 1 } else { 0 }
+    let y = if bottom { m.size - 1 } else { 0 }
+    let (a, b) = axes_at(m, x, y)
+    let spot = m.spots[y * m.size + x]
+    let s = if right { 0.5 } else { -0.5 }
+    let t = if bottom { 0.5 } else { -0.5 }
+    plus(spot, mix(a, s, b, t))
+}
+
+/// The shades of the modules: the means of five places in each.
+priv fn sample(g: Gray, flip: u8, m: Mesh) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(m.size * m.size)
+    for y in 0..m.size {
+        for x in 0..m.size {
+            let (a, b) = axes_at(m, x, y)
+            let p = m.spots[y * m.size + x]
+            let sum = shade(g, flip, p.x, p.y)
+            for (s, t) in [(0.2f64, 0.2f64), (-0.2, 0.2), (0.2, -0.2), (-0.2, -0.2)] {
+                sum += shade(g, flip, p.x + a.x * s + b.x * t, p.y + a.y * s + b.y * t)
+            }
+            out.push(sum / 5.0)
+        }
+    }
+    out
+}
+
+/// Moves the mesh so that the edges between dark and light modules are halfway between their middles. Only the modules
+/// that are up to `trust` modules from something known count, and clear edges count more. The rest of the mesh follows.
+priv fn settle(g: Gray, flip: u8, mut m: Mesh, dark: qr_scanner.code.Modules, distances: [f64], trust: f64) {
+    let size = m.size
+    let shifts: [Vec<f64>; 2] = [Vec.filled(size * size, 0.0), Vec.filled(size * size, 0.0)]
+    let weights: [Vec<f64>; 2] = [Vec.filled(size * size, 0.0), Vec.filled(size * size, 0.0)]
+    for y in 0..size {
+        for x in 0..size {
+            let at = y * size + x
+            if distances[at] > trust { continue }
+            for axis in 0..2u64 {
+                let (i, j) = if axis == 0 { (x + 1, y) } else { (x, y + 1) }
+                if i == size || j == size || dark.is_dark(x, y) == dark.is_dark(i, j) { continue }
+                let next = j * size + i
+                let (off, weight) = edge_between(g, flip, m.spots[at], m.spots[next])
+                for k in [at, next] {
+                    shifts[axis][k] += off * weight
+                    weights[axis][k] += weight
+                }
+            }
+        }
+    }
+    for axis in 0..2u64 {
+        smooth(mut shifts[axis], size)
+        smooth(mut weights[axis], size)
+    }
+    let old = m.clone()
+    for y in 0..size {
+        for x in 0..size {
+            let at = y * size + x
+            let (a, b) = axes_at(old, x, y)
+            let s = shifts[0][at] / (weights[0][at] + 1e-9)
+            let t = shifts[1][at] / (weights[1][at] + 1e-9)
+            let p = old.spots[at]
+            m.spots[at] = plus(p, mix(a, s, b, t))
+        }
+    }
+}
+
+/// Adds up the numbers around each. Far ones count so little that they only matter where there are no near ones.
+priv fn smooth(mut v: Vec<f64>, size: u64) {
+    let wide = v.clone()
+    spread(mut v, size, 2)
+    spread(mut wide, size, 20)
+    for i in 0..v.len() { v[i] += wide[i] * 1e-9 }
+}
+
+/// How far from the middle between two modules their edge is, as a part of their distance, and how clear it is.
+priv fn edge_between(g: Gray, flip: u8, a: Point, b: Point) -> (f64, f64) {
+    let way = minus(b, a)
+    let first = shade(g, flip, a.x, a.y)
+    let last = shade(g, flip, b.x, b.y)
+    let limit = (first + last) / 2.0
+    let before = first
+    for i in 1..5u64 {
+        let t = i.to_f64() / 4.0
+        let here = if i == 4 { last } else { shade(g, flip, a.x + way.x * t, a.y + way.y * t) }
+        if (here > limit) != (first > limit) {
+            return (t - 0.25 * (here - limit) / (here - before) - 0.5, (last - first).abs())
+        }
+        before = here
+    }
+    (0.0, 0.0)
+}
+
+/// Replaces each number of a grid by the sum of those up to `reach` rows and columns away, twice.
+priv fn spread(mut v: Vec<f64>, size: u64, reach: u64) {
+    // The sums of all numbers above and to the left.
+    let wide = size + 1
+    let sums: Vec<f64> = Vec.filled(wide * wide, 0.0)
+    for _ in 0..2u64 {
+        for y in 0..size {
+            let row: f64 = 0.0
+            for x in 0..size {
+                row += v[y * size + x]
+                sums[(y + 1) * wide + x + 1] = sums[y * wide + x + 1] + row
+            }
+        }
+        for y in 0..size {
+            let above = (if y > reach { y - reach } else { 0 }) * wide
+            let below = std.num.min(y + reach + 1, size) * wide
+            for x in 0..size {
+                let left = if x > reach { x - reach } else { 0 }
+                let right = std.num.min(x + reach + 1, size)
+                v[y * size + x] = sums[below + right] - sums[above + right] - sums[below + left] + sums[above + left]
+            }
+        }
+    }
+}

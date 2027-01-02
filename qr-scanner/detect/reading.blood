@@ -1,0 +1,133 @@
+/// From the shades of the modules to a text.
+namespace qr_scanner.detect
+
+/// Dark modules where the numbers are positive.
+priv fn grid_of(v: [f64], size: u64) -> qr_scanner.code.Modules {
+    let out = qr_scanner.code.Modules.new(size)
+    for y in 0..size {
+        for x in 0..size { out.set(x, y, v[y * size + x] > 0.0) }
+    }
+    out
+}
+
+/// Modules are dark or light compared with those up to this many rows and columns away.
+const AROUND: u64 = 3
+
+/// How dark each module is among those around it: about 1 for a dark one and -1 for a light one.
+priv fn contrasts(shades: [f64], size: u64) -> Vec<f64> {
+    let count: Vec<f64> = Vec.filled(size * size, 1.0)
+    let sums = shades.to_vec()
+    spread(mut count, size, AROUND)
+    spread(mut sums, size, AROUND)
+    let limits: Vec<f64> = Vec.with_capacity(size * size)
+    for i in 0..size * size { limits.push(sums[i] / count[i]) }
+    let scales: Vec<f64> = Vec.filled(size * size, 1.0)
+    // The mean is too light where light modules are in the majority. The mean of both kinds' means isn't.
+    for _ in 0..2u64 {
+        let dark: Vec<f64> = Vec.filled(size * size, 0.0)
+        let darks: Vec<f64> = Vec.filled(size * size, 0.0)
+        for i in 0..size * size {
+            if shades[i] >= limits[i] { continue }
+            dark[i] = shades[i]
+            darks[i] = 1.0
+        }
+        spread(mut dark, size, AROUND)
+        spread(mut darks, size, AROUND)
+        for i in 0..size * size {
+            let lights = count[i] - darks[i]
+            if darks[i] < 0.5 || lights < 0.5 { continue }
+            let (low, high) = (dark[i] / darks[i], (sums[i] - dark[i]) / lights)
+            limits[i] = (low + high) / 2.0
+            scales[i] = 2.0 / std.f64.max(high - low, 1.0)
+        }
+    }
+    for i in 0..size * size { limits[i] = (limits[i] - shades[i]) * scales[i] }
+    limits
+}
+
+/// What a blurred module's shade is mixed from: twelve pairs of opposite neighbours up to two modules away, which blur
+/// treats alike, the module itself and something that's the same everywhere.
+const PARTS: u64 = 14
+const OWN: u64 = 12
+
+/// Undoes blur: guesses how dark the modules are, finds out from that how much of its neighbours is in each module's
+/// shade, and takes it away for a better guess.
+priv fn unblur(seen: [f64], size: u64) -> qr_scanner.code.Modules {
+    let long = (size * size + 7) / 8 * 8
+    let target: Vec<f32> = Vec.filled(long, 0.0)
+    for i in 0..size * size { target[i] = seen[i].to_f32() }
+    let parts: Vec<f32> = Vec.filled(PARTS * long, 0.0)
+    for i in 0..size * size { parts[(PARTS - 1) * long + i] = 1.0 }
+    let own = target.clone()
+    let strength: f32 = 1.0
+    for round in 0..5u64 {
+        fill_parts(mut parts, own, strength, size, long)
+        // In the first round take what's typical.
+        let factors: [f64; 14] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.03, 0.2, 0.03, 0.0, 0.0, 0.2, 0.0, 0.0]
+        if round > 0 { factors = solve_parts(parts, target, long) ?? { break } }
+        factors[OWN] = 0.0
+        own = target.clone()
+        for k in 0..PARTS { add_multiple(mut own, parts[k * long..(k + 1) * long], 0.0 - factors[k].to_f32()) }
+        // Never zero, not even if all shades are the same.
+        strength = 0.001
+        for v in own { strength += v.abs() }
+        strength /= (size * size).to_f32()
+    }
+    let out = qr_scanner.code.Modules.new(size)
+    for i in 0..size * size { out.set(i % size, i / size, own[i] > 0.0) }
+    out
+}
+
+/// Fills in the modules' neighbours and the modules themselves, with 1 for dark and -1 for light. What isn't clear is
+/// between them. Outside of the symbol it's light.
+priv fn fill_parts(mut parts: Vec<f32>, own: [f32], strength: f32, size: u64, long: u64) {
+    let wide = size + 4
+    let guess: Vec<f32> = Vec.filled(wide * wide, -1.0)
+    for y in 0..size {
+        for x in 0..size { guess[(y + 2) * wide + x + 2] = (own[y * size + x] / strength).clamp(-1.0, 1.0) }
+    }
+    for k in 0..OWN + 1 {
+        let (first, second) = (k / 5 * wide + k % 5, (24 - k) / 5 * wide + (24 - k) % 5)
+        for y in 0..size {
+            let out = parts.slice_mut(k * long + y * size, k * long + (y + 1) * size)
+            let a = guess[y * wide + first..y * wide + first + size]
+            let b = guess[y * wide + second..y * wide + second + size]
+            for x in 0..size { out[x] = a[x] + b[x] }
+        }
+    }
+}
+
+/// How much of each part is in what's seen, by least squares.
+priv fn solve_parts(parts: [f32], target: [f32], long: u64) -> Option<[f64; 14]> {
+    let rows: [f64; 210] = [0.0; 210]
+    for i in 0..PARTS {
+        let part = parts[i * long..(i + 1) * long]
+        for j in 0..i + 1 {
+            let sum = dot(part, parts[j * long..(j + 1) * long])
+            rows[i * (PARTS + 1) + j] = sum
+            rows[j * (PARTS + 1) + i] = sum
+        }
+        rows[i * (PARTS + 2)] += 0.001 * long.to_f64()
+        rows[i * (PARTS + 1) + PARTS] = dot(part, target)
+    }
+    if !eliminate(mut rows, PARTS) { return .None }
+    let out: [f64; 14] = [0.0; 14]
+    for i in 0..PARTS { out[i] = rows[i * (PARTS + 1) + PARTS] }
+    .Some(out)
+}
+
+/// The sum of the products. The length has to be a multiple of eight.
+priv fn dot(a: [f32], b: [f32]) -> f64 {
+    let sum = std.simd.f32x8.splat(0.0)
+    for i in 0..a.len() / 8 { sum += std.simd.f32x8.load_slice(a, i * 8) * std.simd.f32x8.load_slice(b, i * 8) }
+    sum.reduce_add().to_f64()
+}
+
+/// Adds the products with a factor. The length has to be a multiple of eight.
+priv fn add_multiple(mut to: [f32], a: [f32], factor: f32) {
+    let factors = std.simd.f32x8.splat(factor)
+    for i in 0..a.len() / 8 {
+        let sum = std.simd.f32x8.load_slice(to, i * 8) + factors * std.simd.f32x8.load_slice(a, i * 8)
+        std.simd.f32x8.store_slice(sum, mut to, i * 8)
+    }
+}

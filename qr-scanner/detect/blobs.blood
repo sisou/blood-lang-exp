@@ -1,0 +1,197 @@
+/// Connected pixels of one kind, dark or light, and which of these regions could be the square inside a finder pattern.
+namespace qr_scanner.detect
+
+/// A region that is about as compact as a square.
+@derive(Copy)
+priv struct Blob {
+    at: Point
+    /// How far its pixels are spread: the variances and the covariance.
+    xx: f64
+    xy: f64
+    yy: f64
+    /// 0 for a dark one, 255 for a light one.
+    flip: u8
+}
+
+/// Pixels of one kind next to each other in a row, up to before `to`, and the region that they belong to.
+@derive(Copy)
+priv struct Run { from: u32, to: u32, owner: u32 }
+
+/// What's known of a region so far. It can turn out to be a part of another, `parent`.
+@derive(Copy)
+priv struct Region {
+    parent: u32
+    /// The last row with a pixel of it.
+    row: u32
+    /// The number of pixels, and sums over them. With the column `x` and the row `y` of a pixel's middle, they're of
+    /// 2x, 2y, 12x² - 1, 4xy and 4y².
+    area: u64
+    x: u64
+    y: u64
+    xx: u64
+    xy: u64
+    yy: u64
+}
+
+/// Follows the regions of one kind from row to row. It only remembers those that reach the latest row.
+priv struct Tracker {
+    /// The runs of the last two rows.
+    above: Vec<Run>
+    runs: Vec<Run>
+    regions: Vec<Region>
+    /// Numbers in `regions` that can be used again, now or after this row.
+    free: Vec<u32>
+    merged: Vec<u32>
+    blobs: Vec<Blob>
+}
+
+priv fn new_tracker() -> Tracker { Tracker { above: [], runs: [], regions: [], free: [], merged: [], blobs: [] } }
+
+/// Collects the blobs of a picture, the dark ones and the light ones.
+priv fn find_blobs(g: Gray, shades: Shades, mut dark: Tracker, mut light: Tracker) {
+    dark.blobs.clear()
+    light.blobs.clear()
+    let limits: Vec<u8> = Vec.filled((g.w + 31) / 32 * 32, 0)
+    for y in 0..g.h {
+        if y % BLOCK == 0 { limits_at(shades, y, mut limits) }
+        find_runs(g.pixels[y * g.w..(y + 1) * g.w], limits, mut dark.runs, mut light.runs)
+        end_row(mut dark, y.to_u32(), 0)
+        end_row(mut light, y.to_u32(), 255)
+    }
+    end_row(mut dark, g.h.to_u32(), 0)
+    end_row(mut light, g.h.to_u32(), 255)
+}
+
+/// Splits a row into dark and light runs. Pixels below their limits are dark.
+@overflow(wrap)
+priv fn find_runs(row: [u8], limits: [u8], mut dark: Vec<Run>, mut light: Vec<Run>) {
+    let from: u32 = 0
+    let last: u32 = 0
+    let is_dark = false
+    for chunk in 0..limits.len() / 32 {
+        let at = chunk * 32
+        // What's after the end of the row isn't dark.
+        let pixels = std.simd.u8x32.load_tail(row, at, 255)
+        let bits = (pixels < std.simd.u8x32.load_slice(limits, at)).bitmask()
+        let changes = bits ^ ((bits << 1) | last)
+        last = bits >> 31
+        while changes != 0 {
+            let x = at.to_u32() + changes.trailing_zeros()
+            changes &= changes - 1
+            add_run(mut dark, mut light, is_dark, from, x)
+            is_dark = !is_dark
+            from = x
+        }
+    }
+    add_run(mut dark, mut light, is_dark, from, row.len().to_u32())
+}
+
+/// Adds a run, unless it's just a pixel. Those are mostly grain, or lines that are too thin for modules.
+@inline
+@overflow(wrap)
+priv fn add_run(mut dark: Vec<Run>, mut light: Vec<Run>, is_dark: bool, from: u32, to: u32) {
+    if to - from < 2 { return }
+    let run = Run { from, to, owner: 0 }
+    if is_dark { dark.push(run) } else { light.push(run) }
+}
+
+/// The region that region `r` has become a part of.
+@inline
+priv fn root(regions: [Region], r: u32) -> u32 {
+    let top = r
+    while regions[top.to_u64()].parent != top { top = regions[top.to_u64()].parent }
+    top
+}
+
+/// Joins the runs of row `y` with those above, and collects the blobs that end there.
+@overflow(wrap)
+priv fn end_row(mut t: Tracker, y: u32, flip: u8) {
+    // That's enough numbers, even if none of the runs has one above it.
+    while t.free.len() < t.runs.len() {
+        t.free.push(t.regions.len().to_u32())
+        t.regions.push(region_of(Run { from: 0, to: 0, owner: 0 }, 0))
+    }
+    let free = t.free.len()
+    let above: [Run] = t.above
+    let first: u64 = 0
+    for run in mut t.runs {
+        while first < above.len() && above[first].to <= run.from { first += 1 }
+        if first == above.len() || above[first].from >= run.to {
+            free -= 1
+            run.owner = t.free[free]
+            t.regions[run.owner.to_u64()] = Region { parent: run.owner, ..region_of(run, y) }
+            continue
+        }
+        let own = root(t.regions, above[first].owner)
+        let i = first + 1
+        while i < above.len() && above[i].from < run.to {
+            let other = root(t.regions, above[i].owner)
+            if other != own {
+                let lost = t.regions[other.to_u64()]
+                add_region(mut t.regions[own.to_u64()], lost)
+                t.regions[other.to_u64()].parent = own
+                t.merged.push(other)
+            }
+            i += 1
+        }
+        add_region(mut t.regions[own.to_u64()], region_of(run, y))
+        run.owner = own
+    }
+    t.free.truncate(free)
+    for run in above {
+        let r = root(t.regions, run.owner)
+        let done = t.regions[r.to_u64()]
+        if done.row == y { continue }
+        if blob_of(done, flip) is .Some(blob) { t.blobs.push(blob) }
+        t.regions[r.to_u64()].row = y
+        t.free.push(r)
+    }
+    if t.merged.len() > 0 {
+        for run in mut t.runs { run.owner = root(t.regions, run.owner) }
+        for r in t.merged { t.free.push(r) }
+        t.merged.clear()
+    }
+    std.mem.swap(mut t.above, mut t.runs)
+    t.runs.clear()
+}
+
+/// A run as a region of its own.
+@inline
+@overflow(wrap)
+priv fn region_of(run: Run, y: u32) -> Region {
+    let n = (run.to - run.from).to_u64()
+    let x = (run.from + run.to).to_u64()
+    let v = y.to_u64() * 2 + 1
+    let xx = n * (x * x * 3 + n * n - 1)
+    Region { parent: 0, row: y, area: n, x: n * x, y: n * v, xx, xy: n * x * v, yy: n * v * v }
+}
+
+@inline
+@overflow(wrap)
+priv fn add_region(mut a: Region, b: Region) {
+    a.row = b.row
+    a.area += b.area
+    a.x += b.x
+    a.y += b.y
+    a.xx += b.xx
+    a.xy += b.xy
+    a.yy += b.yy
+}
+
+/// The region as a blob, if it's big and compact enough.
+priv fn blob_of(r: Region, flip: u8) -> Option<Blob> {
+    if r.area < 8 { return .None }
+    let area = r.area.to_f64()
+    let (x, y) = (r.x.to_f64() / area / 2.0, r.y.to_f64() / area / 2.0)
+    // A pixel is spread over a row and a column, too.
+    let xx = (r.xx.to_f64() / area + 1.0) / 12.0 - x * x
+    let yy = r.yy.to_f64() / area / 4.0 + 1.0 / 12.0 - y * y
+    let xy = r.xy.to_f64() / area / 4.0 - x * y
+    let spread = xx * yy - xy * xy
+    // A square or its projection has an area of 12 times the root of `spread`. It's less with holes and dents, and with
+    // jagged edges.
+    if area * area < 144.0 * spread * 0.7 { return .None }
+    // It may be two and a half times as long as wide.
+    if (xx + yy) * (xx + yy) > spread * 8.4 { return .None }
+    .Some(Blob { at: Point { x, y }, xx, xy, yy, flip })
+}

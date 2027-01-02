@@ -1,0 +1,189 @@
+/// From finder patterns to a whole symbol.
+namespace qr_scanner.detect
+
+/// What it takes to see whether there's a symbol between finder patterns, compared with looking at a module.
+const LOOK: u64 = 300
+
+/// A finder pattern in its corner of a symbol. Its first axis is the symbol's way to the right.
+priv struct Anchor {
+    /// 0 at the top left, 1 at the top right and 2 at the bottom left.
+    place: u64
+    finder: Finder
+}
+
+/// The middle of the finder pattern in a corner, in modules.
+priv fn middle_of(place: u64, size: u64) -> Point {
+    let far = size.to_f64() - 3.5
+    Point { x: if place == 1 { far } else { 3.5 }, y: if place == 2 { far } else { 3.5 } }
+}
+
+/// Reads the symbol between finder patterns that are about `span` modules apart. `budget` is the number of modules that
+/// may be looked at in vain. What's used is taken off.
+priv fn read_symbol(g: Gray, seen: [Anchor], span: f64, mut budget: u64) -> Option<Found> {
+    let flip = seen[0].finder.flip
+    if budget < LOOK { return .None }
+    budget -= LOOK
+    for size in likely_sizes(g, seen, span) {
+        if budget < size * size { return .None }
+        let fit = fit_anchors(seen, size)
+        let plane = plane_of(g, flip, mut fit, size)?
+        let sheet = flat_sheet(plane, size)
+        let mesh = mesh_of(sheet, find_lattice(g, flip, sheet, size), size)
+        if read_mesh(g, flip, mesh) is .Some(found) { return .Some(found) }
+        let left = budget
+        budget -= size * size
+        if !are_clear(seen) { return .None }
+        // It may be bent.
+        sheet = bent_sheet(plane, size, seen)
+        let lattice = find_lattice(g, flip, sheet, size)
+        mesh = mesh_of(sheet, lattice, size)
+        if !follow_bends(g, flip, mut mesh, distances_from(lattice, size), mut budget) { return .None }
+        if read_mesh(g, flip, mesh) is .Some(found) {
+            budget = left
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+/// Moves the mesh of a bent symbol to where the modules are. It starts with those near the patterns and goes on from
+/// there. False if the budget is too small.
+priv fn follow_bends(g: Gray, flip: u8, mut m: Mesh, distances: [f64], mut budget: u64) -> bool {
+    let far: f64 = 0.0
+    for d in distances { far = std.f64.max(far, d) }
+    let trust: f64 = 4.5
+    while budget >= m.size * m.size {
+        budget -= m.size * m.size
+        let modules = grid_of(contrasts(sample(g, flip, m), m.size), m.size)
+        settle(g, flip, mut m, modules, distances, trust)
+        // The last round has all of them.
+        if trust >= far { return true }
+        trust += 3.0
+    }
+    false
+}
+
+/// How far each module is from the nearest middle of a pattern that was seen, in modules.
+priv fn distances_from(l: Lattice, size: u64) -> Vec<f64> {
+    let places: Vec<Point> = [middle_of(0, size), middle_of(1, size), middle_of(2, size)]
+    let n = l.lines.len()
+    for i in 0..n * n {
+        if l.seen[i] { places.push(Point { x: l.lines[i % n], y: l.lines[i / n] }) }
+    }
+    let out: Vec<f64> = Vec.filled(size * size, size.to_f64())
+    for p in places {
+        for y in 0..size {
+            let down = (y.to_f64() + 0.5 - p.y).abs()
+            for x in 0..size {
+                let away = std.f64.max((x.to_f64() + 0.5 - p.x).abs(), down)
+                if away < out[y * size + x] { out[y * size + x] = away }
+            }
+        }
+    }
+    out
+}
+
+/// Reads the modules at the places of a mesh.
+priv fn read_mesh(g: Gray, flip: u8, mesh: Mesh) -> Option<Found> {
+    let size = mesh.size
+    let seen = contrasts(sample(g, flip, mesh), size)
+    let modules = grid_of(seen, size)
+    let code = qr_scanner.code.read(modules) ?? {
+        modules = unblur(seen, size)
+        qr_scanner.code.read(modules) ?? { return .None }
+    }
+    // Now that all modules are known, they show more exactly where the corners are.
+    let exact = mesh.clone()
+    let known: Vec<f64> = Vec.filled(size * size, 0.0)
+    settle(g, flip, mut exact, modules, known, 0.0)
+    let corners = [outer_corner(exact, false, false), outer_corner(exact, true, false)
+        outer_corner(exact, true, true), outer_corner(exact, false, true)]
+    if code.mirrored { corners = [corners[0], corners[3], corners[2], corners[1]] }
+    .Some(Found { code: move code, corners })
+}
+
+/// The lines of the finder patterns in a symbol with `size` modules along an edge.
+priv fn fit_anchors(seen: [Anchor], size: u64) -> Fit {
+    // If all three are there, the middle between the last two is that of the symbol.
+    let (b, c) = (seen[seen.len() - 2].finder.at, seen[seen.len() - 1].finder.at)
+    let fit = new_fit(times(plus(b, c), 0.5), length(minus(b, c)))
+    for a in seen {
+        let middle = middle_of(a.place, size)
+        for k in 0..4u64 {
+            let (x, y) = [(3.5f64, 0.0f64), (0.0, 3.5), (-3.5, 0.0), (0.0, -3.5)][k]
+            add_point(mut fit, middle.x + x, middle.y + y, a.finder.sides[k], 1.0)
+        }
+    }
+    fit
+}
+
+/// Whether the finder patterns are so good that there has to be a symbol.
+priv fn are_clear(seen: [Anchor]) -> bool {
+    let errors: f64 = 0.0
+    for a in seen { errors += a.finder.error }
+    errors < 0.15
+}
+
+/// The sizes that it could have: the one at which the timing patterns are most like they should be, and if the finder
+/// patterns are clear, also those that they say, because it may be bent.
+priv fn likely_sizes(g: Gray, seen: [Anchor], span: f64) -> Vec<u64> {
+    let guess = (span - 10.0) / 4.0
+    let slack = 1.0 + guess * 0.06
+    let first = std.f64.max(guess - slack + 0.5, 1.0).to_u64()
+    let last = std.num.min((guess + slack + 0.5).to_u64(), 40)
+    let out: Vec<u64> = []
+    let best: f64 = 0.75
+    for version in first..last + 1 {
+        let size = qr_scanner.code.size_of(version)
+        let plane = solve(fit_anchors(seen, size)) ?? { continue }
+        let score = timing(g, seen[0].finder.flip, plane, size)
+        if score > best {
+            best = score
+            out = [size]
+        }
+    }
+    if !are_clear(seen) { return out }
+    let nearest = std.f64.max(guess, 1.0).round().to_u64()
+    let others = if nearest < 7 { Vec.filled(1, nearest) } else { stated_versions(g, seen) }
+    for version in others {
+        let size = qr_scanner.code.size_of(version)
+        if version >= first && version <= last && !out.contains(size) { out.push(size) }
+    }
+    out
+}
+
+/// The versions that are written next to two of the finder patterns of a large symbol.
+priv fn stated_versions(g: Gray, seen: [Anchor]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in seen {
+        if a.place == 0 { continue }
+        let f = a.finder
+        let bits: u32 = 0
+        for i in 0..18u64 {
+            // Three modules on the way to the top left corner, six times from the outside on.
+            let (near, side) = ((i % 3).to_f64() - 7.0, (i / 3).to_f64() - 3.0)
+            let (x, y) = if a.place == 1 { (near, side) } else { (side, near) }
+            let p = plus(f.at, mix(f.axes[0], x, f.axes[1], y))
+            if shade(g, f.flip, p.x, p.y) < f.middle { bits |= 1 << i.to_u32() }
+        }
+        if qr_scanner.code.nearest_version(bits) is .Some(version) { out.push(version) }
+    }
+    out
+}
+
+/// The part of the timing patterns' modules that are darker or lighter than their neighbours as they should be.
+priv fn timing(g: Gray, flip: u8, plane: Plane, size: u64) -> f64 {
+    let good: u64 = 0
+    for across in [false, true] {
+        let v: [f64; 3] = [0.0; 3]
+        for i in 7..size - 7 {
+            let at = i.to_f64() + 0.5
+            let p = if across { place(plane, at, 6.5) } else { place(plane, 6.5, at) }
+            v = [v[1], v[2], shade(g, flip, p.x, p.y)]
+            if i < 9 { continue }
+            let bump = v[1] * 2.0 - v[0] - v[2]
+            if (i % 2 == 0) == (bump > 0.0) && bump != 0.0 { good += 1 }
+        }
+    }
+    good.to_f64() / (2 * (size - 16)).to_f64()
+}

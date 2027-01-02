@@ -1,0 +1,130 @@
+namespace qr_scanner.detect
+
+test "mixes transparent pixels with the paper" {
+    let g = Gray.empty()
+    let rgba: Vec<u8> = [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 51, 255, 0, 0, 255]
+    g.load_rgba(rgba, 3, 2, .White)
+    assert g.w == 3 && g.h == 2 && g.pixels == [0u8, 255, 255, 255, 204, 77]
+    g.load_rgba(rgba, 3, 2, .Black)
+    assert g.pixels == [0u8, 255, 0, 0, 0, 77]
+}
+
+test "mixes shades between pixels, and has the edge's outside of the picture" {
+    let g = Gray { w: 3, h: 2, pixels: [0, 100, 200, 40, 140, 240] }
+    assert shade(g, 0, 0.5, 0.5) == 0.0 && shade(g, 0, 1.0, 1.0) == 70.0
+    assert (shade(g, 255, 2.5, 1.5) - 15.0).abs() < 1.0 && (shade(g, 0, -3.0, 9.0) - 40.0).abs() < 1.0
+    assert (shade(g, 0, 1e300, std.f64.INFINITY) - 240.0).abs() < 1.0
+    // Any shade will do for what isn't a place.
+    assert shade(g, 0, std.f64.NAN, 0.0 - std.f64.INFINITY) >= 0.0
+}
+
+test "the plane through four points has them where they are" {
+    let corners = [Point { x: 720.0, y: 600.0 }, Point { x: 1900.0, y: 520.0 }
+        Point { x: 2220.0, y: 2140.0 }, Point { x: 330.0, y: 1900.0 }]
+    let fit = new_fit(Point { x: 1300.0, y: 1300.0 }, 1500.0)
+    let places = [(0.0f64, 0.0f64), (57.0, 0.0), (57.0, 57.0), (0.0, 57.0)]
+    for i in 0..4u64 { add_point(mut fit, places[i].0, places[i].1, corners[i], 1.0) }
+    let .Some(plane) = solve(fit) else { fail std.Malformed { at: 0 } }
+    for i in 0..4u64 { assert length(minus(place(plane, places[i].0, places[i].1), corners[i])) < 0.001 }
+}
+
+test "there is no plane through too few points" {
+    let fit = new_fit(Point { x: 0.0, y: 0.0 }, 1.0)
+    for i in 0..4u64 { add_point(mut fit, i.to_f64(), i.to_f64(), Point { x: i.to_f64(), y: 2.0 }, 1.0) }
+    assert solve(fit) is .None
+}
+
+test "the plane knows which place is at a pixel" {
+    let plane = Plane { m: [3.0, 0.5, 40.0, -0.4, 2.5, 60.0, 0.001, 0.002, 1.0] }
+    for (x, y) in [(0.0f64, 0.0f64), (21.0, 0.0), (3.5, 17.5)] {
+        assert length(minus(seen_at(plane, place(plane, x, y)), Point { x, y })) < 1e-9
+    }
+}
+
+test "the limit between dark and light follows a shadow" {
+    // Stripes that are four pixels wide, in light that fades to the right.
+    let blocks = blank(40, 10, 0)
+    for i in 0..400u64 { blocks.pixels[i] = (if i % 2 == 0 { 250 - i % 40 * 5 } else { 50 - i % 40 }).to_u8() }
+    let shades = no_shades()
+    measure(mut shades, blocks)
+    let limits: Vec<u8> = Vec.filled(160, 0)
+    limits_at(shades, 39, mut limits)
+    for x in 8..152u64 { assert limits[x] > 50 - x / 4 && limits[x].to_u64() < 250 - x / 4 * 5 }
+}
+
+test "splits rows of any length into dark and light runs" (seed: u64) {
+    let d = Dice { state: seed }
+    for n in 1..100u64 {
+        let row: Vec<u8> = []
+        for _ in 0..n { row.push((roll(mut d, 2) * 200).to_u8()) }
+        let limits: Vec<u8> = Vec.filled((n + 31) / 32 * 32, 100)
+        let (dark, light): (Vec<Run>, Vec<Run>) = ([], [])
+        find_runs(row, limits, mut dark, mut light)
+        let seen: u64 = 0
+        for is_dark in [true, false] {
+            let end: u32 = 0
+            for run in if is_dark { dark } else { light } {
+                assert run.from >= end && run.to > run.from + 1 && run.to.to_u64() <= n
+                for x in run.from..run.to { assert (row[x.to_u64()] == 0) == is_dark }
+                end = run.to + 1
+                seen += (run.to - run.from).to_u64()
+            }
+        }
+        // All but single pixels are in a run.
+        for x in 0..n {
+            let alone = (x == 0 || row[x - 1] != row[x]) && (x + 1 == n || row[x + 1] != row[x])
+            if alone { seen += 1 }
+        }
+        assert seen == n
+    }
+}
+
+test "joins the runs of a region, also where it's two at first" {
+    // A square, and a U that is too hollow for a blob. The U's sides belong together from its last row on.
+    let rows = [".####..#....#.", ".####..#....#.", ".####..#....#.", ".####..######.", ".............."]
+    let t = new_tracker()
+    for y in 0..rows.len() {
+        let row = std.bytes.of_str(rows[y])
+        let from: u64 = 0
+        for x in 0..row.len() {
+            if row[x] == '#' { continue }
+            if x > from { t.runs.push(Run { from: from.to_u32(), to: x.to_u32(), owner: 0 }) }
+            from = x + 1
+        }
+        end_row(mut t, y.to_u32(), 0)
+        assert t.above.len() == (if y < 3 { 3 } else if y == 3 { 2 } else { 0 })
+    }
+    assert t.blobs.len() == 1 && t.blobs[0].at == Point { x: 3.0, y: 2.0 }
+    assert (t.blobs[0].xx - 16.0 / 12.0).abs() < 1e-9 && t.blobs[0].xy.abs() < 1e-9
+}
+
+test "undoes blur that mixes modules with their neighbours" {
+    let d = Dice { state: 5 }
+    let size: u64 = 25
+    let m = qr_scanner.code.Modules.new(size)
+    for i in 0..size * size { m.set(i % size, i / size, roll(mut d, 2) == 1) }
+    let shades: Vec<f64> = []
+    for y in 0..size {
+        for x in 0..size {
+            let dark: f64 = 0.0
+            for k in 0..9u64 {
+                let (i, j) = (x + k % 3, y + k / 3)
+                if i == 0 || j == 0 || i > size || j > size || !m.is_dark(i - 1, j - 1) { continue }
+                // Less than a third of a module's shade is its own.
+                dark += if k == 4 { 0.3 } else if k % 2 == 1 { 0.125 } else { 0.05 }
+            }
+            shades.push(220.0 - dark * 180.0)
+        }
+    }
+    let seen = contrasts(shades, size)
+    assert differences(grid_of(seen, size), m) > 50 && differences(unblur(seen, size), m) < 5
+}
+
+/// The number of modules that aren't the same.
+priv fn differences(a: qr_scanner.code.Modules, b: qr_scanner.code.Modules) -> u64 {
+    let out: u64 = 0
+    for y in 0..a.size() {
+        for x in 0..a.size() { if a.is_dark(x, y) != b.is_dark(x, y) { out += 1 } }
+    }
+    out
+}

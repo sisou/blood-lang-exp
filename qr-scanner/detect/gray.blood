@@ -28,3 +28,67 @@ pub fn Gray.load_rgba(mut into: Gray, rgba: [u8], w: u64, h: u64, paper: Paper) 
 
 /// An empty picture, to be filled later.
 pub fn Gray.empty() -> Gray { Gray { w: 0, h: 0, pixels: [] } }
+
+/// Makes `into` half as large as `from`. Its pixels are the means of four.
+priv fn halve(from: Gray, mut into: Gray) {
+    let w = from.w / 2
+    let h = from.h / 2
+    into.w = w
+    into.h = h
+    into.pixels.resize_u8(w * h, 0)
+    for y in 0..h {
+        let above = from.pixels[y * 2 * from.w..y * 2 * from.w + w * 2]
+        let below = from.pixels[(y * 2 + 1) * from.w..(y * 2 + 1) * from.w + w * 2]
+        let out = into.pixels.slice_mut(y * w, (y + 1) * w)
+        for x in 0..w {
+            let upper = above[x * 2].to_u32() + above[x * 2 + 1].to_u32()
+            let lower = below[x * 2].to_u32() + below[x * 2 + 1].to_u32()
+            out[x] = ((upper + lower + 2) / 4).to_u8()
+        }
+    }
+}
+
+/// Makes what's darker than its four neighbours darker, and what's lighter lighter. That undoes some blur.
+priv fn sharpen(from: Gray, mut into: Gray) {
+    let (w, h) = (from.w, from.h)
+    into.w = w
+    into.h = h
+    into.pixels.resize_u8(w * h, 0)
+    for y in 0..h {
+        let above = from.pixels[(if y > 0 { y - 1 } else { 0 }) * w..][..w]
+        let row = from.pixels[y * w..][..w]
+        let below = from.pixels[std.num.min(y + 1, h - 1) * w..][..w]
+        let out = into.pixels.slice_mut(y * w, (y + 1) * w)
+        for x in 0..w {
+            let left = row[if x > 0 { x - 1 } else { 0 }]
+            let right = row[std.num.min(x + 1, w - 1)]
+            let near = above[x].to_i32() + below[x].to_i32() + left.to_i32() + right.to_i32()
+            out[x] = std.num.min(std.num.max(row[x].to_i32() * 9 - near * 2, 0), 255).to_u8()
+        }
+    }
+}
+
+/// The shade at a place, mixed from the four pixels around it. Places outside of the picture are like its edge. A
+/// `flip` of 255 makes light dark and dark light, one of 0 doesn't. The picture has at least two rows and columns.
+@inline(always)
+@overflow(wrap)
+priv fn shade(g: Gray, flip: u8, x: f64, y: f64) -> f64 {
+    // In 256ths of a pixel, and from the middle of the first one.
+    let u = within((x * 256.0).to_i32() - 128, g.w)
+    let v = within((y * 256.0).to_i32() - 128, g.h)
+    let at = (v >> 8).to_u64() * g.w + (u >> 8).to_u64()
+    let near = g.pixels[at..at + g.w + 2]
+    let (s, t) = (u & 255, v & 255)
+    let above = near[0].to_i32() * (256 - s) + near[1].to_i32() * s
+    let below = near[g.w].to_i32() * (256 - s) + near[g.w + 1].to_i32() * s
+    let mix = (above * (256 - t) + below * t).to_f64() / 65536.0
+    if flip == 0 { mix } else { 255.0 - mix }
+}
+
+/// The number, or the closest one in a row of `n` pixels.
+@inline(always)
+@overflow(wrap)
+priv fn within(u: i32, n: u64) -> i32 {
+    let last = n.to_i32() * 256 - 257
+    if u < 0 { 0 } else if u > last { last } else { u }
+}

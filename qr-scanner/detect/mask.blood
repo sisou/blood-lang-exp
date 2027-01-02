@@ -1,0 +1,73 @@
+/// Telling dark pixels from light ones.
+namespace qr_scanner.detect
+
+/// The side of the squares whose mean shades are compared with the pixels.
+const BLOCK: u64 = 4
+
+/// The surroundings of a block are the blocks up to two rows and columns away.
+const REACH: u64 = 2
+const ROWS: u64 = 5
+
+/// How much darker than its surroundings a dark pixel has to be.
+const MARGIN: u8 = 8
+
+/// The mean shades around the blocks of a picture.
+priv struct Shades {
+    across: u64
+    means: Vec<u8>
+    /// The sums of each column of blocks in the surroundings, with more like the first and the last one at the ends.
+    sums: Vec<u16>
+}
+
+priv fn no_shades() -> Shades { Shades { across: 0, means: [], sums: [] } }
+
+/// Measures a picture by its blocks, which are the pixels of the picture at a quarter of its size.
+@overflow(wrap)
+priv fn measure(mut s: Shades, blocks: Gray) {
+    let (w, h) = (blocks.w, blocks.h)
+    s.across = w
+    s.means.resize_u8(w * h, 0)
+    if s.sums.len() != w + ROWS - 1 { s.sums = Vec.filled(w + ROWS - 1, 0) }
+    for y in 0..h {
+        {
+            let sums = s.sums.items.slice_mut(REACH, REACH + w)
+            sums.fill(0)
+            for i in y..y + ROWS {
+                let j = std.num.clamp(i, REACH, h - 1 + REACH) - REACH
+                let row = blocks.pixels[j * w..(j + 1) * w]
+                for x in 0..w { sums[x] += row[x].to_u16() }
+            }
+        }
+        for i in 0..REACH {
+            s.sums[i] = s.sums[REACH]
+            s.sums[w + REACH + i] = s.sums[w + REACH - 1]
+        }
+        let sums = s.sums[0..w + ROWS - 1]
+        let means = s.means.slice_mut(y * w, (y + 1) * w)
+        for x in 0..w {
+            let sum = (sums[x] + sums[x + 1] + sums[x + 2] + sums[x + 3] + sums[x + 4]).to_u32()
+            means[x] = ((sum + 12) / 25).to_u8()
+        }
+    }
+}
+
+/// The means of the blocks with the pixels in row `y`. What's left over at the edges belongs to the last blocks.
+priv fn means_at(s: Shades, y: u64) -> [u8] {
+    let first = std.num.min(y / BLOCK, s.means.len() / s.across - 1) * s.across
+    s.means[first..first + s.across]
+}
+
+/// The mean shade around a place.
+priv fn shade_around(s: Shades, at: Point) -> f64 {
+    means_at(s, at.y.to_u64())[std.num.min(at.x.to_u64() / BLOCK, s.across - 1)].to_f64()
+}
+
+/// For each of the pixels in row `y` the shade that it has to be darker than to be dark.
+priv fn limits_at(s: Shades, y: u64, mut out: [u8]) {
+    let means = means_at(s, y)
+    for i in 0..out.len() / BLOCK {
+        let mean = means[std.num.min(i, s.across - 1)]
+        let limit = if mean > MARGIN { mean - MARGIN } else { 0 }
+        for x in i * BLOCK..(i + 1) * BLOCK { out[x] = limit }
+    }
+}

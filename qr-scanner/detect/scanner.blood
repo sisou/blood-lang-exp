@@ -1,8 +1,5 @@
+/// Looking for all symbols in a picture.
 namespace qr_scanner.detect
-
-/// A place in a picture, in pixels from its top left corner. The centre of the first pixel is at 0.5, 0.5.
-@derive(Copy, Eq, Show)
-pub struct Point { pub x: f64, pub y: f64 }
 
 /// A symbol in a picture.
 pub struct Found {
@@ -23,197 +20,115 @@ pub enum Effort {
 
 /// Looks for symbols. It keeps its memory from picture to picture.
 pub struct Scanner {
-    priv sums: Vec<u32>
-    priv dark: Vec<u8>
+    /// The picture, and the same at a half, a quarter and so on of its size.
+    priv sizes: Vec<Gray>
+    /// The same as one of them, but sharper.
+    priv sharp: Gray
+    priv shades: Shades
+    priv dark: Tracker
+    priv light: Tracker
 }
 
-pub fn Scanner.new() -> Scanner { Scanner { sums: [], dark: [] } }
+pub fn Scanner.new() -> Scanner {
+    Scanner { sizes: [], sharp: Gray.empty(), shades: no_shades(), dark: new_tracker(), light: new_tracker() }
+}
+
+/// What may be tried on a picture. It's enough for real ones. In others everything can look like a finder pattern.
+@derive(Copy)
+priv struct Limits {
+    finders: u64
+    /// How many modules may be looked at in vain.
+    modules: u64
+}
 
 /// All symbols in the picture that can be read, each once.
-pub fn Scanner.scan(mut s: Scanner, picture: Gray, _effort: Effort) -> Vec<Found> {
+pub fn Scanner.scan(mut s: Scanner, picture: Gray, effort: Effort) -> Vec<Found> {
     let out: Vec<Found> = []
     if picture.w < 21 || picture.h < 21 { return out }
-    threshold(mut s, picture)
-    let centres = find_centres(s.dark, picture.w, picture.h)
-    let used: Vec<bool> = Vec.filled(centres.len(), false)
-    let n = std.num.min(centres.len(), 16)
-    for a in 0..n {
-        for b in 0..n {
-            for c in b + 1..n {
-                if a == b || a == c || used[a] || used[b] || used[c] { continue }
-                let found = try_corner(s.dark, picture.w, picture.h, centres[a], centres[b], centres[c])
-                if found is .Some(f) {
-                    out.push(f.clone())
-                    used[a] = true
-                    used[b] = true
-                    used[c] = true
-                }
-            }
+    let limits = match effort {
+        .Quick => Limits { finders: 120, modules: 80_000 },
+        .Thorough => Limits { finders: 500, modules: 150_000 },
+    }
+    let levels = shrink(picture, mut s.sizes)
+    let finders: Vec<Finder> = []
+    for level in 0..levels {
+        find_finders(mut s, level, limits.finders, mut finders)
+        if effort == .Thorough {
+            // Blur can hide small patterns.
+            sharpen(s.sizes[level], mut s.sharp)
+            std.mem.swap(mut s.sharp, mut s.sizes[level])
+            find_finders(mut s, level, limits.finders, mut finders)
+            std.mem.swap(mut s.sharp, mut s.sizes[level])
         }
+    }
+    finders.sort_by { a, b => if a.error < b.error { .Less } else if a.error > b.error { .Greater } else { .Equal } }
+    finders.truncate(limits.finders)
+    face_each_other(mut finders)
+    let used: Vec<bool> = Vec.filled(finders.len(), false)
+    for c in find_corners(finders) {
+        if c.seen.any({ k => used[k.finder] }) { continue }
+        // Use a smaller picture as long as a module has six pixels. That makes it less grainy.
+        let unit = std.f64.INFINITY
+        for k in c.seen { unit = std.f64.min(unit, unit_of(finders[k.finder])) }
+        let level: u64 = 0
+        while level + 1 < levels && unit >= 6.0 {
+            unit /= 2.0
+            level += 1
+        }
+        let scale = (1u64 << level).to_f64()
+        let seen = c.seen.map { k => Anchor { place: k.place, finder: moved(finders[k.finder], k.turn, 1.0 / scale) } }
+        let .Some(found) = read_symbol(s.sizes[level], seen, c.span, mut limits.modules) else { continue }
+        for p in mut found.corners { p = times(p, scale) }
+        out.push(move found)
+        for k in c.seen { used[k.finder] = true }
     }
     out
 }
 
-/// Marks the pixels that are darker than their surroundings.
-priv fn threshold(mut s: Scanner, picture: Gray) {
-    let (w, h) = (picture.w, picture.h)
-    let stride = w + 1
-    s.sums = Vec.filled(stride * (h + 1), 0)
-    s.dark = Vec.filled(w * h, 0)
-    for y in 0..h {
-        let sum: u32 = 0
-        for x in 0..w {
-            sum += picture.pixels[y * w + x].to_u32()
-            s.sums[(y + 1) * stride + x + 1] = s.sums[y * stride + x + 1].wrapping_add(sum)
-        }
+/// Halves the picture again and again. Returns the number of sizes that could have a symbol, including the given one.
+priv fn shrink(picture: Gray, mut sizes: Vec<Gray>) -> u64 {
+    let levels: u64 = 1
+    while picture.w >> levels >= 21 && picture.h >> levels >= 21 { levels += 1 }
+    // Measuring a picture takes one of a quarter of its size.
+    while sizes.len() < levels + 2 { sizes.push(Gray.empty()) }
+    sizes[0].w = picture.w
+    sizes[0].h = picture.h
+    sizes[0].pixels.resize_u8(picture.pixels.len(), 0)
+    let _ = std.slice.copy_bytes(mut sizes[0].pixels, picture.pixels)
+    for level in 1..levels + 2 {
+        let half = std.mem.replace(mut sizes[level], Gray.empty())
+        halve(sizes[level - 1], mut half)
+        sizes[level] = move half
     }
-    let reach = std.num.max(std.num.max(w, h) / 16, 8)
-    for y in 0..h {
-        let y0 = if y > reach { y - reach } else { 0 }
-        let y1 = std.num.min(y + reach + 1, h)
-        for x in 0..w {
-            let x0 = if x > reach { x - reach } else { 0 }
-            let x1 = std.num.min(x + reach + 1, w)
-            let sum = s.sums[y1 * stride + x1].wrapping_sub(s.sums[y0 * stride + x1])
-                .wrapping_sub(s.sums[y1 * stride + x0]).wrapping_add(s.sums[y0 * stride + x0])
-            let area = ((x1 - x0) * (y1 - y0)).to_u32()
-            s.dark[y * w + x] = if (picture.pixels[y * w + x].to_u32() + 6) * area < sum { 1 } else { 0 }
-        }
-    }
+    levels
 }
 
-/// The centre of something like a finder pattern, and the size of its modules.
-@derive(Copy)
-priv struct Centre { x: f64, y: f64, unit: f64, seen: u64 }
+/// The size of a finder pattern's modules in pixels.
+priv fn unit_of(f: Finder) -> f64 { cross(f.axes[0], f.axes[1]).sqrt() }
 
-/// Whether five runs are as long as one, one, three, one and one modules.
-priv fn is_finder(r: [u64; 5]) -> bool {
-    let total = r[0] + r[1] + r[2] + r[3] + r[4]
-    if total < 7 { return false }
-    let unit = total.to_f64() / 7.0
-    let slack = unit * 0.6 + 0.5
-    for i in 0..5u64 {
-        let want = if i == 2 { unit * 3.0 } else { unit }
-        if (r[i].to_f64() - want).abs() > (if i == 2 { slack * 2.0 } else { slack }) { return false }
-    }
-    true
-}
-
-priv fn find_centres(dark: [u8], w: u64, h: u64) -> Vec<Centre> {
-    let out: Vec<Centre> = []
-    for y in 0..h {
-        let r: [u64; 5] = [0; 5]
-        let last: u8 = 0
-        let run: u64 = 0
-        for x in 0..=w {
-            let now: u8 = if x < w { dark[y * w + x] } else { 2 }
-            if now == last {
-                run += 1
-                continue
-            }
-            for i in 0..4u64 { r[i] = r[i + 1] }
-            r[4] = run
-            if last == 1 && is_finder(r) {
-                let cx = x - r[4] - r[3] - r[2] / 2 - 1
-                add_centre(mut out, dark, w, h, cx, y)
-            }
-            last = now
-            run = 1
+/// Adds the best finder patterns of the picture at one of its sizes.
+priv fn find_finders(mut s: Scanner, level: u64, most: u64, mut all: Vec<Finder>) {
+    measure(mut s.shades, s.sizes[level + 2])
+    find_blobs(s.sizes[level], s.shades, mut s.dark, mut s.light)
+    let best: Vec<Finder> = []
+    for is_dark in [true, false] {
+        for b in if is_dark { s.dark.blobs } else { s.light.blobs } {
+            let .Some(f) = finder_at(s.sizes[level], b, shade_around(s.shades, b.at)) else { continue }
+            // The edges of small modules can't be seen as exactly.
+            if f.error < 0.05 + 0.2 / unit_of(f) { best.insert_top_k(move f, most, { a, b => a.error < b.error }) }
         }
     }
-    out.sort_by { a, b => b.seen.cmp(a.seen) }
-    out
-}
-
-/// The five runs through a pixel along a column or a row, and the middle of the third.
-priv fn cross(dark: [u8], w: u64, h: u64, x: u64, y: u64, down: bool) -> Option<(f64, f64)> {
-    let limit = if down { h } else { w }
-    let at = if down { y } else { x }
-    let r: [u64; 5] = [0; 5]
-    let i = at
-    for k in 0..3u64 {
-        while true {
-            let p = if down { dark[i * w + x] } else { dark[y * w + i] }
-            if (p == 1) != (k != 1) { break }
-            r[2 - k] += 1
-            if i == 0 { break }
-            i -= 1
+    let scale = (1u64 << level).to_f64()
+    for b in best {
+        let f = moved(b, 0, scale)
+        // It may be known from the picture at another size.
+        let unit = unit_of(f)
+        let same = all.find_index({ o =>
+            o.flip == f.flip && length(minus(o.at, f.at)) < unit * 2.0 && (unit_of(o) / unit).ln().abs() < 0.5
+        })
+        match same {
+            .Some(i) => { if f.error < all[i].error { all[i] = f } },
+            .None => all.push(f),
         }
     }
-    let after = at + 1
-    i = after
-    for k in 0..3u64 {
-        while i < limit {
-            let p = if down { dark[i * w + x] } else { dark[y * w + i] }
-            if (p == 1) != (k != 1) { break }
-            r[2 + k] += 1
-            i += 1
-        }
-    }
-    if !is_finder(r) { return .None }
-    let end = (i - r[4] - r[3]).to_f64()
-    .Some((end - r[2].to_f64() / 2.0, (r[0] + r[1] + r[2] + r[3] + r[4]).to_f64() / 7.0))
-}
-
-priv fn add_centre(mut all: Vec<Centre>, dark: [u8], w: u64, h: u64, x: u64, y: u64) {
-    let .Some((cy, tall)) = cross(dark, w, h, x, y, true) else { return }
-    let .Some((cx, wide)) = cross(dark, w, h, x, cy.to_u64(), false) else { return }
-    let unit = (tall + wide) / 2.0
-    for i in 0..all.len() {
-        let c = all[i]
-        if (c.x - cx).abs() < unit * 2.0 && (c.y - cy).abs() < unit * 2.0 && (c.unit - unit).abs() < unit * 0.5 {
-            let n = c.seen.to_f64()
-            all[i] = Centre {
-                x: (c.x * n + cx) / (n + 1.0), y: (c.y * n + cy) / (n + 1.0), unit: (c.unit * n + unit) / (n + 1.0)
-                seen: c.seen + 1
-            }
-            return
-        }
-    }
-    all.push(Centre { x: cx, y: cy, unit, seen: 1 })
-}
-
-/// Where the modules of a symbol that isn't seen at an angle are, from the centres of its finder patterns.
-@derive(Copy)
-priv struct Grid { a: Point, right: Point, down: Point, span: f64 }
-
-priv fn Grid.place(g: Grid, x: f64, y: f64) -> Point {
-    let s = (x - 3.5) / g.span
-    let t = (y - 3.5) / g.span
-    Point {
-        x: g.a.x + (g.right.x - g.a.x) * s + (g.down.x - g.a.x) * t
-        y: g.a.y + (g.right.y - g.a.y) * s + (g.down.y - g.a.y) * t
-    }
-}
-
-/// Reads the symbol with `a` at its corner between the other two.
-priv fn try_corner(dark: [u8], w: u64, h: u64, a: Centre, b: Centre, c: Centre) -> Option<Found> {
-    let (ux, uy) = (b.x - a.x, b.y - a.y)
-    let (vx, vy) = (c.x - a.x, c.y - a.y)
-    let long = (ux * ux + uy * uy).sqrt()
-    let short = (vx * vx + vy * vy).sqrt()
-    let unit = (a.unit + b.unit + c.unit) / 3.0
-    if long < unit * 10.0 || short < unit * 10.0 || long > short * 1.5 || short > long * 1.5 { return .None }
-    if ((ux * vx + uy * vy) / (long * short)).abs() > 0.4 { return .None }
-    let (right, down) = if ux * vy - uy * vx > 0.0 { (b, c) } else { (c, b) }
-    let about = ((long + short) / 2.0 / unit + 7.0 - 17.0) / 4.0
-    for guess in [0.0f64, 1.0, -1.0] {
-        let version = (about + guess).round().to_i64()
-        if version < 1 || version > 40 { continue }
-        let size = version.to_u64() * 4 + 17
-        let span = (size - 7).to_f64()
-        let m = qr_scanner.code.Modules.new(size)
-        let grid = Grid { a: Point { x: a.x, y: a.y }, right: Point { x: right.x, y: right.y }, down: Point { x: down.x, y: down.y }, span }
-        for y in 0..size {
-            for x in 0..size {
-                let p = grid.place(x.to_f64() + 0.5, y.to_f64() + 0.5)
-                if p.x < 0.0 || p.y < 0.0 || p.x >= w.to_f64() || p.y >= h.to_f64() { continue }
-                m.set(x, y, dark[p.y.to_u64() * w + p.x.to_u64()] == 1)
-            }
-        }
-        let code = qr_scanner.code.read(m) catch { _ => { continue } }
-        let end = size.to_f64()
-        return .Some(Found { code: move code, corners: [grid.place(0.0, 0.0), grid.place(end, 0.0), grid.place(end, end), grid.place(0.0, end)] })
-    }
-    .None
 }

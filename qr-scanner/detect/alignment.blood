@@ -1,0 +1,123 @@
+/// Alignment patterns: a dark module in a light ring in a dark ring. Larger symbols have more of them, which show how
+/// a symbol is bent.
+namespace qr_scanner.detect
+
+/// The places of alignment patterns and finder patterns in a symbol: where some rows and columns cross.
+priv struct Lattice {
+    /// The middles of these rows and columns, in modules.
+    lines: Vec<f64>
+    /// How far each crossing is from where the sheet has it, in pixels, row by row.
+    shifts: Vec<Point>
+    /// Whether the crossing was seen and not just guessed.
+    seen: Vec<bool>
+}
+
+/// The plane of a symbol whose finder patterns are in `fit`. The alignment pattern in the corner without one makes it
+/// more exact.
+priv fn plane_of(g: Gray, flip: u8, mut fit: Fit, size: u64) -> Option<Plane> {
+    let plane = solve(fit)?
+    if size == 21 { return .Some(plane) }
+    let last = size.to_f64() - 6.5
+    let reach = 2.0 + size.to_f64() * 0.04
+    let none = Point { x: 0.0, y: 0.0 }
+    let .Some(shift) = find_pattern(g, flip, flat_sheet(plane, size), last, last, none, reach) else {
+        return .Some(plane)
+    }
+    add_point(mut fit, last, last, plus(place(plane, last, last), shift), 30.0)
+    solve(fit)
+}
+
+/// Looks for the alignment patterns.
+priv fn find_lattice(g: Gray, flip: u8, sheet: Sheet, size: u64) -> Lattice {
+    let lines = qr_scanner.code.alignment_centres((size - 17) / 4).map { c => c.to_f64() + 0.5 }
+    let n = lines.len()
+    let out = Lattice { lines, shifts: Vec.filled(n * n, Point { x: 0.0, y: 0.0 }), seen: Vec.filled(n * n, false) }
+    if n == 0 { return out }
+    for i in [0u64, n - 1, n * (n - 1)] { out.seen[i] = true }
+    for i in 0..n * n {
+        if out.seen[i] { continue }
+        let guess = guess_shift(out, i)
+        out.shifts[i] = guess
+        if find_pattern(g, flip, sheet, out.lines[i % n], out.lines[i / n], guess, 4.0) is .Some(shift) {
+            out.shifts[i] = shift
+            out.seen[i] = true
+        }
+    }
+    out
+}
+
+/// The shift of a crossing after those before it.
+priv fn guess_shift(l: Lattice, i: u64) -> Point {
+    let n = l.lines.len()
+    let (column, row) = (i % n, i / n)
+    if row == 0 { return l.shifts[i - 1] }
+    if column == 0 { return l.shifts[i - n] }
+    let (a, b, c) = (l.shifts[i - 1], l.shifts[i - n], l.shifts[i - n - 1])
+    minus(plus(a, b), c)
+}
+
+/// How far a place in the symbol is from where the sheet has it: between those of the crossings around it.
+priv fn shift_at(l: Lattice, x: f64, y: f64) -> Point {
+    let n = l.lines.len()
+    if n == 0 { return Point { x: 0.0, y: 0.0 } }
+    let (i, s) = along(l, x)
+    let (j, t) = along(l, y)
+    let (a, b) = (l.shifts[j * n + i], l.shifts[j * n + i + 1])
+    let (c, d) = (l.shifts[(j + 1) * n + i], l.shifts[(j + 1) * n + i + 1])
+    mix(mix(a, 1.0 - s, b, s), 1.0 - t, mix(c, 1.0 - s, d, s), t)
+}
+
+/// The line before a place, and how far it is on the way to the next one, from 0 to 1.
+priv fn along(l: Lattice, x: f64) -> (u64, f64) {
+    let i: u64 = 0
+    while i + 2 < l.lines.len() && x > l.lines[i + 1] { i += 1 }
+    (i, ((x - l.lines[i]) / (l.lines[i + 1] - l.lines[i])).clamp(0.0, 1.0))
+}
+
+/// Looks for the alignment pattern at a place of a sheet, up to `reach` modules from a guess. The guess and the answer
+/// say how far it is from where the sheet has it, in pixels.
+priv fn find_pattern(g: Gray, flip: u8, sheet: Sheet, x: f64, y: f64, guess: Point, reach: f64) -> Option<Point> {
+    let p = place_on(sheet, x, y)
+    let (right, down) = ways_on(sheet, x, y)
+    let middle = plus(p, guess)
+    let best: f64 = 0.0
+    let (best_s, best_t): (f64, f64) = (0.0, 0.0)
+    for (steps, step) in [((reach * 2.0).to_i64(), 0.5f64), (1, 0.25), (1, 0.125), (1, 0.0625)] {
+        let (from_s, from_t) = (best_s, best_t)
+        for j in -steps..steps + 1 {
+            for i in -steps..steps + 1 {
+                let (s, t) = (from_s + i.to_f64() * step, from_t + j.to_f64() * step)
+                let at = plus(middle, mix(right, s, down, t))
+                // It's more likely near the guess.
+                let score = likeness(g, flip, at, right, down) - std.f64.max(s.abs(), t.abs()) * 0.03
+                if score > best {
+                    best = score
+                    best_s = s
+                    best_t = t
+                }
+            }
+        }
+    }
+    if best < 0.6 { return .None }
+    .Some(plus(guess, mix(right, best_s, down, best_t)))
+}
+
+/// The correlation with an alignment pattern. It's 1 for a perfect one.
+priv fn likeness(g: Gray, flip: u8, at: Point, right: Point, down: Point) -> f64 {
+    let light: f64 = 0.0
+    let sum: f64 = 0.0
+    let squares: f64 = 0.0
+    for j in -2..3i64 {
+        for i in -2..3i64 {
+            let (s, t) = (i.to_f64(), j.to_f64())
+            let v = shade(g, flip, at.x + right.x * s + down.x * t, at.y + right.y * s + down.y * t)
+            sum += v
+            squares += v * v
+            if std.num.max(i.abs(), j.abs()) == 1 { light += v }
+        }
+    }
+    // 8 of the 25 modules are light.
+    let spread = (squares - sum * sum / 25.0) * 8.0 * 17.0 / 25.0
+    if spread < 25.0 { return 0.0 }
+    (light - sum * 8.0 / 25.0) / spread.sqrt()
+}

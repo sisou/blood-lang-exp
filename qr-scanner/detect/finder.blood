@@ -1,0 +1,276 @@
+/// Finder patterns: a dark square in a light ring in a dark ring, at three corners of a symbol. In decorated symbols
+/// they can be circles.
+namespace qr_scanner.detect
+
+/// A finder pattern in a picture. Its axes are parallel to its sides, but it isn't known which of them point right and
+/// down in the symbol. Those of a round one can point anywhere.
+priv struct Finder {
+    at: Point
+    /// One module along each axis, in pixels. The shorter way from the first to the second is like from right to down.
+    axes: [Point; 2]
+    /// The middles of its outer sides: the one along the first axis, the one along the second and so on around it.
+    sides: [Point; 4]
+    round: bool
+    /// 0 for dark on light, 255 for light on dark.
+    flip: u8
+    /// The shade between dark and light, if light on dark is flipped.
+    middle: f64
+    /// How far the edges are from a perfect pattern, in modules.
+    error: f64
+}
+
+/// A finder pattern in a picture that is `scale` times as large, with its first axis after some quarter turns.
+priv fn moved(f: Finder, turn: u64, scale: f64) -> Finder {
+    let out = Finder { at: times(f.at, scale), ..f }
+    for k in 0..2u64 {
+        let i = (turn + k) % 4
+        out.axes[k] = times(f.axes[i % 2], if i < 2 { scale } else { 0.0 - scale })
+    }
+    for k in 0..4u64 { out.sides[k] = times(f.sides[(turn + k) % 4], scale) }
+    out
+}
+
+/// The directions in which it's looked for edges.
+const RAYS: u64 = 32
+const WAYS: [Point; 32] = directions()
+
+priv fn directions() -> [Point; 32] {
+    let out: [Point; 32] = [Point { x: 1.0, y: 0.0 }; 32]
+    // The cosine and sine of a 32nd of a turn.
+    let step = Point { x: 0.9807852804032304, y: 0.19509032201612825 }
+    for i in 1..RAYS { out[i] = turned_by(out[i - 1], step) }
+    out
+}
+
+/// Turns a way by the angle whose cosine and sine these are.
+priv fn turned_by(p: Point, turn: Point) -> Point {
+    Point { x: p.x * turn.x - p.y * turn.y, y: p.x * turn.y + p.y * turn.x }
+}
+
+/// Looks around a blob whether it's the middle of a finder pattern. `around` is the shade of its surroundings.
+priv fn finder_at(g: Gray, blob: Blob, around: f64) -> Option<Finder> {
+    let dark = shade(g, blob.flip, blob.at.x, blob.at.y)
+    let contrast = (if blob.flip == 0 { around } else { 255.0 - around }) - dark
+    if !(contrast > 1.0) { return .None }
+    // These ways map a circle to an ellipse that is as large and as stretched as the blob. They're a module long.
+    let root = (blob.xx * blob.yy - blob.xy * blob.xy).sqrt()
+    let scale = (12.0f64).sqrt() / 3.0 / (blob.xx + blob.yy + root * 2.0).sqrt()
+    let right = Point { x: (blob.xx + root) * scale, y: blob.xy * scale }
+    let down = Point { x: blob.xy * scale, y: (blob.yy + root) * scale }
+    let rays: [Ray; 32] = [Ray { way: right, ends: [0.0; 3], light: 0.0 }; 32]
+    let bad: u64 = 0
+    for i in 0..RAYS {
+        // Neighbours tell less than rays in other directions, so take 11 steps at once.
+        let k = i * 11 % RAYS
+        let way = mix(right, WAYS[k].x, down, WAYS[k].y)
+        rays[k] = follow(g, blob.flip, blob.at, way, dark, contrast)
+        if rays[k].ends[1] == 0.0 { bad += 1 }
+        // Most of what isn't a finder pattern is given up here, after two rays.
+        if bad > 1 + i / 6 { return .None }
+    }
+    let (turn, squareness) = turn_of(rays)
+    let round = squareness < ROUND
+    let edges = edges_of(rays, blob.at, turn, round)
+    let size = length(plus(right, down)) * 3.5
+    let plane = fit_edges(edges, round, blob.at, size)?
+    let before = edges.len()
+    edges.retain { e => miss(plane, e).abs() < 0.6 }
+    if edges.len() * 4 < before * 3 || edges.len() < 24 { return .None }
+    plane = fit_edges(edges, round, blob.at, size)?
+    let light: f64 = 0.0
+    for r in rays { light += r.light }
+    .Some(Finder {
+        at: place(plane, 0.0, 0.0)
+        axes: [
+            minus(place(plane, 0.5, 0.0), place(plane, -0.5, 0.0))
+            minus(place(plane, 0.0, 0.5), place(plane, 0.0, -0.5))
+        ]
+        sides: [place(plane, 3.5, 0.0), place(plane, 0.0, 3.5), place(plane, -3.5, 0.0), place(plane, 0.0, -3.5)]
+        round
+        flip: blob.flip
+        middle: (light / (RAYS - bad).to_f64() + dark) / 2.0
+        error: error_of(edges, plane)
+    })
+}
+
+/// What's seen on the way from the middle of a finder pattern to its outside.
+@derive(Copy)
+priv struct Ray {
+    /// The way, as long as a module is in this direction on average.
+    way: Point
+    /// Where the square, the light ring and the dark ring end, in units of `way`. 0 means that it can't be seen.
+    ends: [f64; 3]
+    /// The shade of the light ring.
+    light: f64
+}
+
+/// The places on a ray that are looked at first and how far they're apart, in units of its way. A corner of a finder
+/// pattern is five modules from its middle.
+const STEP: f64 = 0.35
+const STEPS: u64 = 16
+
+/// Looks along a ray for the square's end and those of the rings.
+priv fn follow(g: Gray, flip: u8, from: Point, way: Point, dark: f64, contrast: f64) -> Ray {
+    let none = Ray { way, ends: [0.0; 3], light: 0.0 }
+    let line = Line { from, step: Point { x: way.x * STEP, y: way.y * STEP }, shades: [dark; 16] }
+    let light = dark
+    let at_light: u64 = 0
+    // The darkest place of the dark ring.
+    let deep = dark
+    let at_deep: u64 = 0
+    let n: u64 = 0
+    let ended = for i in 1..STEPS {
+        let (x, y) = (from.x + line.step.x * i.to_f64(), from.y + line.step.y * i.to_f64())
+        // What's beyond the edge of the picture counts as light, so that the ring can end there.
+        let inside = x >= 0.0 && y >= 0.0 && x <= g.w.to_f64() && y <= g.h.to_f64()
+        let here = if inside { shade(g, flip, x, y) } else { 255.0 }
+        line.shades[i] = here
+        n = i
+        if at_deep == 0 {
+            // The lightest place of the light ring is the last one before it gets much darker.
+            if here > light {
+                light = here
+                at_light = i
+            } else if light - dark > contrast * 0.6 && light - here > (light - dark) * 0.2 {
+                deep = here
+                at_deep = i
+            } else if i > 11 {
+                return none
+            }
+        } else if here < deep {
+            deep = here
+            at_deep = i
+        } else if here > (light + deep) / 2.0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if at_deep == 0 { return none }
+    let first = passes(g, flip, line, 0, at_light, (light + dark) / 2.0)
+    let second = passes(g, flip, line, at_light, at_deep, (light + deep) / 2.0)
+    let unit = (first + second) / 4.0
+    if (unit - 1.2).abs() > 0.4 || (first / unit - 1.5).abs() > 0.4 { return none }
+    let third = if ended { passes(g, flip, line, at_deep, n, (light + deep) / 2.0) } else { 0.0 }
+    let whole = ended && (third / unit - 3.5).abs() < 0.7
+    Ray { way, ends: [first, second, if whole { third } else { 0.0 }], light }
+}
+
+/// The shades along a ray.
+priv struct Line { from: Point, step: Point, shades: [f64; 16] }
+
+/// Where the shades of a line get to the other side of a limit between two of its steps, in units of its way.
+priv fn passes(g: Gray, flip: u8, l: Line, from: u64, to: u64, limit: f64) -> f64 {
+    let above = l.shades[from] > limit
+    let i = from + 1
+    while i < to && (l.shades[i] > limit) == above { i += 1 }
+    let (near, far) = (i.to_f64() - 1.0, i.to_f64())
+    let (before, after) = (l.shades[i - 1], l.shades[i])
+    // Look closer.
+    for _ in 0..2u64 {
+        let half = (near + far) / 2.0
+        let here = shade(g, flip, l.from.x + l.step.x * half, l.from.y + l.step.y * half)
+        if (here > limit) == above {
+            near = half
+            before = here
+        } else {
+            far = half
+            after = here
+        }
+    }
+    let part = if before == after { 0.5 } else { (limit - before) / (after - before) }
+    (near + (far - near) * part.clamp(0.0, 1.0)) * STEP
+}
+
+/// Below this it's a circle. It's 0.15 for a square.
+const ROUND: f64 = 0.05
+
+/// The direction of a side's normal in relation to the first ray, and how much like a square it is. The corners are
+/// where the rays are longest.
+priv fn turn_of(rays: [Ray; 32]) -> (Point, f64) {
+    let (sum, seen): (f64, f64) = (0.0, 0.0)
+    for r in rays {
+        if r.ends[1] == 0.0 { continue }
+        sum += r.ends[0] + r.ends[1]
+        seen += 1.0
+    }
+    let (x, y): (f64, f64) = (0.0, 0.0)
+    for k in 0..RAYS {
+        if rays[k].ends[1] == 0.0 { continue }
+        let less = sum / seen - rays[k].ends[0] - rays[k].ends[1]
+        let four = WAYS[k * 4 % RAYS]
+        x += less * four.x
+        y += less * four.y
+    }
+    let (sin, cos) = (y.atan2(x) / 4.0).sin_cos()
+    (Point { x: cos, y: sin }, (x * x + y * y).sqrt() * 2.0 / sum)
+}
+
+/// A point on the outline of the square or of a ring.
+@derive(Copy)
+priv struct Edge {
+    at: Point
+    /// The way out at a right angle to the edge, in the finder pattern, and how far it is from the middle in modules.
+    out: Point
+    far: f64
+    /// A number for the ring and the axis.
+    kind: u64
+}
+
+/// The edges that the rays have met. `turn` is the direction of a side's normal.
+priv fn edges_of(rays: [Ray; 32], middle: Point, turn: Point, round: bool) -> Vec<Edge> {
+    let out: Vec<Edge> = Vec.with_capacity(RAYS * 3)
+    for k in 0..RAYS {
+        let way = turned_by(WAYS[k], Point { x: turn.x, y: 0.0 - turn.y })
+        let axis: u64 = if round || way.x.abs() > way.y.abs() { 0 } else { 1 }
+        if !round {
+            // Blur makes the corners round.
+            if (way.x.abs() - way.y.abs()).abs() < 0.2 { continue }
+            way = if axis == 0 { Point { x: way.x.signum(), y: 0.0 } } else { Point { x: 0.0, y: way.y.signum() } }
+        }
+        for j in 0..3u64 {
+            let end = rays[k].ends[j]
+            if end <= 0.0 { continue }
+            let at = plus(middle, times(rays[k].way, end))
+            out.push(Edge { at, out: way, far: j.to_f64() + 1.5, kind: j * 2 + axis })
+        }
+    }
+    out
+}
+
+/// The plane with the finder pattern's middle at 0, 0.
+priv fn fit_edges(edges: [Edge], round: bool, middle: Point, size: f64) -> Option<Plane> {
+    let fit = new_fit(middle, size)
+    for e in edges {
+        add_line(mut fit, e.out, e.far, e.at, 1.0)
+        // A circle doesn't show how it's turned, so keep it as it is.
+        if round { add_line(mut fit, Point { x: 0.0 - e.out.y, y: e.out.x }, 0.0, e.at, 1.0) }
+    }
+    // Prefer a view from straight above.
+    fit.rows[6 * 9 + 6] += 1.0
+    fit.rows[7 * 9 + 7] += 1.0
+    solve(fit)
+}
+
+/// How much farther from the middle an edge is than the plane has it, in modules.
+priv fn miss(p: Plane, e: Edge) -> f64 {
+    let at = seen_at(p, e.at)
+    at.x * e.out.x + at.y * e.out.y - e.far
+}
+
+/// How far the edges are from where they should be, as the root of the mean square in modules.
+priv fn error_of(edges: [Edge], p: Plane) -> f64 {
+    // Blur moves the edges of a square or a ring in or out on all sides, and motion those on two sides. So it's fine if
+    // all of a kind are off.
+    let sums: [f64; 6] = [0.0; 6]
+    let counts: [f64; 6] = [0.0; 6]
+    let squares: f64 = 0.0
+    for e in edges {
+        let off = miss(p, e)
+        sums[e.kind] += off
+        counts[e.kind] += 1.0
+        squares += off * off
+    }
+    for k in 0..6u64 { if counts[k] > 0.0 { squares -= sums[k] * sums[k] / counts[k] } }
+    (std.f64.max(squares, 0.0) / edges.len().to_f64()).sqrt()
+}

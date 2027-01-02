@@ -1,0 +1,110 @@
+/// Points, and how a flat symbol lies in a picture.
+namespace qr_scanner.detect
+
+/// A place in a picture, in pixels from its top left corner. The centre of the first pixel is at 0.5, 0.5.
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f64, pub y: f64 }
+
+priv fn plus(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y } }
+
+priv fn minus(a: Point, b: Point) -> Point { Point { x: a.x - b.x, y: a.y - b.y } }
+
+priv fn times(a: Point, n: f64) -> Point { Point { x: a.x * n, y: a.y * n } }
+
+/// The way that is `s` times `a` and then `t` times `b`.
+priv fn mix(a: Point, s: f64, b: Point, t: f64) -> Point { Point { x: a.x * s + b.x * t, y: a.y * s + b.y * t } }
+
+/// Positive if the shorter way from `a` to `b` is the one from right to down.
+priv fn cross(a: Point, b: Point) -> f64 { a.x * b.y - a.y * b.x }
+
+priv fn length(a: Point) -> f64 { (a.x * a.x + a.y * a.y).sqrt() }
+
+/// A projective map from the modules of a symbol to pixels. The symbol's top left corner is at 0, 0.
+priv struct Plane { m: [f64; 9] }
+
+priv fn place(p: Plane, x: f64, y: f64) -> Point {
+    let m = p.m
+    let w = m[6] * x + m[7] * y + m[8]
+    Point { x: (m[0] * x + m[1] * y + m[2]) / w, y: (m[3] * x + m[4] * y + m[5]) / w }
+}
+
+/// The place in the symbol, in modules, that is at a pixel.
+priv fn seen_at(p: Plane, pixel: Point) -> Point {
+    let m = p.m
+    let (a, b) = (m[0] - m[6] * pixel.x, m[1] - m[7] * pixel.x)
+    let (c, d) = (m[3] - m[6] * pixel.y, m[4] - m[7] * pixel.y)
+    let (e, f) = (m[8] * pixel.x - m[2], m[8] * pixel.y - m[5])
+    Point { x: (e * d - b * f) / (a * d - b * c), y: (a * f - e * c) / (a * d - b * c) }
+}
+
+/// Collects lines of a symbol that are seen in a picture, for the plane that fits them best.
+priv struct Fit {
+    /// The middle of the picture's part with the symbol and the size of that part, which keep the numbers small.
+    middle: Point
+    extent: f64
+    /// Eight equations with eight unknowns.
+    rows: [f64; 72]
+}
+
+priv fn new_fit(middle: Point, extent: f64) -> Fit { Fit { middle, extent, rows: [0.0; 72] } }
+
+/// Says that a line of the symbol goes through a pixel. `out` is the way to it at a right angle, and `far` the distance
+/// from the top left corner, in modules.
+priv fn add_line(mut f: Fit, out: Point, far: f64, pixel: Point, weight: f64) {
+    let x = (pixel.x - f.middle.x) / f.extent
+    let y = (pixel.y - f.middle.y) / f.extent
+    let row: [f64; 9] = [out.x * x, out.x * y, out.x, out.y * x, out.y * y, out.y, 0.0 - far * x, 0.0 - far * y, far]
+    for i in 0..8u64 {
+        for j in 0..9u64 { f.rows[i * 9 + j] += row[i] * row[j] * weight }
+    }
+}
+
+/// Says where a point of the symbol is.
+priv fn add_point(mut f: Fit, x: f64, y: f64, pixel: Point, weight: f64) {
+    add_line(mut f, Point { x: 1.0, y: 0.0 }, x, pixel, weight)
+    add_line(mut f, Point { x: 0.0, y: 1.0 }, y, pixel, weight)
+}
+
+/// The plane with the least squares of errors in modules, unless the lines say too little.
+priv fn solve(f: Fit) -> Option<Plane> {
+    let r = f.rows
+    if !eliminate(mut r, 8) { return .None }
+    let g: [f64; 9] = [1.0; 9]
+    for i in 0..8u64 { g[i] = r[i * 9 + 8] }
+    // That's the way from pixels to modules. Turn it round, and undo the change of numbers.
+    let m: [f64; 9] = [
+        g[4] * g[8] - g[5] * g[7], g[2] * g[7] - g[1] * g[8], g[1] * g[5] - g[2] * g[4],
+        g[5] * g[6] - g[3] * g[8], g[0] * g[8] - g[2] * g[6], g[2] * g[3] - g[0] * g[5],
+        g[3] * g[7] - g[4] * g[6], g[1] * g[6] - g[0] * g[7], g[0] * g[4] - g[1] * g[3],
+    ]
+    for j in 0..3u64 {
+        m[j] = m[j] * f.extent + f.middle.x * m[6 + j]
+        m[3 + j] = m[3 + j] * f.extent + f.middle.y * m[6 + j]
+    }
+    .Some(Plane { m })
+}
+
+/// Solves `n` equations with `n` unknowns. A row has the factors of the unknowns and then the right side, which becomes
+/// the solution. False if there is none or there are many.
+priv fn eliminate(mut r: [f64], n: u64) -> bool {
+    let wide = n + 1
+    for k in 0..n {
+        let top = k
+        for i in k + 1..n {
+            if r[i * wide + k].abs() > r[top * wide + k].abs() { top = i }
+        }
+        let first = r[top * wide + k]
+        if !(first.abs() > 1e-12) { return false }
+        for j in k..wide {
+            let new = r[top * wide + j] / first
+            r[top * wide + j] = r[k * wide + j]
+            r[k * wide + j] = new
+        }
+        for i in 0..n {
+            if i == k { continue }
+            let factor = r[i * wide + k]
+            for j in k..wide { r[i * wide + j] -= factor * r[k * wide + j] }
+        }
+    }
+    true
+}
