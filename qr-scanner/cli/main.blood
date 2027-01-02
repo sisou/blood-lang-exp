@@ -5,7 +5,7 @@ namespace qr_scanner.cli
 @derive(cli.Command)
 @cli.Command(name: "qr-scanner", version: "0.1.0", after_help: """
 PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, TIFF and YUV4MPEG2 (.y4m) are built in. For everything else, such as
-MP4, WebM or HEIC, ffmpeg has to be installed. It hands over at most 60 frames per second. What is in a file
+MP4, WebM or AVIF, ffmpeg has to be installed. It hands over at most 60 frames per second. What is in a file
 decides, not its name.
 
 Standard input can be a picture or YUV4MPEG2. The latter is read while it comes in, so that this finds the

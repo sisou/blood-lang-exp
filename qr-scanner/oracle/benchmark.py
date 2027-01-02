@@ -189,6 +189,16 @@ def damaged(rng):
     return warp(canvas(rng), picture, tilted(rng, rng.randint(250, 480), 800, 600, 0.15)), [text]
 
 
+def hidden(rng):
+    """With a thumb or a sticker on one corner."""
+    version = rng.randint(2, 8)
+    picture, text = symbol(rng, 8, version, "H")
+    size = picture.shape[0]
+    x, y = rng.choice([(0, 0), (size, 0), (0, size)])
+    cv2.circle(picture, (x, y), rng.randint(70, 95), rng.randint(0, 255), -1)
+    return warp(canvas(rng), picture, tilted(rng, rng.randint(250, 480), 800, 600, 0.15)), [text]
+
+
 def crowded(rng):
     """Among text, lines and squares."""
     picture = canvas(rng)
@@ -240,17 +250,32 @@ def bent(rng):
 
 def dotted(rng):
     """Round modules, as some generators draw them."""
+    return dots(rng, lambda out, x, y: out.__setitem__(
+        (slice(y * 12, y * 12 + 84), slice(x * 12, x * 12 + 84)), np.kron(FINDER, np.ones((12, 12), np.uint8))))
+
+
+def rounded(rng):
+    """Like `dotted`, and the finder patterns are circles too."""
+    def finder(out, x, y):
+        for reach, tone in ((7, 0), (5, 255), (3, 0)):
+            cv2.circle(out, (x * 12 + 42, y * 12 + 42), reach * 6, tone, -1, cv2.LINE_AA)
+    return dots(rng, finder)
+
+
+FINDER = np.array([[255 * (max(abs(x), abs(y)) == 2) for x in range(-3, 4)] for y in range(-3, 4)], np.uint8)
+
+
+def dots(rng, draw_finder):
     version = rng.randint(1, 6)
     picture, text = symbol(rng, 1, version, rng.choice("MQH"))
     size = picture.shape[0]
     out = np.full((size * 12, size * 12), 255, np.uint8)
-    for y in range(size):
-        for x in range(size):
-            in_finder = (x < 11 and y < 11) or (x >= size - 11 and y < 11) or (x < 11 and y >= size - 11)
-            if picture[y, x] == 0 and in_finder:
-                out[y * 12:y * 12 + 12, x * 12:x * 12 + 12] = 0
-            elif picture[y, x] == 0:
-                cv2.circle(out, (x * 12 + 6, y * 12 + 6), 5, 0, -1, cv2.LINE_AA)
+    finders = [(4, 4), (size - 11, 4), (4, size - 11)]
+    for y, x in np.argwhere(picture == 0):
+        if not any(a <= x < a + 7 and b <= y < b + 7 for a, b in finders):
+            cv2.circle(out, (int(x) * 12 + 6, int(y) * 12 + 6), 5, 0, -1, cv2.LINE_AA)
+    for a, b in finders:
+        draw_finder(out, a, b)
     return warp(canvas(rng), out, tilted(rng, rng.randint(200, 480), 800, 600, 0.15)), [text]
 
 
@@ -276,7 +301,7 @@ def empty(rng):
 
 
 KINDS = [clean, turned, perspective, small, blurred, moving, grainy, faint, shaded, large, inverted, mirrored, damaged,
-         crowded, several, bent, dotted, compressed, empty]
+         hidden, crowded, several, bent, dotted, rounded, compressed, empty]
 
 
 # ── Scanners ───────────────────────────────────────────────────────────────────────────────────
@@ -326,8 +351,12 @@ def drawn_set(folder, kind, count, seed):
     return files, truth
 
 
-# A photo with a symbol inside another, of which ZXing's own test expects only the outer one.
-ALSO = {(2, "16"): ["[内側QRコード]\n\n*ダブルQR*\nhttp://d-qr.net/ex/"]}
+# Where the texts that ZXing expects are wrong: "photograph" instead of "photography", and a symbol inside another, of
+# which it only expects the outer one.
+CORRECTED = {
+    (2, "13"): ["The 2005 USGS aerial photography of the Washington Monument is censored."],
+    (2, "16"): ["[外側QRコード]\n \n*ﾀﾞﾌﾞﾙQR*\nhttp://d-qr.net/ex/", "[内側QRコード]\n\n*ダブルQR*\nhttp://d-qr.net/ex/"],
+}
 
 
 def photo_set(folder, photos, number, degrees):
@@ -338,7 +367,7 @@ def photo_set(folder, photos, number, degrees):
         path = folder / f"photo-{number}-{degrees}-{p.stem}.png"
         cv2.imwrite(str(path), np.rot90(cv2.imread(str(p)), -degrees // 90))
         files.append(str(path))
-        truth.append([p.with_suffix(".txt").read_text(encoding="utf-8"), *ALSO.get((number, p.stem), [])])
+        truth.append(CORRECTED.get((number, p.stem)) or [p.with_suffix(".txt").read_text(encoding="utf-8")])
     return files, truth
 
 
