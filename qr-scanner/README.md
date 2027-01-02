@@ -13,7 +13,7 @@ Install [Blood](https://blood-lang.org) 0.0.28, then:
 ./qr-scanner photo.jpg                  # print what the codes say
 ./qr-scanner --json *.png clip.mp4      # also where they are, in a video when, and more
 ./qr-scanner --first clip.webm          # stop at the first code
-./qr-scanner --all --step 10 clip.mkv   # every 10th frame, and every frame that shows a code
+./qr-scanner --all --step 10 clip.mkv   # every 10th frame, with all of its codes, not only new ones
 ffmpeg -f v4l2 -i /dev/video0 -pix_fmt gray -f yuv4mpegpipe - | ./qr-scanner -   # a camera, live
 ```
 
@@ -22,7 +22,7 @@ PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, TIFF and YUV4MPEG2 (`.y4m`) are built 
 Each line of `--json` is an object:
 
 - `file`, `text`, and `bytes`, the content as it is stored, in Base64.
-- `corners`: `[x, y]` in pixels for the top left, top right, bottom right and bottom left of the symbol, which can be turned in the picture. They count in the picture as it is stored, also if a phone has noted that it should be turned.
+- `corners`: `[x, y]` in pixels for the top left, top right, bottom right and bottom left of the symbol, which can be turned in the picture. They count in the picture as it is stored, even if a phone has noted that it should be turned. Only videos are turned first, by `ffmpeg`.
 - `time` in seconds and `frame` from 0, in a video. What `ffmpeg` reads counts as a video, even a single picture. It hands over a steady number of frames per second, 60 at most, so if they come irregularly in the file, go by the time.
 - `version` (1 to 40, for the size), `level` (L, M, Q or H, for the error correction), `mask`, and `corrected`, the number of wrong codewords.
 - `mirrored`, `gs1` and `sequence`, only if they apply. [`scanner.js`](site/scanner.js) explains them.
@@ -55,20 +55,26 @@ To run the page itself, `python3 -m http.server --directory site` and open http:
 
 `oracle/benchmark.py` counts how many symbols it reads, next to two well-known scanners on the same pictures:
 
-| Pictures | Symbols | This scanner | [zxing-cpp](https://github.com/zxing-cpp/zxing-cpp) 3.1.0 | OpenCV 5.1.0 |
+| Pictures | Symbols | This scanner | [zxing-cpp](https://github.com/zxing-cpp/zxing-cpp) 3.2.3 | OpenCV 5.1.0 |
 | --- | ---: | ---: | ---: | ---: |
-@TABLE@
+| [ZXing's test photos](https://github.com/zxing/zxing/tree/master/core/src/test/resources/blackbox): 180 symbols, each in four rotations | 720 | 720 | 668 | 364 |
+| Drawn: clean, turned, tilted, small, large, inverted, mirrored, several at once | 1087 | 1087 | 1082 | 714 |
+| Drawn: blurred, moving, grainy, faint, faint and close, in shadow, compressed | 700 | 698 | 671 | 493 |
+| Drawn: damaged, one corner covered, bent, round modules, round finder patterns, among clutter | 600 | 599 | 485 | 223 |
 
-@AFTER@
+This scanner was tuned with the photos, and with drawn pictures like these, but not with these: they are from `--seed 5150 --count 100`, which was used only once, at the end. So the photos say less than the rest. The other two ran with their default settings. Neither looks for symbols with a covered corner, which are 100 of the 600 in the last row. OpenCV got 30 wrong texts out of the photos. Apart from that, nobody read a wrong text, nor anything in 100 more pictures without a symbol.
+
+In Chromium on a 2.3 GHz Xeon, scanning a canvas takes about 8 ms at 1280 × 720 and 17 ms at 1920 × 1080. The command line needs about 3 ms for a frame of 1280 × 720. Grainy or crowded pictures take several times as long, and so does `thorough`.
 
 ## What it can't do
 
-- Micro QR, rMQR and other kinds of codes, such as Data Matrix and bar codes.
+- Read Micro QR, rMQR and other kinds of codes, such as Data Matrix and bar codes.
 - Join the parts of a message that is spread over several symbols. It reads each part and says which one it is.
-- Big5, Korean and UTF-32, where a symbol names them as its character set, and rare Chinese characters in GBK and GB 18030. The bytes are in the output.
-- HEIC photos of iPhones on the command line, unless your `ffmpeg` can read them. Version 6.1 can't.
-- MP4 and the like on standard input.
-- Look at more than the first picture of an animated PNG or WebP or a TIFF with several pages, or, on the web page, of any animated picture.
+- Read Big5, Korean and UTF-32, where a symbol names them as its character set, and rare Chinese characters in GBK and GB 18030. The bytes are in the output.
+- Find more than about 300 symbols in one picture.
+- Look at more than the first picture of an animated PNG or WebP, a TIFF with several pages or a bare Motion JPEG stream, or, on the web page, of any animated picture.
+
+On the command line, some things depend on `ffmpeg`. Version 6.1 can't read the HEIC photos of iPhones, and makes transparent AVIF and WebM black, so that black codes vanish. Version 4.4 can't read AVIF. MP4 and the like can't come from standard input.
 
 Only Chromium was used to test the page. Browsers that protect against fingerprinting by scrambling what pages read from a canvas, such as the Tor Browser, don't let it see anything.
 

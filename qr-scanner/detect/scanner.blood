@@ -89,11 +89,21 @@ priv fn find_symbols(mut s: Scanner, effort: Effort) -> Vec<Found> {
     let used: Vec<bool> = Vec.filled(finders.len(), false)
     for c in find_corners(finders) {
         if c.seen.any({ k => used[k.finder] }) { continue }
-        let seen = c.seen.map { k => Anchor { place: k.place, finder: moved(finders[k.finder], k.turn, 1.0) } }
+        // Use a smaller picture as long as a module has six pixels. That makes it less grainy.
+        let unit = std.f64.INFINITY
+        for k in c.seen { unit = std.f64.min(unit, unit_of(finders[k.finder])) }
+        let level: u64 = 0
+        while level + 1 < levels && unit >= 6.0 {
+            unit /= 2.0
+            level += 1
+        }
+        let scale = (1u64 << level).to_f64()
+        let seen = c.seen.map { k => Anchor { place: k.place, finder: moved(finders[k.finder], k.turn, 1.0 / scale) } }
         // Only what's tried in vain counts, so that a picture can have any number of symbols.
         let left = limits.modules
-        let .Some(found) = read_symbol(s.sizes[0], seen, c.span, mut limits.modules) else { continue }
+        let .Some(found) = read_symbol(s.sizes[level], seen, c.span, mut limits.modules) else { continue }
         limits.modules = left
+        for p in mut found.corners { p = times(p, scale) }
         out.push(move found)
         for k in c.seen { used[k.finder] = true }
     }

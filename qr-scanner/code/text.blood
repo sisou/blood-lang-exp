@@ -130,7 +130,7 @@ priv fn hanzi_at(lead: u8, trail: u8) -> u32 {
     if index < HANZI.len() { HANZI[index].to_u32() } else { 0 }
 }
 
-const REPLACEMENT: u32 = 0xfffd
+priv const REPLACEMENT: u32 = 0xfffd
 
 priv fn push_text(mut out: str, bytes: [u8], charset: Charset) {
     match charset {

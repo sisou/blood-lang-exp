@@ -109,6 +109,16 @@ test "a picture is known by what is in it" {
     }
 }
 
+test "what comes after the end of a picture doesn't matter" {
+    provide { Sandbox } {
+        let picture = fixture("hello.png")?
+        picture.push_bytes(b"the rest of an older one")
+        std.sys.Fs.write("cropped.png", picture)?
+        let ran = run("cropped.png")?
+        assert ran.status == 0 && ran.out == "hello\n" && ran.err == ""
+    }
+}
+
 test "pictures that are too large are refused" {
     provide { Sandbox } {
         let bitmap = image.bmp_encode(image.decode(fixture("blank.png")?, CAPS)?)?

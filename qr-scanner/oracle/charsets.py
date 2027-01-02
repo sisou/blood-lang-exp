@@ -42,11 +42,11 @@ lines = [
     "namespace qr_scanner.code",
     "",
     "/// Rows of `HIGH_HALVES`. Those after `LATIN_1` are the other parts of ISO/IEC 8859.",
-    "const LATIN_1: u64 = 0",
+    "priv const LATIN_1: u64 = 0",
 ]
 for name, row in [("CP437", "cp437")] + [(f"WINDOWS_{n}", f"cp{n}") for n in (1250, 1251, 1252, 1256)]:
-    lines.append(f"const {name}: u64 = {ROWS.index(row)}")
-lines += ["", "/// The characters for the bytes from 0x80 to 0xff.", f"const HIGH_HALVES: [[u16; 128]; {len(ROWS)}] = ["]
+    lines.append(f"priv const {name}: u64 = {ROWS.index(row)}")
+lines += ["", "/// The characters for the bytes from 0x80 to 0xff.", f"priv const HIGH_HALVES: [[u16; 128]; {len(ROWS)}] = ["]
 for row in ROWS:
     high = [character(bytes([b]), row) or 0xFFFD for b in range(0x80, 0x100)] if row else [0xFFFD] * 128
     lines += [f"    // {row or 'iso8859_12'}", "    [", *numbers(high, "        "), "    ],"]
@@ -58,7 +58,7 @@ for name, unpack, what, size in (
     lines += [
         "",
         f"/// The characters for {what} as they are packed into 13 bits, or 0.",
-        f"const {name}: [u16; {size}] = [",
+        f"priv const {name}: [u16; {size}] = [",
         *numbers([unpack(packed) for packed in range(size)], "    "),
         "]",
     ]

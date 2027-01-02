@@ -34,11 +34,11 @@ priv struct Link {
 }
 
 /// The neighbours that are looked at in each direction.
-const LINKS: u64 = 6
+priv const LINKS: u64 = 6
 
 /// The largest `doubt` at which it's worth a try, with and without the third finder pattern.
-const MAX_DOUBT: f64 = 1.6
-const MAX_DOUBT_OF_TWO: f64 = 0.3
+priv const MAX_DOUBT: f64 = 1.6
+priv const MAX_DOUBT_OF_TWO: f64 = 0.3
 
 /// Everything that could be a symbol, the best first. Those with a missing finder pattern are last.
 priv fn find_corners(all: [Finder]) -> Vec<Corners> {

@@ -1,6 +1,6 @@
-"""Counts how many pictures the scanner reads, next to two other scanners on the same pictures.
+"""Counts how many symbols the scanner reads, next to two other scanners on the same pictures.
 
-    pip install segno==1.6.6 zxing-cpp==3.1.0 opencv-python-headless==5.1.0.94 pillow numpy
+    pip install segno==1.6.6 zxing-cpp==3.2.3 opencv-python-headless==5.1.0.95 pillow numpy
     git clone --depth 1 https://github.com/zxing/zxing /tmp/zxing
     ../build.sh && python3 benchmark.py --photos /tmp/zxing/core/src/test/resources/blackbox
 
@@ -143,6 +143,13 @@ def faint(rng):
     picture, texts = placed(rng, tilt=0.15)
     low = rng.randint(20, 160)
     return noisy(rng, low + picture.astype(float) * rng.uniform(0.12, 0.3), 3), texts
+
+
+def close(rng):
+    """Like `faint` and `grainy` together, in a picture with many pixels for each module."""
+    picture, texts = placed(rng, side=rng.randint(600, 1000), version=rng.randint(1, 5), tilt=0.15, w=1600, h=1200)
+    low = rng.randint(60, 120)
+    return noisy(rng, low + picture.astype(float) * rng.uniform(0.15, 0.3), rng.uniform(25, 45)), texts
 
 
 def shaded(rng):
@@ -300,7 +307,7 @@ def empty(rng):
     return picture, []
 
 
-KINDS = [clean, turned, perspective, small, blurred, moving, grainy, faint, shaded, large, inverted, mirrored, damaged,
+KINDS = [clean, turned, perspective, small, blurred, moving, grainy, faint, close, shaded, large, inverted, mirrored, damaged,
          hidden, crowded, several, bent, dotted, rounded, compressed, empty]
 
 

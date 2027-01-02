@@ -55,7 +55,8 @@ priv fn sample(g: Gray, flip: u8, m: Mesh) -> Vec<f64> {
 }
 
 /// Moves the mesh so that the edges between dark and light modules are halfway between their middles. Only the modules
-/// that are up to `trust` modules from something known count, and clear edges count more. The rest of the mesh follows.
+/// that are up to `trust` modules from something known count, and clear edges count more. Modules close to those follow,
+/// and the rest stays.
 priv fn settle(g: Gray, flip: u8, mut m: Mesh, dark: qr_scanner.code.Modules, distances: [f64], trust: f64) {
     let size = m.size
     let shifts: [Vec<f64>; 2] = [Vec.filled(size * size, 0.0), Vec.filled(size * size, 0.0)]

@@ -1,4 +1,4 @@
-/// From the shades of the modules to a text.
+/// Telling dark modules from light ones, also where blur has mixed them.
 namespace qr_scanner.detect
 
 /// Dark modules where the numbers are positive.
@@ -11,7 +11,7 @@ priv fn grid_of(v: [f64], size: u64) -> qr_scanner.code.Modules {
 }
 
 /// Modules are dark or light compared with those up to this many rows and columns away.
-const AROUND: u64 = 3
+priv const AROUND: u64 = 3
 
 /// How dark each module is among those around it: about 1 for a dark one and -1 for a light one.
 priv fn contrasts(shades: [f64], size: u64) -> Vec<f64> {
@@ -45,8 +45,8 @@ priv fn contrasts(shades: [f64], size: u64) -> Vec<f64> {
 
 /// What a blurred module's shade is mixed from: twelve pairs of opposite neighbours up to two modules away, which blur
 /// treats alike, the module itself and something that's the same everywhere.
-const PARTS: u64 = 14
-const OWN: u64 = 12
+priv const PARTS: u64 = 14
+priv const OWN: u64 = 12
 
 /// Undoes blur: guesses how dark the modules are, finds out from that how much of its neighbours is in each module's
 /// shade, and takes it away for a better guess.

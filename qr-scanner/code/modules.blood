@@ -3,7 +3,7 @@ namespace qr_scanner.code
 
 /// The smallest and largest number of modules along an edge.
 pub const MIN_SIZE: u64 = 21
-pub const MAX_SIZE: u64 = 177
+priv const MAX_SIZE: u64 = 177
 
 /// A square grid of dark and light modules, without the quiet zone around it.
 pub struct Modules {

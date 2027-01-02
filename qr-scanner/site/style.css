@@ -5,8 +5,6 @@
   --ink: #1c1c1c;
   --soft: #595959;
   --line: #cfcfcf;
-  /* The height of the strip with the status below the picture. */
-  --bar: 3.25rem;
   /* The side of a module of the code that the empty stage looks like. */
   --module: clamp(8px, 1.5vmin, 14px);
 }
@@ -35,8 +33,18 @@ header p, footer, .about, #codes + p { color: var(--soft); font-size: .875rem; }
 
 /* ── The picture ─────────────────────────────────────────────────────────────────────────────── */
 
-#stage { grid-area: stage; position: relative; container-type: size; overflow: hidden; background: #0c0c0c; color: #fff; }
-#stage > :is(video, canvas, svg) { position: absolute; top: 0; left: 0; width: 100%; height: calc(100% - var(--bar)); }
+#stage {
+  grid-area: stage;
+  position: relative;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  container-type: size;
+  overflow: hidden;
+  background: #0c0c0c;
+  color: #fff;
+}
+/* They end where the strip begins, which can have several lines. */
+#stage > :is(video, canvas, svg) { grid-row: 1 / 2; position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
 #canvas { object-fit: contain; }
 /* The canvas shows the frames. Some browsers only play a video that is on the page. */
 #video { opacity: 0; }
@@ -52,12 +60,11 @@ header p, footer, .about, #codes + p { color: var(--soft); font-size: .875rem; }
 #outlines path:first-child { stroke: #000; stroke-width: 12px; }
 
 #bar {
-  position: absolute;
-  inset: auto 0 0;
+  grid-row: 2;
   display: flex;
   align-items: center;
   gap: .5rem;
-  min-height: var(--bar);
+  min-height: 3.25rem;
   padding: .375rem .375rem .375rem 1rem;
   background: #0c0c0c;
 }
@@ -67,7 +74,7 @@ header p, footer, .about, #codes + p { color: var(--soft); font-size: .875rem; }
 /* Without a picture, the stage looks like a code, and the words are its content. */
 #stage[data-shows="nothing"] { background: var(--paper); color: var(--ink); }
 #stage[data-shows="nothing"] > :is(video, canvas, svg) { visibility: hidden; }
-#stage[data-shows="nothing"] #bar { inset: 0; padding: 0 1rem; background: none; }
+#stage[data-shows="nothing"] #bar { grid-row: 1 / 3; padding: 0 1rem; background: none; }
 #stage[data-shows="nothing"] #status {
   max-width: 21rem;
   margin: auto;
@@ -147,8 +154,11 @@ button:disabled { opacity: .5; pointer-events: none; }
 }
 #codes button { grid-area: 1 / 2 / 3; align-self: start; padding: 0; }
 .text {
+  /* Room for the line around a link with the focus, which would be cut off otherwise. */
+  margin: -5px;
+  padding: 5px;
   /* Half a line shows that there is more. */
-  max-height: calc(7.5 * 1.45em);
+  max-height: calc(7.25 * 1.45em + 10px);
   overflow: auto;
   font: .9375rem/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   white-space: pre-wrap;

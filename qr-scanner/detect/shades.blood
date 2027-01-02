@@ -2,14 +2,14 @@
 namespace qr_scanner.detect
 
 /// The side of the squares whose mean shades are compared with the pixels.
-const BLOCK: u64 = 4
+priv const BLOCK: u64 = 4
 
 /// The surroundings of a block are the blocks up to two rows and columns away.
-const REACH: u64 = 2
-const ROWS: u64 = REACH * 2 + 1
+priv const REACH: u64 = 2
+priv const ROWS: u64 = REACH * 2 + 1
 
 /// How much darker than its surroundings a dark pixel has to be. In the dark, a quarter of their shade is enough.
-const MARGIN: u8 = 8
+priv const MARGIN: u8 = 8
 
 /// The mean shades around the blocks of a picture.
 priv struct Shades {

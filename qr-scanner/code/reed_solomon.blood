@@ -2,9 +2,9 @@
 namespace qr_scanner.code
 
 /// Powers of two in the field, twice in a row so that sums of two logarithms need no reduction.
-const POWERS: [u8; 510] = powers()
+priv const POWERS: [u8; 510] = powers()
 /// The logarithm of each element. That of zero means nothing.
-const LOGS: [u8; 256] = logs()
+priv const LOGS: [u8; 256] = logs()
 
 priv fn powers() -> [u8; 510] {
     let out: [u8; 510] = [0; 510]

@@ -61,6 +61,16 @@ test "ffmpeg can't take a name for an option or an address" {
     }
 }
 
+test "old and new versions of ffmpeg refuse an option in their own words" {
+    for (words, is_refused) in [
+        ("Option pattern_type not found.\n", true)
+        ("[in#0 @ 0x1] Error opening input: Option not found\nError opening input files: Option not found\n", true)
+        ("file:a%.mp4: Invalid data found when processing input\n", false)
+    ] {
+        assert is_option_refused("ffmpeg: ${reason_of(words)}") == is_refused
+    }
+}
+
 test "ffmpeg may not use the network, and not hand over a thousand frames per second" {
     let args = std.text.join(ffmpeg("a.mp4", false, false).args, " ")
     assert args.contains("-protocol_whitelist file,pipe -i ") && args.contains(" -fpsmax 60 ")
@@ -75,7 +85,7 @@ test "a video that ffmpeg decodes, if it's installed" {
         for arg in ["-loglevel", "error", "-i", "fixtures/slides.gif", "-c:v", "ffv1", path.clone()] {
             std.sys.arg(mut make, arg)
         }
-        let _ = std.sys.Process.run(make) catch { _ => { return } }
+        let _ = std.sys.Process.run(make) catch { std.sys.IoError { kind: .NotFound, .. } => { return }, e => fail e }
         provide { std.sys.Stdio.Capture } {
             assert scan_all(cli.parse<Args>([path.clone()])?) == 0
             assert std.sys.Stdio.Capture.stdout_text()? == "one\ntwo\n"

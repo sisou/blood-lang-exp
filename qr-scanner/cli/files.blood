@@ -33,7 +33,9 @@ priv fn scan_file(mut job: Job, file: cli.RawOperand) needs { System } fails { U
     }
     if is_known { return }
     let stat = std.sys.Fs.stat_fd(fd) catch { e => fail unreadable(e) }
-    if !(stat.kind is .File) { fail Unreadable { reason: "not a picture or YUV4MPEG2, and ffmpeg needs a real file" } }
+    if !(stat.kind is .File) {
+        fail damaged ?? Unreadable { reason: "not a picture or YUV4MPEG2, and ffmpeg needs a real file" }
+    }
     scan_with_ffmpeg(mut job, name, file.path) catch {
         Unreadable { reason, .. } => fail damaged ?? Unreadable { reason },
         e => fail e,
@@ -67,7 +69,12 @@ priv fn scan_bytes(
     }
     // The byte that ends a GIF is missing in some.
     if bytes.view_of().starts_with("GIF8") { bytes.push_byte(';') }
-    scan_picture(mut job, name, bytes)?
+    // Some programs leave something behind the end of a PNG. It has no meaning, but the decoder would refuse it.
+    let end = bytes.len()
+    if bytes.view_of().starts_with(b"\x89PNG") {
+        end = std.num.min(end, std.bytes.find(bytes, 0, end, b"IEND\xaeB`\x82") + 8)
+    }
+    scan_picture(mut job, name, bytes.view_range(0, end))?
 }
 
 /// Looks for codes in YUV4MPEG2, as it comes in. `bytes` is its start. Returns whether it's a single frame without a code.
@@ -83,14 +90,14 @@ priv fn scan_stream(
             let frame = reader.count - 1
             if frame % job.args.step != 0 { continue }
             let found = watch.note(job.scanner.scan(reader.picture, watch.effort()))
-            is_blank = found.is_empty() && frame == 0
+            is_blank = found.is_empty()
             if !tell(mut job, name, .Some(Moment { frame, seconds: reader.seconds() }), found)? { return false }
         }
         bytes.clear()
         if read(mut bytes)? == 0 { break }
     }
     reader.finish() catch { why => fail broken_stream(why) }
-    is_blank
+    is_blank && reader.count == 1
 }
 
 priv fn broken_stream(why: qr_scanner.video.Error) -> Unreadable {

@@ -62,7 +62,10 @@ function y4m({ data, width, height }, w = 640, h = 480) {
   return Buffer.concat(parts.map((part) => Buffer.from(part)));
 }
 
-/** A second of video in which HELLO wanders over a gray picture. Recording one here drops frames on a busy machine. */
+/**
+ * A second of video in which a symbol with the text of HELLO wanders over a gray picture. Recording one here drops
+ * frames on a busy machine.
+ */
 const WANDERING = readFileSync(new URL("../fixtures/wander.webm", import.meta.url));
 
 /** Pixels that `page.evaluate` can pass on. */
@@ -136,6 +139,13 @@ async function openWithCamera(t, options = {}) {
 const texts = (page) => page.locator("#codes .text").allTextContents();
 const says = (page, text) => page.locator("#status").filter({ hasText: text }).waitFor();
 const choose = (page, file) => page.locator("#file").setInputFiles(file);
+/** Drops or pastes a file, or something else if there is none. */
+const send = (page, type, file) => page.evaluate(({ type, name, mimeType, bytes }) => {
+  const transfer = new DataTransfer();
+  if (bytes) transfer.items.add(new File([new Uint8Array(bytes)], name, { type: mimeType }));
+  const options = { bubbles: true, cancelable: true, dataTransfer: transfer, clipboardData: transfer };
+  document.body.dispatchEvent(type === "paste" ? new ClipboardEvent(type, options) : new DragEvent(type, options));
+}, { type, name: file?.name, mimeType: file?.mimeType, bytes: file && [...file.buffer] });
 
 // ── scanner.js ─────────────────────────────────────────────────────────────────────────────────
 
@@ -315,6 +325,7 @@ for (const [name, init] of [
 test("switching between cameras", async (t) => {
   const page = await open(t, "", {
     args: ["--use-fake-device-for-media-stream=device-count=2", FAKE_CAMERA[1]], permissions: ["camera"],
+    viewport: { width: 568, height: 320 },
     init: () => {
       window.asked = [];
       const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -333,6 +344,9 @@ test("switching between cameras", async (t) => {
     await other.waitFor();
     assert.ok(await other.evaluate((button) => button === document.activeElement), "the button keeps the focus");
   }
+  // There's so little room that the status has several lines. They don't cover the picture.
+  const [picture, bar] = [await page.locator("#canvas").boundingBox(), await page.locator("#bar").boundingBox()];
+  assert.ok(picture.y + picture.height <= bar.y + 1, `${picture.y + picture.height} > ${bar.y}`);
   const asked = await page.evaluate(() => window.asked.map(({ wanted, got }) => (
     { facing: wanted.facingMode, id: got.getSettings().deviceId, state: got.readyState })));
   assert.equal(asked[0].facing, "environment");
@@ -396,24 +410,38 @@ test("a picture from a file", async (t) => {
 
 test("pictures that are dropped and pasted", async (t) => {
   const page = await open(t);
-  const send = (type, file) => page.evaluate(({ type, name, mimeType, bytes }) => {
-    const transfer = new DataTransfer();
-    if (bytes) transfer.items.add(new File([new Uint8Array(bytes)], name, { type: mimeType }));
-    const options = { bubbles: true, cancelable: true, dataTransfer: transfer, clipboardData: transfer };
-    document.body.dispatchEvent(type === "paste" ? new ClipboardEvent(type, options) : new DragEvent(type, options));
-  }, { type, name: file?.name, mimeType: file?.mimeType, bytes: file && [...file.buffer] });
   const isOver = () => page.locator("#stage.over").count();
-  await send("dragover", bmp(drawn(HELLO, 3)));
+  await send(page, "dragover", bmp(drawn(HELLO, 3)));
   assert.equal(await isOver(), 1);
-  await send("drop", bmp(drawn(HELLO, 3)));
+  await send(page, "drop", bmp(drawn(HELLO, 3)));
   await says(page, "1 code found.");
   assert.equal(await isOver(), 0);
-  await send("paste", bmp(drawn(OTHER, 3)));
+  await send(page, "paste", bmp(drawn(OTHER, 3)));
   await page.locator("#codes li").nth(1).waitFor();
   assert.deepEqual(await texts(page), [OTHER.text, HELLO.text]);
   // Text on the clipboard isn't for the scanner.
-  await send("paste");
+  await send(page, "paste");
   await says(page, "1 code found.");
+});
+
+test("a picture that is dropped before the scanner has loaded", async (t) => {
+  const page = await open(t, "empty");
+  let asked;
+  const loading = new Promise((resolve) => (asked = resolve));
+  await page.route("**/scanner.wasm", asked);
+  await page.goto("/");
+  const wasm = await loading;
+  await send(page, "drop", bmp(drawn(HELLO, 3)));
+  await wasm.continue();
+  await says(page, "1 code found.");
+});
+
+test("a long strip is shown whole", async (t) => {
+  const page = await open(t);
+  const strip = { data: new Uint8ClampedArray(4000 * 101 * 4).fill(200), width: 4000, height: 101 };
+  await choose(page, bmp(strip));
+  await says(page, "No code found");
+  assert.deepEqual(await page.locator("#canvas").evaluate(({ width, height }) => [width, height]), [1920, 48]);
 });
 
 test("a video from a file", async (t) => {
@@ -503,4 +531,6 @@ test("a page whose scanner is broken says so", async (t) => {
   await page.goto("/");
   await says(page, "can't be loaded");
   assert.ok(await page.locator("#camera").isDisabled());
+  await send(page, "drop", bmp(drawn(HELLO, 3)));
+  await says(page, "can't be loaded");
 });

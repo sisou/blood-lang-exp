@@ -56,12 +56,12 @@ function put(what) {
   $("switch").hidden = true;
 }
 
-/** Draws a picture of this size on the canvas, scaled to fit. For another shape, which is width / height, its middle. */
-function draw(source, width, height, scale, shape = width / height) {
+/** Draws a picture of this size on the canvas, scaled to fit. With a shape, which is width / height, only its middle. */
+function draw(source, width, height, scale, shape) {
   const w = Math.max(1, Math.round(width * scale));
   const h = Math.max(1, Math.round(height * scale));
-  const columns = Math.min(w, Math.round(h * shape));
-  const rows = Math.min(h, Math.round(w / shape));
+  const columns = shape ? Math.min(w, Math.round(h * shape)) : w;
+  const rows = shape ? Math.min(h, Math.round(w / shape)) : h;
   if (canvas.width !== columns) canvas.width = columns;
   if (canvas.height !== rows) canvas.height = rows;
   context.globalCompositeOperation = "copy";
@@ -271,7 +271,11 @@ document.addEventListener("visibilitychange", () => document.hidden && leave());
 
 async function open(file) {
   // Files can be dropped and pasted before the scanner is there.
-  await loading;
+  try {
+    await loading;
+  } catch {
+    return;
+  }
   if (file.type.startsWith("video/")) openVideo(file);
   else openPicture(file);
 }

@@ -18,7 +18,7 @@ priv fn scan_with_ffmpeg(mut job: Job, name: str, path: std.path.OsPath)
     let is_literal = text.contains("%")
     let is_blank = decode(mut job, name, ffmpeg(text, is_literal, false)) catch {
         Unreadable { reason, .. } => {
-            if !is_literal || !reason.ends_with("Option not found") { fail Unreadable { reason } }
+            if !is_literal || !is_option_refused(reason) { fail Unreadable { reason } }
             is_literal = false
             decode(mut job, name, ffmpeg(text, false, false))?
         },
@@ -26,6 +26,11 @@ priv fn scan_with_ffmpeg(mut job: Job, name: str, path: std.path.OsPath)
     }
     // Where a picture is transparent, it's usually black for ffmpeg, as black as the code may be.
     if is_blank { let _ = decode(mut job, name, ffmpeg(text, is_literal, true))? }
+}
+
+/// Whether ffmpeg has failed because the format has no `-pattern_type`. Old versions, such as 4.4, use other words for it.
+priv fn is_option_refused(reason: str) -> bool {
+    reason.ends_with("Option not found") || reason.ends_with("Option pattern_type not found.")
 }
 
 /// Runs ffmpeg and looks for codes in what it decodes. Returns whether that's a single picture that shows none.

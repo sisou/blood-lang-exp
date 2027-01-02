@@ -31,8 +31,8 @@ priv fn moved(f: Finder, turn: u64, scale: f64) -> Finder {
 }
 
 /// The directions in which it's looked for edges.
-const RAYS: u64 = 32
-const WAYS: [Point; 32] = directions()
+priv const RAYS: u64 = 32
+priv const WAYS: [Point; 32] = directions()
 
 priv fn directions() -> [Point; 32] {
     let out: [Point; 32] = [Point { x: 1.0, y: 0.0 }; 32]
@@ -106,8 +106,8 @@ priv struct Ray {
 
 /// The places on a ray that are looked at first and how far they're apart, in units of its way. A corner of a finder
 /// pattern is five modules from its middle.
-const STEP: f64 = 0.35
-const STEPS: u64 = 16
+priv const STEP: f64 = 0.35
+priv const STEPS: u64 = 16
 
 /// Looks along a ray for the square's end and those of the rings.
 priv fn follow(g: Gray, flip: u8, from: Point, way: Point, dark: f64, contrast: f64) -> Ray {
@@ -184,7 +184,7 @@ priv fn passes(g: Gray, flip: u8, l: Line, from: u64, to: u64, limit: f64) -> f6
 }
 
 /// Below this it's a circle. It's 0.15 for a square.
-const ROUND: f64 = 0.05
+priv const ROUND: f64 = 0.05
 
 /// The direction of a side's normal in relation to the first ray, and how much like a square it is. The corners are
 /// where the rays are longest.

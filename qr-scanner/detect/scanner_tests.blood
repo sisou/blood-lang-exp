@@ -121,6 +121,19 @@ test "finds symbols in the dark" {
     }
 }
 
+test "finds large faint symbols in a grainy picture" {
+    provide { std.sys.Host } {
+        let d = std.rand.seeded(1)
+        let s = symbols(["version 1-L"])?[0]
+        let g = blank(600, 600, 140)
+        let corners = square(Point { x: 300.0, y: 300.0 }, 480.0, 10.0)
+        draw(mut g, s, corners, 115, 140, 4.0)
+        for p in mut g.pixels { p = (p.to_u64() + d.below(101) - 50).to_u8() }
+        let scanner = Scanner.new()
+        assert is_at(scanner.scan(g, .Quick), s, corners)
+    }
+}
+
 @timeout(ms: 2000)
 test "takes no longer where a row joins very many regions" {
     // Teeth, and between them pieces that get joined to the next tooth one after the other.

@@ -1,6 +1,6 @@
 """Writes the pictures and the video in ../fixtures that the tests of the command line program and the page read.
 
-    pip install segno==1.6.6 pillow numpy && python3 media.py     # needs ffmpeg too
+    pip install segno==1.6.6 pillow==13.0.0 numpy && python3 media.py     # needs ffmpeg too
 """
 
 import pathlib
@@ -37,7 +37,7 @@ frames = [Image.fromarray(np.hstack(pair)) for pair in
 save("slides.gif", frames[0], save_all=True, append_images=frames[1:], duration=[100, 250, 50, 1000])
 save("still.gif", frames[1])
 
-# A second of video in which the symbol "mask 4" of symbols.py wanders over a gray picture.
+# A second of video in which a symbol wanders over a gray picture. It says the same as "mask 4" of symbols.py.
 modules = np.array([list(row) for row in segno.make("mask 4", micro=False).matrix], np.uint8)
 symbol_4 = np.kron(np.pad(1 - modules, 4, constant_values=1) * 255, np.ones((6, 6), np.uint8))
 video = bytearray()

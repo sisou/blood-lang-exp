@@ -17,7 +17,7 @@ priv fn take(mut b: Bits, count: u64) -> u64 fails { Error } {
     out
 }
 
-const LETTERS: [u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+priv const LETTERS: [u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
 
 /// The width of a segment's length, which grows with the version.
 priv fn length_width(version: u64, widths: [u64; 3]) -> u64 {

@@ -2,7 +2,7 @@
 namespace qr_scanner.detect
 
 /// What it takes to see whether there's a symbol between finder patterns, compared with looking at a module.
-const LOOK: u64 = 300
+priv const LOOK: u64 = 300
 
 /// A finder pattern in its corner of a symbol. Its first axis is the symbol's way to the right.
 priv struct Anchor {
