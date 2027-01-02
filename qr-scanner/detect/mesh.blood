@@ -77,8 +77,8 @@ priv fn settle(g: Gray, flip: u8, mut m: Mesh, dark: qr_scanner.code.Modules, di
         }
     }
     for axis in 0..2u64 {
-        smooth(mut shifts[axis], size)
-        smooth(mut weights[axis], size)
+        spread(mut shifts[axis], size, 2)
+        spread(mut weights[axis], size, 2)
     }
     let old = m.clone()
     for y in 0..size {
@@ -91,14 +91,6 @@ priv fn settle(g: Gray, flip: u8, mut m: Mesh, dark: qr_scanner.code.Modules, di
             m.spots[at] = plus(p, mix(a, s, b, t))
         }
     }
-}
-
-/// Adds up the numbers around each. Far ones count so little that they only matter where there are no near ones.
-priv fn smooth(mut v: Vec<f64>, size: u64) {
-    let wide = v.clone()
-    spread(mut v, size, 2)
-    spread(mut wide, size, 20)
-    for i in 0..v.len() { v[i] += wide[i] * 1e-9 }
 }
 
 /// How far from the middle between two modules their edge is, as a part of their distance, and how clear it is.

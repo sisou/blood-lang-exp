@@ -64,9 +64,9 @@ priv fn repair(mut block: [u8], check: u64, limit: u64) -> Option<u64> {
     if count > limit { return .None }
 
     // Where the locator is zero, and how much is wrong there (Forney's formula).
-    let evaluator: Vec<u8> = Vec.filled(check, 0)
-    for i in 0..check {
-        for j in 0..=std.num.min(i, count) { evaluator[i] ^= mul(syndromes[i - j], locator[j]) }
+    let evaluator: Vec<u8> = Vec.filled(count, 0)
+    for i in 0..count {
+        for j in 0..=i { evaluator[i] ^= mul(syndromes[i - j], locator[j]) }
     }
     let fixes: Vec<(u64, u8)> = []
     for power in 0..n {

@@ -30,7 +30,6 @@ priv fn read_symbol(g: Gray, seen: [Anchor], span: f64, mut budget: u64) -> Opti
         let sheet = flat_sheet(plane, size)
         let mesh = mesh_of(sheet, find_lattice(g, flip, sheet, size), size)
         if read_mesh(g, flip, mesh) is .Some(found) { return .Some(found) }
-        let left = budget
         budget -= size * size
         if !are_clear(seen) { return .None }
         // It may be bent.
@@ -38,10 +37,7 @@ priv fn read_symbol(g: Gray, seen: [Anchor], span: f64, mut budget: u64) -> Opti
         let lattice = find_lattice(g, flip, sheet, size)
         mesh = mesh_of(sheet, lattice, size)
         if !follow_bends(g, flip, mut mesh, distances_from(lattice, size), mut budget) { return .None }
-        if read_mesh(g, flip, mesh) is .Some(found) {
-            budget = left
-            return .Some(found)
-        }
+        if read_mesh(g, flip, mesh) is .Some(found) { return .Some(found) }
     }
     .None
 }
@@ -164,7 +160,7 @@ priv fn stated_versions(g: Gray, seen: [Anchor]) -> Vec<u64> {
             let (near, side) = ((i % 3).to_f64() - 7.0, (i / 3).to_f64() - 3.0)
             let (x, y) = if a.place == 1 { (near, side) } else { (side, near) }
             let p = plus(f.at, mix(f.axes[0], x, f.axes[1], y))
-            if shade(g, f.flip, p.x, p.y) < f.middle { bits |= 1 << i.to_u32() }
+            if shade(g, f.flip, p.x, p.y) < f.limit { bits |= 1 << i.to_u32() }
         }
         if qr_scanner.code.nearest_version(bits) is .Some(version) { out.push(version) }
     }

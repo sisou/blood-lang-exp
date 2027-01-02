@@ -6,14 +6,33 @@ priv const PATIENCE: u64 = 10_000_000_000
 /// How much of what ffmpeg says is kept, in bytes.
 priv const MAX_WORDS: u64 = 4096
 
-/// Looks for codes in a file that ffmpeg decodes. Its first stream of pictures counts, turned as it's meant to be seen.
+/// Looks for codes in a file that ffmpeg decodes. Of several streams of pictures, ffmpeg chooses one: the default or the
+/// largest. They are turned as they are meant to be seen.
 priv fn scan_with_ffmpeg(mut job: Job, name: str, path: std.path.OsPath)
     needs { std.sys.Process, std.sys.Stdio } fails { Unreadable, std.sys.IoError }
 {
     let text = path.to_str() catch {
         std.Malformed { .. } => fail Unreadable { reason: "this needs ffmpeg, which can only get names in UTF-8" }
     }
-    let child = std.sys.spawn_io(ffmpeg(text), std.sys.SpawnOptions {
+    // With some formats, ffmpeg takes a % in the name for a pattern unless it's told not to. Others refuse that option.
+    let is_literal = text.contains("%")
+    let is_blank = decode(mut job, name, ffmpeg(text, is_literal, false)) catch {
+        Unreadable { reason, .. } => {
+            if !is_literal || !reason.ends_with("Option not found") { fail Unreadable { reason } }
+            is_literal = false
+            decode(mut job, name, ffmpeg(text, false, false))?
+        },
+        e => fail e,
+    }
+    // Where a picture is transparent, it's usually black for ffmpeg, as black as the code may be.
+    if is_blank { let _ = decode(mut job, name, ffmpeg(text, is_literal, true))? }
+}
+
+/// Runs ffmpeg and looks for codes in what it decodes. Returns whether that's a single picture that shows none.
+priv fn decode(mut job: Job, name: str, cmd: std.sys.Command) -> bool
+    needs { std.sys.Process, std.sys.Stdio } fails { Unreadable, std.sys.IoError }
+{
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true
     }) catch {
         std.sys.IoError { kind, .. } => fail Unreadable {
@@ -25,7 +44,10 @@ priv fn scan_with_ffmpeg(mut job: Job, name: str, path: std.path.OsPath)
     let words = std.bytes.Bytes.new()
     let bytes = std.bytes.Bytes.with_capacity(START)
     if read_on(mut child, mut words, mut bytes)? == 0 { fail Unreadable { reason: "ffmpeg finds no pictures in it" } }
-    scan_stream(mut job, name, move bytes) { mut into => read_on(mut child, mut words, mut into)? }?
+    let is_blank = scan_stream(mut job, name, move bytes) { mut into => read_on(mut child, mut words, mut into)? }?
+    // ffmpeg goes on after damage, and where a file is cut off. As some of its complaints are harmless, this is a note.
+    if !words.is_empty() { complain("$name: ffmpeg: ${reason_of(std.text.from_utf8_lossy(words))}") }
+    is_blank
 }
 
 /// Reads more of what ffmpeg decodes. `words` gets the last of what it says. Returns 0 at the end, if all went well.
@@ -56,13 +78,16 @@ priv fn reason_of(words: str) -> str {
 
 /// The command that decodes a file. YUV4MPEG2 has no times, so if the frames of a video come irregularly, ffmpeg
 /// repeats or drops some to get a steady rate. This is limited, as it can otherwise take a thousand frames per second.
-priv fn ffmpeg(path: str) -> std.sys.Command {
+priv fn ffmpeg(path: str, is_literal: bool, on_white: bool) -> std.sys.Command {
     let cmd = std.sys.command("ffmpeg")
-    for arg in [
-        "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i", "file:$path"
-        "-fpsmax", "60", "-pix_fmt", "gray", "-f", "yuv4mpegpipe", "-"
-    ] {
-        std.sys.arg(mut cmd, arg)
-    }
+    // On white is a second run, and the first has passed on the complaints.
+    let args: Vec<str> = [
+        "-hide_banner", "-loglevel", if on_white { "quiet" } else { "error" }, "-protocol_whitelist", "file,pipe"
+    ]
+    if is_literal { args.append_move(["-pattern_type", "none"]) }
+    args.append_move(["-i", "file:$path"])
+    if on_white { args.append_move(["-vf", "negate,premultiply=inplace=1,negate"]) }
+    args.append_move(["-fpsmax", "60", "-pix_fmt", "gray", "-f", "yuv4mpegpipe", "-"])
+    for arg in args { std.sys.arg(mut cmd, arg) }
     cmd
 }

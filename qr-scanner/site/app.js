@@ -54,18 +54,18 @@ function put(what) {
   $("camera").textContent = what === "camera" ? "Stop camera" : "Use camera";
   $("play").hidden = what !== "video";
   $("switch").hidden = true;
-  // The camera fills the stage, and the rest is shown whole. style.css does the same to the canvas.
-  $("outlines").setAttribute("preserveAspectRatio", what === "camera" ? "xMidYMid slice" : "xMidYMid meet");
 }
 
-/** Draws a picture of this size on the canvas, scaled to fit. */
-function draw(source, width, height, scale) {
+/** Draws a picture of this size on the canvas, scaled to fit. For another shape, which is width / height, its middle. */
+function draw(source, width, height, scale, shape = width / height) {
   const w = Math.max(1, Math.round(width * scale));
   const h = Math.max(1, Math.round(height * scale));
-  if (canvas.width !== w) canvas.width = w;
-  if (canvas.height !== h) canvas.height = h;
+  const columns = Math.min(w, Math.round(h * shape));
+  const rows = Math.min(h, Math.round(w / shape));
+  if (canvas.width !== columns) canvas.width = columns;
+  if (canvas.height !== rows) canvas.height = rows;
   context.globalCompositeOperation = "copy";
-  context.drawImage(source, 0, 0, w, h);
+  context.drawImage(source, (columns - w) >> 1, (rows - h) >> 1, w, h);
 }
 
 /** Draws lines around codes in a picture of this size. */
@@ -85,7 +85,10 @@ function read(source, options) {
   }
 }
 
-const count = (n) => (n === 1 ? "1 code found." : `${n} codes found.`);
+/** Says how many different codes were found. */
+function sumUp({ size }, where) {
+  say(size === 0 ? `No code found in this ${where}.` : size === 1 ? "1 code found." : `${size} codes found.`);
+}
 
 // ── Pictures ───────────────────────────────────────────────────────────────────────────────────
 
@@ -118,7 +121,7 @@ async function openPicture(file) {
   context.fillRect(0, 0, canvas.width, canvas.height);
   outline(codes, source.naturalWidth ?? source.width, source.naturalHeight ?? source.height);
   list(codes);
-  say(codes.length ? count(codes.length) : "No code found in this picture.");
+  sumUp(new Set(codes.map(keyOf)), "picture");
 }
 
 // ── Videos and the camera ──────────────────────────────────────────────────────────────────────
@@ -143,7 +146,9 @@ function watch() {
     const now = performance.now();
     if (width && height && video.currentTime !== time) {
       time = video.currentTime;
-      draw(video, width, height, Math.min(1, MAX_SIDE / Math.max(width, height)));
+      // The camera fills the stage. What doesn't fit isn't scanned, because nobody could see where that code is.
+      const shape = shows("camera") ? canvas.clientWidth / canvas.clientHeight : undefined;
+      draw(video, width, height, Math.min(1, MAX_SIDE / Math.max(width, height)), shape);
       // A thorough look takes longer. So it's only worth it now and then, as long as the quick ones find nothing.
       const thorough = now > nextThorough;
       const codes = read(canvas, { thorough });
@@ -156,6 +161,8 @@ function watch() {
       }
       // The lines stay for a moment, so that they don't flicker when a frame is blurred.
       if (codes.length || now - lastFound > 300) outline(codes, canvas.width, canvas.height);
+      // The last frame can come after the event.
+      if (shows("video") && video.ended) sumUp(found, "video");
     }
     onFrame(step);
   };
@@ -191,12 +198,12 @@ function cannotPlay() {
   clearStage("This browser can't play this video. MP4 with H.264 and WebM work in most browsers.");
 }
 
-for (const event of ["play", "pause", "ended"]) {
+for (const event of ["loadedmetadata", "play", "pause", "ended"]) {
   video.addEventListener(event, () => {
     $("play").textContent = video.ended ? "Play again" : video.paused ? "Play" : "Pause";
   });
 }
-video.addEventListener("ended", () => say(inVideo.size ? count(inVideo.size) : "No code found in this video."));
+video.addEventListener("ended", () => sumUp(inVideo, "video"));
 $("play").addEventListener("click", () => {
   if (!video.paused) return video.pause();
   say(LOOKING);
@@ -262,8 +269,9 @@ document.addEventListener("visibilitychange", () => document.hidden && leave());
 
 // ── Files ──────────────────────────────────────────────────────────────────────────────────────
 
-function open(file) {
-  if (!scanner) return;
+async function open(file) {
+  // Files can be dropped and pasted before the scanner is there.
+  await loading;
   if (file.type.startsWith("video/")) openVideo(file);
   else openPicture(file);
 }
@@ -305,11 +313,14 @@ function list(codes) {
     const known = listed.get(key);
     const element = known?.element ?? elementFor(code);
     listed.set(key, { element, seen: now, turn });
-    if (known?.turn === turn && now - known.seen < 2000) continue;
+    if (element === $("codes").firstElementChild || (known?.turn === turn && now - known.seen < 2000)) continue;
     const focused = document.activeElement;
     $("codes").prepend(element);
     // Elements lose the focus when they move.
     if (element.contains(focused)) focused.focus({ preventScroll: true });
+    // Safari doesn't let the keyboard scroll a long text otherwise.
+    const text = element.querySelector(".text");
+    if (text.scrollHeight > text.clientHeight) text.tabIndex = 0;
   }
   $("clear").hidden = listed.size === 0;
 }
@@ -318,6 +329,7 @@ function elementFor(code) {
   const element = $("code").content.firstElementChild.cloneNode(true);
   const text = element.querySelector(".text");
   const address = webAddress(code.text);
+  const about = [`Version ${code.version}-${code.level}`];
   if (address) {
     const link = document.createElement("a");
     link.href = address;
@@ -325,10 +337,11 @@ function elementFor(code) {
     link.rel = "noopener noreferrer";
     link.textContent = code.text;
     text.append(link);
+    // The text can look like another address. The name of the site, as the browser writes it, can't.
+    about.unshift(link.host);
   } else {
     text.textContent = code.text;
   }
-  const about = [`Version ${code.version}-${code.level}`];
   if (code.sequence) about.push(`part ${code.sequence.index + 1} of ${code.sequence.count}`);
   if (code.gs1) about.push("GS1");
   if (code.mirrored) about.push("mirrored");
@@ -339,9 +352,9 @@ function elementFor(code) {
 
 /** The address, if the text is one that's safe to open, and nothing else. */
 function webAddress(text) {
-  if (!/^https?:\/\/\S+$/i.test(text)) return null;
+  if (!/^https?:\/\/\S+$/i.test(text.trim())) return null;
   try {
-    return new URL(text).href;
+    return new URL(text.trim()).href;
   } catch {
     return null;
   }
@@ -368,9 +381,10 @@ $("clear").addEventListener("click", () => {
 
 // ── Start ──────────────────────────────────────────────────────────────────────────────────────
 
+const loading = Scanner.load();
 let scanner;
 try {
-  scanner = await Scanner.load();
+  scanner = await loading;
   $("camera").disabled = $("choose").disabled = false;
 } catch (error) {
   say(`The scanner can't be loaded. Try to reload the page. (${error.message})`);

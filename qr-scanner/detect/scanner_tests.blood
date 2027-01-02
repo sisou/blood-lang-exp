@@ -88,15 +88,49 @@ test "finds each of several symbols once, also with the same text" {
 test "finds all symbols of a sheet, though their finder patterns could belong to other ones" {
     provide { std.sys.Host } {
         let s = symbols(["version 1-L"])?[0]
-        let g = blank(430, 330, 255)
-        for i in 0..12u64 {
-            let middle = Point { x: (i % 4).to_f64() * 100.0 + 65.0, y: (i / 4).to_f64() * 100.0 + 65.0 }
-            draw(mut g, s, square(middle, 84.0, 0.0), 0, 255, 0.0)
-        }
+        let one = blank(100, 100, 255)
+        draw(mut one, s, square(Point { x: 50.0, y: 50.0 }, 84.0, 0.0), 0, 255, 0.0)
+        let g = blank(900, 600, 255)
+        for i in 0..g.pixels.len() { g.pixels[i] = one.pixels[i / 900 % 100 * 100 + i % 100] }
         let scanner = Scanner.new()
         let found = scanner.scan(g, .Quick)
-        assert found.len() == 12 && found.all { f => f.code.text == s.text }
+        assert found.len() == 54 && found.all { f => f.code.text == s.text }
     }
+}
+
+test "finds symbols seen from far to the side" {
+    provide { std.sys.Host } {
+        let s = symbols(["version 1-L"])?[0]
+        let g = blank(400, 200, 210)
+        let corners = [Point { x: 82.0, y: 60.0 }, Point { x: 318.0, y: 60.0 }
+            Point { x: 340.0, y: 138.0 }, Point { x: 60.0, y: 138.0 }]
+        draw(mut g, s, corners, 30, 210, 4.0)
+        let scanner = Scanner.new()
+        assert is_at(scanner.scan(g, .Quick), s, corners)
+    }
+}
+
+test "finds symbols in the dark" {
+    provide { std.sys.Host } {
+        let s = symbols(["version 2-L"])?[0]
+        let g = blank(150, 150, 18)
+        let corners = square(Point { x: 75.0, y: 75.0 }, 88.0, 20.0)
+        draw(mut g, s, corners, 8, 18, 4.0)
+        let scanner = Scanner.new()
+        assert is_at(scanner.scan(g, .Quick), s, corners)
+    }
+}
+
+@timeout(ms: 2000)
+test "takes no longer where a row joins very many regions" {
+    // Teeth, and between them pieces that get joined to the next tooth one after the other.
+    let g = blank(100_000, 21, 255)
+    for i in 0..g.pixels.len() {
+        let x = i % 8
+        if [true, x < 2, x % 4 < 2, x < 2 || x > 3][i / g.w % 4] { g.pixels[i] = 0 }
+    }
+    let scanner = Scanner.new()
+    assert scanner.scan(g, .Quick).len() == 0
 }
 
 test "finds symbols without a quiet zone, up to the edge of the picture" {
@@ -192,14 +226,14 @@ test "finds symbols of which a finder pattern can't be seen" {
 }
 
 test "finds nothing in pictures without symbols" {
-    let d = Dice { state: 1 }
+    let d = std.rand.seeded(1)
     let scanner = Scanner.new()
     for (w, h) in [(0u64, 0u64), (1, 1), (1, 50), (50, 1), (0, 7), (20, 21), (21, 21), (22, 90), (64, 23), (97, 101)] {
         let pictures = [blank(w, h, 0), blank(w, h, 255), blank(w, h, 9), blank(w, h, 9), blank(w, h, 9)]
-        let rings = 1 + roll(mut d, 3)
+        let rings = 1 + d.below(3)
         for i in 0..w * h {
-            pictures[2].pixels[i] = roll(mut d, 256).to_u8()
-            pictures[3].pixels[i] = (roll(mut d, 2) * 255).to_u8()
+            pictures[2].pixels[i] = d.below(256).to_u8()
+            pictures[3].pixels[i] = (d.below(2) * 255).to_u8()
             // Finder patterns side by side.
             let (x, y) = (i % w / rings % 8, i / w / rings % 8)
             let away = std.num.max((x.to_i64() - 3).abs(), (y.to_i64() - 3).abs())
@@ -225,20 +259,20 @@ test "what's seen doesn't depend on the picture before" {
 
 test "survives pieces of symbols" (seed: u64) {
     provide { std.sys.Host } {
-        let d = Dice { state: seed }
+        let d = std.rand.seeded(seed)
         let scanner = Scanner.new()
         let all = symbols(["version 2-L", "version 7-M"])?
         for _ in 0..4u64 {
-            let g = blank(1 + roll(mut d, 150), 1 + roll(mut d, 150), 128)
+            let g = blank(1 + d.below(150), 1 + d.below(150), 128)
             for s in all {
                 let corners = [Point { x: 0.0, y: 0.0 }; 4]
                 for p in mut corners {
-                    p = Point { x: roll(mut d, 300).to_f64() - 75.0, y: roll(mut d, 300).to_f64() - 75.0 }
+                    p = Point { x: d.below(300).to_f64() - 75.0, y: d.below(300).to_f64() - 75.0 }
                 }
                 draw(mut g, s, corners, 20, 240, 4.0)
             }
-            let grain = 1 + roll(mut d, 60)
-            for p in mut g.pixels { p = std.num.min(p.to_u64() + roll(mut d, grain), 255).to_u8() }
+            let grain = 1 + d.below(60)
+            for p in mut g.pixels { p = std.num.min(p.to_u64() + d.below(grain), 255).to_u8() }
             for effort in [Effort.Quick, Effort.Thorough] {
                 for f in scanner.scan(g, effort) { assert all.any { s => s.text == f.code.text } }
             }

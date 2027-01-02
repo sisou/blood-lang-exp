@@ -40,11 +40,9 @@ test "reads mirrored symbols" {
 
 test "corrects as many errors as the standard allows, and no more" (seed: u64) {
     provide { std.sys.Host } {
-        let d = Dice { state: seed }
+        let d = std.rand.seeded(seed)
         for version in [1u64, 2, 5, 7, 14, 32] {
             for level in [Level.L, Level.M, Level.Q, Level.H] {
-                let b = blocks_of(version, level)
-                let limit = correctable(version, level)
                 let all = samples()?
                 let .Some(at) = all.find_index({ s => s.version == version && s.level == level.name() }) else {
                     fail Error.Size
@@ -52,16 +50,18 @@ test "corrects as many errors as the standard allows, and no more" (seed: u64) {
                 let m = grid_of(all[at])?
                 let .Some(format) = format_of(m) else { fail Error.Format }
                 let raw = raw_codewords(m, version, format.mask)
+                let b = blocks_of(version, level, raw.len())
+                let limit = correctable(version, level, b.check)
                 let (data, none) = repaired(raw, version, level)?
                 assert none == 0
                 // The first `limit` data codewords of every block are wrong, and then one more in the first.
                 for j in 0..std.num.min(limit, b.data) {
-                    for i in 0..b.count { raw[j * b.count + i] ^= (1 + roll(mut d, 255)).to_u8() }
+                    for i in 0..b.count { raw[j * b.count + i] ^= (1 + d.below(255)).to_u8() }
                 }
                 let (fixed, wrong) = repaired(raw, version, level)?
                 assert fixed == data && wrong == std.num.min(limit, b.data) * b.count
                 if limit < b.data {
-                    raw[limit * b.count] ^= (1 + roll(mut d, 255)).to_u8()
+                    raw[limit * b.count] ^= (1 + d.below(255)).to_u8()
                     assert !((try repaired(raw, version, level)) is .Ok(_))
                 }
             }
@@ -69,12 +69,21 @@ test "corrects as many errors as the standard allows, and no more" (seed: u64) {
     }
 }
 
+test "the numbers of errors that the standard lets correct" {
+    // Table 9 of ISO/IEC 18004.
+    for (version, level, errors) in [
+        (1u64, Level.L, 2u64), (1, .M, 4), (1, .Q, 6), (1, .H, 8), (2, .L, 4), (2, .M, 8), (3, .L, 7), (40, .H, 15)
+    ] {
+        assert correctable(version, level, CHECK_WORDS[rank(level)][version - 1].to_u64()) == errors
+    }
+}
+
 test "survives random grids" (seed: u64) {
-    let d = Dice { state: seed }
+    let d = std.rand.seeded(seed)
     for _ in 0..40u64 {
-        let m = Modules.new(size_of(1 + roll(mut d, 40)))
+        let m = Modules.new(size_of(1 + d.below(40)))
         for y in 0..m.size() {
-            for x in 0..m.size() { m.set(x, y, roll(mut d, 2) == 1) }
+            for x in 0..m.size() { m.set(x, y, d.below(2) == 1) }
         }
         let _ = try read(m)
     }

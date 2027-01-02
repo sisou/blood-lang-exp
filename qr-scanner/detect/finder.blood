@@ -14,7 +14,7 @@ priv struct Finder {
     /// 0 for dark on light, 255 for light on dark.
     flip: u8
     /// The shade between dark and light, if light on dark is flipped.
-    middle: f64
+    limit: f64
     /// How far the edges are from a perfect pattern, in modules.
     error: f64
 }
@@ -88,7 +88,7 @@ priv fn finder_at(g: Gray, blob: Blob, around: f64) -> Option<Finder> {
         sides: [place(plane, 3.5, 0.0), place(plane, 0.0, 3.5), place(plane, -3.5, 0.0), place(plane, 0.0, -3.5)]
         round
         flip: blob.flip
-        middle: (light / (RAYS - bad).to_f64() + dark) / 2.0
+        limit: (light / (RAYS - bad).to_f64() + dark) / 2.0
         error: error_of(edges, plane)
     })
 }
@@ -150,6 +150,7 @@ priv fn follow(g: Gray, flip: u8, from: Point, way: Point, dark: f64, contrast: 
     let first = passes(g, flip, line, 0, at_light, (light + dark) / 2.0)
     let second = passes(g, flip, line, at_light, at_deep, (light + deep) / 2.0)
     let unit = (first + second) / 4.0
+    // From its middle, the edge of a square is 1 to 1.41 times as far away as along its axes.
     if (unit - 1.2).abs() > 0.4 || (first / unit - 1.5).abs() > 0.4 { return none }
     let third = if ended { passes(g, flip, line, at_deep, n, (light + deep) / 2.0) } else { 0.0 }
     let whole = ended && (third / unit - 3.5).abs() < 0.7
@@ -246,9 +247,6 @@ priv fn fit_edges(edges: [Edge], round: bool, middle: Point, size: f64) -> Optio
         // A circle doesn't show how it's turned, so keep it as it is.
         if round { add_line(mut fit, Point { x: 0.0 - e.out.y, y: e.out.x }, 0.0, e.at, 1.0) }
     }
-    // Prefer a view from straight above.
-    fit.rows[6 * 9 + 6] += 1.0
-    fit.rows[7 * 9 + 7] += 1.0
     solve(fit)
 }
 

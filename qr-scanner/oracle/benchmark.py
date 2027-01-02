@@ -1,8 +1,8 @@
 """Counts how many pictures the scanner reads, next to two other scanners on the same pictures.
 
     pip install segno==1.6.6 zxing-cpp==3.1.0 opencv-python-headless==5.1.0.94 pillow numpy
-    git clone --depth 1 https://github.com/zxing/zxing
-    ../build.sh && python3 benchmark.py --photos zxing/core/src/test/resources/blackbox
+    git clone --depth 1 https://github.com/zxing/zxing /tmp/zxing
+    ../build.sh && python3 benchmark.py --photos /tmp/zxing/core/src/test/resources/blackbox
 
 The photos are ZXing's own test pictures, upright and turned by 90, 180 and 270 degrees. The other pictures are drawn
 here, the same ones for each --seed: symbols of segno that are made hard to read in one way each.
@@ -346,7 +346,7 @@ def drawn_set(folder, kind, count, seed):
         picture, texts = kind(random.Random(f"{seed} {kind.__name__} {i}"))
         path = folder / f"{kind.__name__}-{i:03}.png"
         cv2.imwrite(str(path), picture)
-        files.append(str(path))
+        files.append(path.name)
         truth.append(texts)
     return files, truth
 
@@ -366,7 +366,7 @@ def photo_set(folder, photos, number, degrees):
             continue
         path = folder / f"photo-{number}-{degrees}-{p.stem}.png"
         cv2.imwrite(str(path), np.rot90(cv2.imread(str(p)), -degrees // 90))
-        files.append(str(path))
+        files.append(path.name)
         truth.append(CORRECTED.get((number, p.stem)) or [p.with_suffix(".txt").read_text(encoding="utf-8")])
     return files, truth
 
@@ -397,19 +397,21 @@ def main():
     parser.add_argument("--alone", action="store_true", help="don't run the other scanners")
     parser.add_argument("--misses", action="store_true", help="name the pictures with a symbol that wasn't read")
     args = parser.parse_args()
-    jobs = {kind.__name__: (drawn_set, kind, args.count, args.seed) for kind in KINDS}
+    # For each row of the table, the name of the folder for its pictures, and how they are made.
+    jobs = {kind.__name__: (f"{kind.__name__}, {args.count}, seed {args.seed}", drawn_set, kind, args.count, args.seed)
+            for kind in KINDS}
     if args.photos:
-        jobs |= {f"photos {n}, {d}°": (photo_set, args.photos, n, d) for n in range(1, 7) for d in range(0, 360, 90)}
+        jobs |= {(name := f"photos {n}, {d}°"): (name, photo_set, args.photos, n, d)
+                 for n in range(1, 7) for d in range(0, 360, 90)}
     if args.only:
         jobs = {name: job for name, job in jobs.items() if name.split()[0] in args.only}
     names = ["ours"] if args.alone else ["ours", "zxing-cpp", "opencv"]
     totals = collections.Counter()
     print(f"{'':16}{'symbols':>8}" + "".join(f"{name:>14}" for name in names) + "   found (+wrong)")
     with tempfile.TemporaryDirectory() as temporary, concurrent.futures.ProcessPoolExecutor() as pool:
-        folder = args.keep or pathlib.Path(temporary)
-        folder.mkdir(parents=True, exist_ok=True)
-        running = {name: pool.submit(measure, args.program, names, folder, f"{name}, {args.count}, seed {args.seed}", *job)
-                   for name, job in jobs.items()}
+        keep = args.keep or pathlib.Path(temporary)
+        running = {name: pool.submit(measure, args.program, names, keep / folder, *job)
+                   for name, (folder, *job) in jobs.items()}
         for name, job in running.items():
             symbols, scores, missed = job.result()
             totals["symbols"] += symbols
@@ -423,16 +425,16 @@ def main():
         f"{f'{totals[s]} (+{wrong})' if (wrong := totals[s + ' wrong']) else totals[s]:>14}" for s in names))
 
 
-def measure(program, names, folder, title, make, *details):
+def measure(program, names, folder, make, *details):
     """Makes a set of pictures, unless it's there already, and lets each scanner read it. Returns the number of symbols,
     the scores, and the files that we missed something in."""
     cv2.setNumThreads(1)
-    folder = folder / title
     known = folder / "truth.json"
     if not known.exists():
-        folder.mkdir(exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True)
         known.write_text(json.dumps(make(folder, *details)))
     files, truth = json.loads(known.read_text())
+    files = [str(folder / f) for f in files]
     scanners = {"ours": lambda: ours(program, files), "zxing-cpp": lambda: zxing_cpp(files), "opencv": lambda: opencv(files)}
     results = {name: scanners[name]() for name in names}
     missed = [f for f, got, want in zip(files, results["ours"], truth) if score([got], [want]) != (len(want), 0)]

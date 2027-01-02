@@ -1,6 +1,6 @@
 # QR scanner
 
-Finds and reads QR codes in pictures and videos. It is a command line program and a WebAssembly module of 245 KB that reads the canvas a video is drawn to. All of it is written in Blood, from the pixels to the text, apart from a little JavaScript around the WebAssembly.
+Finds and reads QR codes in pictures and videos. It is a command line program and a WebAssembly module of about 250 KB that reads the canvas a video is drawn to. All of it is written in Blood, from the pixels to the text, apart from a little JavaScript around the WebAssembly.
 
 **Try it:** https://sisou.github.io/blood-lang-exp/qr-scanner/ scans with your camera, or a picture or video that you choose, drop or paste. Nothing leaves your device.
 
@@ -17,7 +17,15 @@ Install [Blood](https://blood-lang.org) 0.0.28, then:
 ffmpeg -f v4l2 -i /dev/video0 -pix_fmt gray -f yuv4mpegpipe - | ./qr-scanner -   # a camera, live
 ```
 
-PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, TIFF and YUV4MPEG2 (`.y4m`) are built in. For everything else, such as MP4, WebM or AVIF, it runs `ffmpeg`, which has to be installed. In a video, each code is printed once, when it is first seen. The exit status is 0 if there is a code, 1 if there is none, and 2 if something went wrong.
+PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, TIFF and YUV4MPEG2 (`.y4m`) are built in. For everything else, such as MP4, WebM or AVIF, it runs `ffmpeg`, which has to be installed, in version 4.4 or later. In a video, each code is printed once, when it is first seen. The exit status is 0 if there is a code, 1 if there is none, and 2 if something went wrong.
+
+Each line of `--json` is an object:
+
+- `file`, `text`, and `bytes`, the content as it is stored, in Base64.
+- `corners`: `[x, y]` in pixels for the top left, top right, bottom right and bottom left of the symbol, which can be turned in the picture. They count in the picture as it is stored, also if a phone has noted that it should be turned.
+- `time` in seconds and `frame` from 0, in a video. What `ffmpeg` reads counts as a video, even a single picture. It hands over a steady number of frames per second, 60 at most, so if they come irregularly in the file, go by the time.
+- `version` (1 to 40, for the size), `level` (L, M, Q or H, for the error correction), `mask`, and `corrected`, the number of wrong codewords.
+- `mirrored`, `gs1` and `sequence`, only if they apply. [`scanner.js`](site/scanner.js) explains them.
 
 ## In a web page
 
@@ -30,7 +38,9 @@ const scanner = await Scanner.load();
 const context = canvas.getContext("2d", { willReadFrequently: true });
 
 function frame() {
-  context.drawImage(video, 0, 0, canvas.width, canvas.height);
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  context.drawImage(video, 0, 0);
   for (const { text, corners } of scanner.scan(canvas)) console.log(text, corners);
   video.requestVideoFrameCallback(frame);
 }
@@ -39,29 +49,28 @@ video.requestVideoFrameCallback(frame);
 
 `scan` takes any canvas, 2D or WebGL, in a page or in a worker, and also a `<video>`, an image, an `ImageBitmap`, a `VideoFrame`, and `{ data, width, height }` with RGBA pixels, which works in Node too. `scan(source, { thorough: true })` takes longer and finds more. That suits single pictures. The comments in [`scanner.js`](site/scanner.js) say what else each code comes with.
 
+To run the page itself, `python3 -m http.server --directory site` and open http://localhost:8000. It doesn't work straight from the disk.
+
 ## How well it reads
 
 `oracle/benchmark.py` counts how many symbols it reads, next to two well-known scanners on the same pictures:
 
 | Pictures | Symbols | This scanner | [zxing-cpp](https://github.com/zxing-cpp/zxing-cpp) 3.1.0 | OpenCV 5.1.0 |
 | --- | ---: | ---: | ---: | ---: |
-| [ZXing's test photos](https://github.com/zxing/zxing/tree/master/core/src/test/resources/blackbox), each in four rotations | 720 | @PHOTOS@ |
-| Drawn: clean, turned, tilted, small, large, inverted, mirrored, several at once | @D1@ |
-| Drawn: blurred, moving, grainy, faint, in shadow, compressed | @D2@ |
-| Drawn: damaged, one corner covered, bent, round modules, among clutter | @D3@ |
+@TABLE@
 
-The drawn pictures are those of `--seed 11 --count 100`, which was not used to tune the scanner. The photos were. Nobody tuned the other scanners for any of this, and they ran with their default settings, in which they don't look for symbols with a covered corner (100 of the symbols). Some of their strengths, such as speed and other kinds of codes, don't show here.
-
-One frame of 1280 × 720 pixels takes @SPEED@.
+@AFTER@
 
 ## What it can't do
 
 - Micro QR, rMQR and other kinds of codes, such as Data Matrix and bar codes.
 - Join the parts of a message that is spread over several symbols. It reads each part and says which one it is.
+- Big5, Korean and UTF-32, where a symbol names them as its character set, and rare Chinese characters in GBK and GB 18030. The bytes are in the output.
 - HEIC photos of iPhones on the command line, unless your `ffmpeg` can read them. Version 6.1 can't.
 - MP4 and the like on standard input.
+- Look at more than the first picture of an animated PNG or WebP or a TIFF with several pages, or, on the web page, of any animated picture.
 
-Only Chromium was used to test the page.
+Only Chromium was used to test the page. Browsers that protect against fingerprinting by scrambling what pages read from a canvas, such as the Tor Browser, don't let it see anything.
 
 ## How it works
 
@@ -73,8 +82,11 @@ Only Chromium was used to test the page.
 ## Tests
 
 ```sh
-blood test                                                          # a few seconds
-./build.sh && node --test wasm/scanner_test.mjs wasm/page_test.mjs  # needs Node and Playwright with Chromium
+blood test                            # a few seconds
+node --test wasm/scanner_test.mjs     # site/scanner.js, after ./build.sh
+
+npm install --global playwright && playwright install chromium
+NODE_PATH=$(npm root --global) node --test wasm/page_test.mjs     # the page, and a canvas that a video is drawn to
 ```
 
 The decoder is tested with 231 symbols of [segno](https://github.com/heuer/segno), which `oracle/symbols.py` made. The comments in the scripts in [`oracle/`](oracle/) say how to run them.

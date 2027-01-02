@@ -1,8 +1,11 @@
-// The page and site/scanner.js in a browser: `node --test wasm/page_test.mjs`. Run build.sh first. Needs Playwright
-// with Chromium, installed globally.
+// The page and site/scanner.js in a browser. Run build.sh first. Needs Playwright with Chromium:
+//
+//     npm install --global playwright && playwright install chromium
+//     NODE_PATH=$(npm root --global) node --test wasm/page_test.mjs
 
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -59,28 +62,8 @@ function y4m({ data, width, height }, w = 640, h = 480) {
   return Buffer.concat(parts.map((part) => Buffer.from(part)));
 }
 
-/** Records a second of the picture, wandering over a canvas. Runs on the page and returns WebM in Base64. */
-async function record({ data, width, height }) {
-  const canvas = document.createElement("canvas");
-  canvas.width = 640;
-  canvas.height = 480;
-  const context = canvas.getContext("2d");
-  const picture = await createImageBitmap(new ImageData(new Uint8ClampedArray(data), width, height));
-  const recorder = new MediaRecorder(canvas.captureStream(), { mimeType: "video/webm", videoBitsPerSecond: 4e6 });
-  const parts = [];
-  recorder.ondataavailable = ({ data }) => parts.push(data);
-  recorder.start();
-  for (let i = 0; i < 25; i++) {
-    context.fillStyle = "#789";
-    context.fillRect(0, 0, 640, 480);
-    context.drawImage(picture, 100 + i * 5, 100 + i * 2);
-    await new Promise((resolve) => setTimeout(resolve, 40));
-  }
-  recorder.stop();
-  await new Promise((resolve) => (recorder.onstop = resolve));
-  const bytes = new Uint8Array(await new Blob(parts).arrayBuffer());
-  return btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""));
-}
+/** A second of video in which HELLO wanders over a gray picture. Recording one here drops frames on a busy machine. */
+const WANDERING = readFileSync(new URL("../fixtures/wander.webm", import.meta.url));
 
 /** Pixels that `page.evaluate` can pass on. */
 const plain = ({ data, width, height }) => ({ data: [...data], width, height });
@@ -158,7 +141,6 @@ const choose = (page, file) => page.locator("#file").setInputFiles(file);
 
 test("a canvas that the frames of a playing video are drawn to", async (t) => {
   const page = await open(t, "empty");
-  const video = await page.evaluate(record, plain(drawn(HELLO, 6)));
   const results = await page.evaluate(async (video) => {
     const { Scanner } = await import(new URL("scanner.js", location.href));
     const scanner = await Scanner.load();
@@ -181,7 +163,7 @@ test("a canvas that the frames of a playing video are drawn to", async (t) => {
     });
     results.video = scanner.scan(player).map(({ text }) => text);
     return results;
-  }, video);
+  }, WANDERING.toString("base64"));
   assert.deepEqual(results.before, []);
   const read = results.frames.filter((codes) => codes.length === 1 && codes[0].text === HELLO.text);
   assert.ok(results.frames.length > 5, `${results.frames.length} frames`);
@@ -436,8 +418,7 @@ test("pictures that are dropped and pasted", async (t) => {
 
 test("a video from a file", async (t) => {
   const page = await open(t);
-  const buffer = Buffer.from(await page.evaluate(record, plain(drawn(HELLO, 6))), "base64");
-  await choose(page, { name: "code.webm", mimeType: "video/webm", buffer });
+  await choose(page, { name: "code.webm", mimeType: "video/webm", buffer: WANDERING });
   await page.locator("#codes li").waitFor();
   assert.deepEqual(await texts(page), [HELLO.text]);
   await says(page, "1 code found.");

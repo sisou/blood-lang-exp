@@ -6,9 +6,9 @@ const BLOCK: u64 = 4
 
 /// The surroundings of a block are the blocks up to two rows and columns away.
 const REACH: u64 = 2
-const ROWS: u64 = 5
+const ROWS: u64 = REACH * 2 + 1
 
-/// How much darker than its surroundings a dark pixel has to be.
+/// How much darker than its surroundings a dark pixel has to be. In the dark, a quarter of their shade is enough.
 const MARGIN: u8 = 8
 
 /// The mean shades around the blocks of a picture.
@@ -46,7 +46,7 @@ priv fn measure(mut s: Shades, blocks: Gray) {
         let means = s.means.slice_mut(y * w, (y + 1) * w)
         for x in 0..w {
             let sum = (sums[x] + sums[x + 1] + sums[x + 2] + sums[x + 3] + sums[x + 4]).to_u32()
-            means[x] = ((sum + 12) / 25).to_u8()
+            means[x] = ((sum + 12) / (ROWS * ROWS).to_u32()).to_u8()
         }
     }
 }
@@ -67,7 +67,7 @@ priv fn limits_at(s: Shades, y: u64, mut out: [u8]) {
     let means = means_at(s, y)
     for i in 0..out.len() / BLOCK {
         let mean = means[std.num.min(i, s.across - 1)]
-        let limit = if mean > MARGIN { mean - MARGIN } else { 0 }
+        let limit = mean - std.num.min(MARGIN, mean / 4)
         for x in i * BLOCK..(i + 1) * BLOCK { out[x] = limit }
     }
 }

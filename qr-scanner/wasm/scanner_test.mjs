@@ -64,10 +64,9 @@ test("transparent pictures", async () => {
   const s = symbol("version 2-H");
   const dark = drawn(s, 4, { light: [0, 0, 0, 0] });
   assert.equal(scanner.scan(dark)[0]?.text, s.text);
-  // On white paper, the light modules that are left of this one can't be seen.
+  // On white paper this one can't be seen.
   const light = drawn(s, 4, { dark: [0, 0, 0, 0] });
-  assert.deepEqual(scanner.scan(light), []);
-  assert.equal(scanner.scan(light, { thorough: true })[0]?.text, s.text);
+  assert.equal(scanner.scan(light)[0]?.text, s.text);
 });
 
 test("pictures without pixels have no codes", async () => {

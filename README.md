@@ -11,7 +11,7 @@ A grayscale slingshot game in the style of Angry Birds, for phones and desktop. 
 
 ### [QR scanner](qr-scanner/)
 
-Finds and reads QR codes in pictures and videos, on the command line and in the browser, where a 245 KB WebAssembly module reads the canvas that a video is drawn to. Everything from the pixels to the text is written in Blood. It copes with codes that are tilted, bent, blurred or damaged, or have a corner covered, and reads more of ZXing's test photos than ZXing's C++ port or OpenCV.
+Finds and reads QR codes in pictures and videos, on the command line and in the browser, where a WebAssembly module of about 250 KB reads the canvas that a video is drawn to. Everything from the pixels to the text is written in Blood. It copes with codes that are tilted, bent, blurred or damaged, or have a corner covered.
 
 **Try it:** https://sisou.github.io/blood-lang-exp/qr-scanner/
 

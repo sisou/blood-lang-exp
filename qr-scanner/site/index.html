@@ -17,30 +17,32 @@
     <p>Pictures and video stay on this device.</p>
   </header>
 
-  <section id="stage" aria-label="Picture" data-shows="nothing">
-    <video id="video" muted playsinline aria-hidden="true"></video>
-    <canvas id="canvas" role="img" aria-label="What is being scanned"></canvas>
-    <svg id="outlines" aria-hidden="true"><path></path><path></path></svg>
-    <i></i><i></i><i></i><i></i>
-    <div id="bar">
-      <p id="status" role="status">Point a camera at a code, or choose, drop or paste a picture or a video.</p>
-      <button id="switch" type="button" hidden>Switch camera</button>
-      <button id="play" type="button" hidden>Pause</button>
+  <main>
+    <section id="stage" aria-label="Picture" data-shows="nothing">
+      <video id="video" muted playsinline aria-hidden="true"></video>
+      <canvas id="canvas" role="img" aria-label="What is being scanned"></canvas>
+      <svg id="outlines" aria-hidden="true"><path></path><path></path></svg>
+      <i></i><i></i><i></i><i></i>
+      <div id="bar">
+        <p id="status" role="status">Point a camera at a code, or choose, drop or paste a picture or a video.</p>
+        <button id="switch" type="button" hidden>Switch camera</button>
+        <button id="play" type="button" hidden>Pause</button>
+      </div>
+    </section>
+
+    <div id="sources">
+      <button id="camera" type="button" disabled>Use camera</button>
+      <button id="choose" type="button" disabled>Choose file</button>
+      <input id="file" type="file" accept="image/*,video/*" aria-label="Picture or video" hidden>
     </div>
-  </section>
 
-  <div id="sources">
-    <button id="camera" type="button" disabled>Use camera</button>
-    <button id="choose" type="button" disabled>Choose file</button>
-    <input id="file" type="file" accept="image/*,video/*" aria-label="Picture or video" hidden>
-  </div>
-
-  <section id="results" aria-labelledby="results-title">
-    <h2 id="results-title" tabindex="-1">Codes</h2>
-    <button id="clear" type="button" hidden>Clear</button>
-    <ol id="codes" aria-live="polite"></ol>
-    <p>What they say appears here.</p>
-  </section>
+    <section id="results" aria-labelledby="results-title">
+      <h2 id="results-title" tabindex="-1">Codes</h2>
+      <button id="clear" type="button" hidden>Clear</button>
+      <ol id="codes" aria-live="polite"></ol>
+      <p>What they say appears here.</p>
+    </section>
+  </main>
 
   <footer>
     Written in Blood. <a href="https://github.com/sisou/blood-lang-exp/tree/main/qr-scanner">Source code</a>

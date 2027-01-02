@@ -13,7 +13,7 @@ priv fn read_all(script: str) -> str needs { std.sys.Process } fails { std.sys.I
     try {
         while read_on(mut child, mut words, mut bytes)? > 0 { assert words.len() <= MAX_WORDS }
         std.text.from_utf8_lossy(bytes)
-    } catch { Unreadable { reason } => reason }
+    } catch { Unreadable { reason, .. } => reason }
 }
 
 test "what ffmpeg writes counts if it ends well" {
@@ -54,7 +54,31 @@ test "the line that says why ffmpeg failed" {
 
 test "ffmpeg can't take a name for an option or an address" {
     for name in ["-i.mp4", "http://example.com/a.mp4", "a%03d.png"] {
-        let args = ffmpeg(name).args
+        let args = ffmpeg(name, false, false).args
         assert args.contains("file:$name") && !args.contains(name)
+        // This option is one of the file, so it comes before.
+        assert std.text.join(ffmpeg(name, true, true).args, " ").contains(" -pattern_type none -i file:$name -vf ")
+    }
+}
+
+test "ffmpeg may not use the network, and not hand over a thousand frames per second" {
+    let args = std.text.join(ffmpeg("a.mp4", false, false).args, " ")
+    assert args.contains("-protocol_whitelist file,pipe -i ") && args.contains(" -fpsmax 60 ")
+}
+
+test "a video that ffmpeg decodes, if it's installed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("qr-scanner-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("slides.mkv")?
+        let make = std.sys.command("ffmpeg")
+        for arg in ["-loglevel", "error", "-i", "fixtures/slides.gif", "-c:v", "ffv1", path.clone()] {
+            std.sys.arg(mut make, arg)
+        }
+        let _ = std.sys.Process.run(make) catch { _ => { return } }
+        provide { std.sys.Stdio.Capture } {
+            assert scan_all(cli.parse<Args>([path.clone()])?) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "one\ntwo\n"
+        }
     }
 }

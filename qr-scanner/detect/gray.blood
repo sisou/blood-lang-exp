@@ -10,10 +10,10 @@ pub struct Gray {
 
 /// What shines through transparent pixels.
 @derive(Copy, Eq, Show)
-pub enum Paper { White, Black }
+priv enum Paper { White, Black }
 
 /// Turns RGBA pixels, four bytes each, into shades of gray. `into` keeps its memory from picture to picture.
-pub fn Gray.load_rgba(mut into: Gray, rgba: [u8], w: u64, h: u64, paper: Paper) requires rgba.len() == w * h * 4 {
+priv fn load_rgba(mut into: Gray, rgba: [u8], w: u64, h: u64, paper: Paper) requires rgba.len() == w * h * 4 {
     into.w = w
     into.h = h
     into.pixels.resize_u8(w * h, 0)
@@ -24,6 +24,14 @@ pub fn Gray.load_rgba(mut into: Gray, rgba: [u8], w: u64, h: u64, paper: Paper) 
         let alpha = p[3].to_u32()
         into.pixels[i] = (if alpha == 255 { luma } else { (luma * alpha + back * (255 - alpha) + 127) / 255 }).to_u8()
     }
+}
+
+/// Whether the paper shines through anywhere.
+priv fn is_transparent(rgba: [u8]) -> bool {
+    for i in 0..rgba.len() / 4 {
+        if rgba[i * 4 + 3] != 255 { return true }
+    }
+    false
 }
 
 /// An empty picture, to be filled later.

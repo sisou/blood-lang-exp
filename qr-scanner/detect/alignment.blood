@@ -16,7 +16,7 @@ priv struct Lattice {
 /// more exact.
 priv fn plane_of(g: Gray, flip: u8, mut fit: Fit, size: u64) -> Option<Plane> {
     let plane = solve(fit)?
-    if size == 21 { return .Some(plane) }
+    if size == qr_scanner.code.MIN_SIZE { return .Some(plane) }
     let last = size.to_f64() - 6.5
     let reach = 2.0 + size.to_f64() * 0.04
     let none = Point { x: 0.0, y: 0.0 }
@@ -82,7 +82,7 @@ priv fn find_pattern(g: Gray, flip: u8, sheet: Sheet, x: f64, y: f64, guess: Poi
     let middle = plus(p, guess)
     let best: f64 = 0.0
     let (best_s, best_t): (f64, f64) = (0.0, 0.0)
-    for (steps, step) in [((reach * 2.0).to_i64(), 0.5f64), (1, 0.25), (1, 0.125), (1, 0.0625)] {
+    for (steps, step) in [((reach * 2.0).to_i64(), 0.5f64), (1, 0.25), (1, 0.125)] {
         let (from_s, from_t) = (best_s, best_t)
         for j in -steps..steps + 1 {
             for i in -steps..steps + 1 {

@@ -95,11 +95,16 @@ priv fn add_run(mut dark: Vec<Run>, mut light: Vec<Run>, is_dark: bool, from: u3
     if is_dark { dark.push(run) } else { light.push(run) }
 }
 
-/// The region that region `r` has become a part of.
+/// The region that region `r` has become a part of. It makes the way there shorter, because a row can join so many
+/// regions that it gets as long as the row.
 @inline
-priv fn root(regions: [Region], r: u32) -> u32 {
+priv fn root(mut regions: [Region], r: u32) -> u32 {
     let top = r
-    while regions[top.to_u64()].parent != top { top = regions[top.to_u64()].parent }
+    while regions[top.to_u64()].parent != top {
+        let next = regions[regions[top.to_u64()].parent.to_u64()].parent
+        regions[top.to_u64()].parent = next
+        top = next
+    }
     top
 }
 
@@ -122,10 +127,10 @@ priv fn end_row(mut t: Tracker, y: u32, flip: u8) {
             t.regions[run.owner.to_u64()] = Region { parent: run.owner, ..region_of(run, y) }
             continue
         }
-        let own = root(t.regions, above[first].owner)
+        let own = root(mut t.regions, above[first].owner)
         let i = first + 1
         while i < above.len() && above[i].from < run.to {
-            let other = root(t.regions, above[i].owner)
+            let other = root(mut t.regions, above[i].owner)
             if other != own {
                 let lost = t.regions[other.to_u64()]
                 add_region(mut t.regions[own.to_u64()], lost)
@@ -139,7 +144,7 @@ priv fn end_row(mut t: Tracker, y: u32, flip: u8) {
     }
     t.free.truncate(free)
     for run in above {
-        let r = root(t.regions, run.owner)
+        let r = root(mut t.regions, run.owner)
         let done = t.regions[r.to_u64()]
         if done.row == y { continue }
         if blob_of(done, flip) is .Some(blob) { t.blobs.push(blob) }
@@ -147,7 +152,7 @@ priv fn end_row(mut t: Tracker, y: u32, flip: u8) {
         t.free.push(r)
     }
     if t.merged.len() > 0 {
-        for run in mut t.runs { run.owner = root(t.regions, run.owner) }
+        for run in mut t.runs { run.owner = root(mut t.regions, run.owner) }
         for r in t.merged { t.free.push(r) }
         t.merged.clear()
     }
@@ -191,7 +196,7 @@ priv fn blob_of(r: Region, flip: u8) -> Option<Blob> {
     // A square or its projection has an area of 12 times the root of `spread`. It's less with holes and dents, and with
     // jagged edges.
     if area * area < 144.0 * spread * 0.7 { return .None }
-    // It may be two and a half times as long as wide.
-    if (xx + yy) * (xx + yy) > spread * 8.4 { return .None }
+    // It may be four times as long as wide. A square is that from about 75 degrees to the side.
+    if (xx + yy) * (xx + yy) > spread * 18.1 { return .None }
     .Some(Blob { at: Point { x, y }, xx, xy, yy, flip })
 }

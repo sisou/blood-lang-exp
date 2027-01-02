@@ -45,32 +45,20 @@ pub fn version_of(size: u64) -> Option<u64> {
     .Some((size - 17) / 4)
 }
 
-/// All codewords of a symbol, for data and for error correction.
-priv fn codewords(version: u64) -> u64 {
-    let modules = (16 * version + 128) * version + 64
-    if version >= 2 {
-        let n = version / 7 + 2
-        modules -= (25 * n - 10) * n - 55
-        if version >= 7 { modules -= 36 }
-    }
-    modules / 8
-}
-
 /// How the codewords are split. The first `short` blocks have `data` codewords of data, the others one more.
 @derive(Copy, Eq, Show)
 priv struct Blocks { count: u64, short: u64, data: u64, check: u64 }
 
-priv fn blocks_of(version: u64, level: Level) -> Blocks {
+/// The blocks of a symbol with `all` codewords.
+priv fn blocks_of(version: u64, level: Level, all: u64) -> Blocks {
     let count = BLOCKS[rank(level)][version - 1].to_u64()
     let check = CHECK_WORDS[rank(level)][version - 1].to_u64()
-    let all = codewords(version)
     Blocks { count, short: count - all % count, data: all / count - check, check }
 }
 
-/// The number of wrong codewords in a block that may be corrected. In the smallest symbols it's less than the error
-/// correction could do, because noise would pass for a symbol too often.
-priv fn correctable(version: u64, level: Level) -> u64 {
-    let check = blocks_of(version, level).check
+/// The number of wrong codewords that may be corrected in a block with `check` of them for error correction. In the
+/// smallest symbols it's less than the error correction could do, because noise would pass for a symbol too often.
+priv fn correctable(version: u64, level: Level, check: u64) -> u64 {
     match (version, level) {
         (1, .L) => 2,
         (1, .M) | (2, .L) => 4,
@@ -83,7 +71,9 @@ pub fn alignment_centres(version: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     if version < 2 { return out }
     let n = version / 7 + 2
-    let step = if version == 32 { 26 } else { (version * 4 + n * 2 + 1) / (n * 2 - 2) * 2 }
+    // Even distances, as equal as possible: only the first one is shorter. Version 32 is the exception.
+    let halves = (n - 1) * 2
+    let step = if version == 32 { 26 } else { (size_of(version) - 13 + halves - 1) / halves * 2 }
     out.push(6)
     for i in 1..n { out.push(size_of(version) - 7 - (n - 1 - i) * step) }
     out

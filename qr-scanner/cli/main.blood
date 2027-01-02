@@ -5,8 +5,9 @@ namespace qr_scanner.cli
 @derive(cli.Command)
 @cli.Command(name: "qr-scanner", version: "0.1.0", after_help: """
 PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, TIFF and YUV4MPEG2 (.y4m) are built in. For everything else, such as
-MP4, WebM or AVIF, ffmpeg has to be installed. It hands over at most 60 frames per second. What is in a file
-decides, not its name.
+MP4, WebM or AVIF, ffmpeg 4.4 or later has to be installed. It hands over a steady number of frames per second,
+60 at most, so that the frames of an irregular video have other numbers than in the file. What is in a file decides,
+not its name.
 
 Standard input can be a picture or YUV4MPEG2. The latter is read while it comes in, so that this finds the
 codes that a camera sees, as soon as it sees them:
@@ -38,7 +39,12 @@ pub fn main() -> u8 {
 
 /// Reads the arguments and does what they say. Returns the exit status.
 priv fn start() -> u8 needs { std.sys.Env, System } {
-    let args = cli.try_parse_env_as<Args>("", "") catch { usage => { return cli.report(usage) } }
+    let args = cli.try_parse_env_as<Args>("", "") catch {
+        usage => {
+            usage.message = harmless(usage.message)
+            return cli.report(usage)
+        }
+    }
     if args.step == 0 {
         complain("--step has to be 1 or more")
         return 2
@@ -49,28 +55,25 @@ priv fn start() -> u8 needs { std.sys.Env, System } {
 /// What the program needs from the system for files.
 priv bundle System = { std.sys.Fs, std.sys.Process, std.sys.Stdio }
 
-/// Why a file can't be read, as text for the user.
-priv struct Unreadable { reason: str }
+/// Why a file can't be read, as text for the user. ffmpeg may still read one that is damaged.
+priv struct Unreadable { reason: str, is_damaged: bool = false }
 
 /// What was asked for, and what is used again from file to file.
 priv struct Job {
     args: Args
     has_found: bool = false
     scanner: qr_scanner.detect.Scanner
-    picture: qr_scanner.detect.Gray
 }
 
 /// Looks for codes in all files. Returns the exit status.
 priv fn scan_all(args: Args) -> u8 needs { System } {
-    let job = Job {
-        args: args.clone(), scanner: qr_scanner.detect.Scanner.new(), picture: qr_scanner.detect.Gray.empty()
-    }
+    let job = Job { args: args.clone(), scanner: qr_scanner.detect.Scanner.new() }
     let files: Vec<cli.RawOperand> = [args.file.clone()]
     files.append_cloned(args.more)
     let is_all_read = true
     for file in files {
         try { scan_file(mut job, file)? } catch {
-            Unreadable { reason } => {
+            Unreadable { reason, .. } => {
                 let name = if file.is_stdin() { "standard input" } else { name_of(file) }
                 complain("$name: $reason")
                 is_all_read = false

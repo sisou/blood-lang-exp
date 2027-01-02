@@ -13,7 +13,7 @@ priv fn tell(mut job: Job, name: str, moment: Option<Moment>, found: [qr_scanner
 {
     for f in found {
         job.has_found = true
-        let line = if job.args.json { json_line(name, moment, f) } else { text_line(job, name, f.code.text) }
+        let line = if job.args.json { escaped(json_line(name, moment, f)) } else { text_line(job, name, f.code.text) }
         std.sys.Stdio.write_out_no_sigpipe(line)?
         if job.args.first { return false }
     }
@@ -35,6 +35,19 @@ priv fn json_line(name: str, moment: Option<Moment>, f: qr_scanner.detect.Found)
     line
 }
 
+/// The same JSON, but what a terminal would obey is spelled out, such as U+009B. Programs read the same from it.
+priv fn escaped(json: [u8]) -> std.bytes.Bytes {
+    let out = ""
+    for c in std.text.from_utf8_lossy(json).chars() {
+        let code: u32 = c
+        if code >= 0x7f && std.text.is_term_hazard(code) {
+            out.push("\\u")
+            std.text.push_hex_u64(mut out, code.to_u64(), 4)
+        } else { std.text.push_char(mut out, c) }
+    }
+    std.bytes.Bytes.from_vec(std.bytes.of_str(out))
+}
+
 priv fn text_line(job: Job, name: str, text: str) -> std.bytes.Bytes needs { std.sys.Stdio } {
     let line = if !job.args.more.is_empty() { "$name: $text" } else { text.clone() }
     let out = std.bytes.Bytes.new()
@@ -47,7 +60,7 @@ priv fn text_line(job: Job, name: str, text: str) -> std.bytes.Bytes needs { std
 priv fn harmless(text: str) -> str {
     let lines = [
         std.text.join([std.text.escape_term_hazards(part) for part in line.split("\t")], "\t")
-        for line in text.split("\n")
+        for line in text.replace("\r\n", "\n").split("\n")
     ]
     std.text.join(lines, "\n")
 }

@@ -1,9 +1,10 @@
-"""Writes the pictures in ../fixtures that the tests of the command line program read.
+"""Writes the pictures and the video in ../fixtures that the tests of the command line program and the page read.
 
-    pip install segno==1.6.6 pillow numpy && python3 media.py
+    pip install segno==1.6.6 pillow numpy && python3 media.py     # needs ffmpeg too
 """
 
 import pathlib
+import subprocess
 
 import numpy as np
 import segno
@@ -35,3 +36,17 @@ frames = [Image.fromarray(np.hstack(pair)) for pair in
           [(blank, blank), (symbol("one"), blank), (blank, symbol("two")), (symbol("one"), symbol("two"))]]
 save("slides.gif", frames[0], save_all=True, append_images=frames[1:], duration=[100, 250, 50, 1000])
 save("still.gif", frames[1])
+
+# A second of video in which the symbol "mask 4" of symbols.py wanders over a gray picture.
+modules = np.array([list(row) for row in segno.make("mask 4", micro=False).matrix], np.uint8)
+symbol_4 = np.kron(np.pad(1 - modules, 4, constant_values=1) * 255, np.ones((6, 6), np.uint8))
+video = bytearray()
+for i in range(25):
+    frame = np.full((480, 640, 3), (0x77, 0x88, 0x99), np.uint8)
+    y, x = 100 + i * 2, 100 + i * 5
+    frame[y:y + symbol_4.shape[0], x:x + symbol_4.shape[1]] = symbol_4[:, :, None]
+    video += frame.tobytes()
+subprocess.run(
+    ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "640x480", "-r", "25", "-i", "-",
+     "-c:v", "libvpx", "-b:v", "300k", "-pix_fmt", "yuv420p", "-fflags", "+bitexact", "-flags:v", "+bitexact",
+     OUT / "wander.webm"], input=video, check=True)

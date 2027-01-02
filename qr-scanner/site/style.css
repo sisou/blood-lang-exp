@@ -15,6 +15,7 @@
 }
 
 * { box-sizing: border-box; margin: 0; }
+main { display: contents; }
 [hidden] { display: none !important; }
 
 body {
@@ -34,10 +35,9 @@ header p, footer, .about, #codes + p { color: var(--soft); font-size: .875rem; }
 
 /* ── The picture ─────────────────────────────────────────────────────────────────────────────── */
 
-#stage { grid-area: stage; position: relative; overflow: hidden; background: #0c0c0c; color: #fff; }
+#stage { grid-area: stage; position: relative; container-type: size; overflow: hidden; background: #0c0c0c; color: #fff; }
 #stage > :is(video, canvas, svg) { position: absolute; top: 0; left: 0; width: 100%; height: calc(100% - var(--bar)); }
 #canvas { object-fit: contain; }
-#stage[data-shows="camera"] #canvas { object-fit: cover; }
 /* The canvas shows the frames. Some browsers only play a video that is on the page. */
 #video { opacity: 0; }
 #stage.mirrored > :is(canvas, svg) { transform: scaleX(-1); }
@@ -85,7 +85,7 @@ header p, footer, .about, #codes + p { color: var(--soft); font-size: .875rem; }
   background: content-box linear-gradient(currentColor 0 0);
   padding: var(--module);
 }
-#stage[data-shows="nothing"] i { display: block; }
+@container (min-height: 15rem) { #stage[data-shows="nothing"] i { display: block; } }
 #stage i:nth-of-type(-n + 2) { top: calc(2 * var(--module)); }
 #stage i:nth-of-type(odd) { left: calc(2 * var(--module)); }
 #stage i:nth-of-type(2) { right: calc(2 * var(--module)); }
@@ -113,7 +113,8 @@ button {
   cursor: pointer;
   touch-action: manipulation;
 }
-:focus-visible { outline: 3px solid #8c8c8c; outline-offset: 2px; }
+button:disabled { opacity: .5; pointer-events: none; }
+:focus-visible { outline: 3px solid #808080; outline-offset: 2px; }
 #bar :focus-visible { outline-color: #fff; }
 
 #sources { grid-area: sources; display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; padding: 1rem; }
@@ -154,7 +155,7 @@ button {
   overflow-wrap: anywhere;
 }
 .text:empty::before { content: "Empty"; color: var(--soft); }
-.about { margin-top: .25rem; }
+.about { margin-top: .25rem; overflow-wrap: anywhere; }
 a { color: inherit; text-underline-offset: .2em; }
 
 footer { grid-area: footer; padding: 1rem; }
@@ -168,7 +169,7 @@ footer { grid-area: footer; padding: 1rem; }
 }
 
 /* Side by side, with the picture as high as the window. */
-@media (min-width: 52rem), (orientation: landscape) and (max-height: 30rem) {
+@media (min-width: 52rem), (orientation: landscape) and (max-height: 30rem) and (min-width: 34rem) {
   body {
     grid-template: "stage header" auto "stage sources" auto "stage results" 1fr "stage footer" auto;
     grid-template-columns: minmax(0, 1fr) clamp(18rem, 32vw, 26rem);

@@ -1,10 +1,6 @@
 /// Pictures of symbols for the tests in this folder.
 namespace qr_scanner.detect
 
-/// A symbol in `fixtures/symbols.json`, which `oracle/symbols.py` makes with segno.
-@derive(std.Json)
-priv struct Sample { name: str, size: u64, grid: str, text: Option<str> }
-
 /// A symbol to draw.
 priv struct Symbol {
     modules: qr_scanner.code.Modules
@@ -17,17 +13,11 @@ priv struct Symbol {
 priv fn symbols(names: [str]) -> Vec<Symbol>
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad }
 {
-    let all = std.json.decode<Vec<Sample>>(std.sys.Fs.read_text("fixtures/symbols.json")?)?
+    let all = qr_scanner.code.samples()?
     let out: Vec<Symbol> = []
     for name in names {
         let .Some(at) = all.find_index({ s => s.name == name }) else { fail std.Malformed { at: out.len() } }
-        let bits = std.enc.base64_decode_vec(all[at].grid, .Standard)?
-        let size = all[at].size
-        let modules = qr_scanner.code.Modules.new(size)
-        for i in 0..size * size {
-            modules.set(i % size, i / size, (bits[i / 8] >> (7 - i % 8).to_u8()) & 1 == 1)
-        }
-        out.push(Symbol { modules: move modules, text: all[at].text.clone() ?? "", round: false })
+        out.push(Symbol { modules: qr_scanner.code.grid_of(all[at])?, text: all[at].text.clone() ?? "", round: false })
     }
     out
 }
@@ -111,16 +101,6 @@ priv fn bend(mut g: Gray, height: f64, length: f64) {
             g.pixels[y * g.w + x] = shade(old, 0, at, y.to_f64() + 0.5 + up).to_u8()
         }
     }
-}
-
-/// Random numbers, the same ones for each seed.
-@derive(Copy)
-priv struct Dice { state: u64 }
-
-/// A number below `n`.
-priv fn roll(mut d: Dice, n: u64) -> u64 {
-    d.state = d.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
-    (d.state >> 33) % n
 }
 
 /// Whether there is exactly one symbol, with this text and its corners at most half a module from these places.

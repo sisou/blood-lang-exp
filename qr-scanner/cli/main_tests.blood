@@ -3,7 +3,8 @@ namespace qr_scanner.cli
 test "wrong arguments are explained on standard error" {
     provide { Sandbox } {
         for (args, complaint) in [
-            ("--json", "<FILE>"), ("--frob a.png", "unexpected argument '--frob'"), ("--step x a.png", "--step")
+            ("--json", "<FILE>"), ("--frob a.png", "unexpected argument '--frob'")
+            ("--\u{1b}]0;x a.png", "'--\\x1b]0;x'"), ("--step x a.png", "--step")
             ("--step -1 a.png", "-1"), ("--step 0 a.png", "--step has to be 1 or more")
         ] {
             let ran = run(args)?
@@ -63,7 +64,7 @@ test "a bad file doesn't stop the others" {
             qr-scanner: folder: Is a directory
             qr-scanner: empty: it's empty
             qr-scanner: notes.txt: can't start ffmpeg: Permission denied
-            qr-scanner: half.png: can't start ffmpeg: Permission denied
+            qr-scanner: half.png: it seems to be damaged
 
             """
         assert run("gone")?.status == 2
@@ -144,6 +145,14 @@ test "an animated GIF is a video" {
         let ran = run("broken.gif")?
         assert ran.status == 2 && ran.out == "one\ntwo\n"
         assert ran.err == "qr-scanner: broken.gif: it's broken after the first frames\n"
+        // Here the second frame is broken already.
+        std.sys.Fs.write("broken.gif", whole[..600].to_vec())?
+        ran = run("broken.gif")?
+        assert ran.status == 2 && ran.err == "qr-scanner: broken.gif: it's broken after the first frames\n"
+        // The very last byte is missing in some.
+        std.sys.Fs.write("open.gif", whole[..whole.len() - 1].to_vec())?
+        ran = run("open.gif")?
+        assert ran.status == 0 && ran.out == "one\ntwo\n" && ran.err == ""
     }
 }
 
@@ -242,6 +251,19 @@ test "a terminal gets no control characters" {
         assert run("escape.png blank.png")?.out == "escape.png: a\\x1b[1mb\tc\nd\n"
         assert run("--json escape.png")?.out.contains(r#""a\u001b[1mb\tc\nd""#)
         assert run("gone\u{1b}[1m")?.err == "qr-scanner: gone\\x1b[1m: No such file or directory\n"
+    }
+}
+
+test "what a terminal would obey is spelled out" {
+    let risky = "\u{9b}31m \u{202e} \x7f ü 日本\n"
+    assert std.text.from_utf8_lossy(escaped(risky)) == "\\u009b31m \\u202e \\u007f ü 日本\n"
+    assert harmless("a\r\nb\rc") == "a\nb\\rc"
+}
+
+test "what can't be a picture is refused before all of it has come" {
+    provide { Sandbox } {
+        std.sys.Stdio.Capture.feed(Vec.filled(1 << 20, 0u8).view_of())
+        assert run("-")?.status == 2 && std.sys.Stdio.Capture.stdin_left() > 1 << 19
     }
 }
 

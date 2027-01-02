@@ -31,6 +31,7 @@ priv fn decode_content(data: [u8], version: u64) -> Content fails { Error } {
     let charset: Charset = .Unsaid
     let sequence: Option<Sequence> = .None
     let gs1 = false
+    let is_escaped = false
     while left(b) >= 4 {
         let from = out.len()
         match take(mut b, 4)? {
@@ -40,12 +41,13 @@ priv fn decode_content(data: [u8], version: u64) -> Content fails { Error } {
                 pieces.push(Piece { from, to: out.len(), charset: .Ascii })
             }
             2 => {
-                letters(mut b, length_width(version, [9, 11, 13]), gs1, mut out)?
+                letters(mut b, length_width(version, [9, 11, 13]), is_escaped, mut out)?
                 pieces.push(Piece { from, to: out.len(), charset: .Ascii })
             }
             3 => {
                 let index = take(mut b, 4)?
                 let count = take(mut b, 4)? + 1
+                if index >= count { fail .Content }
                 sequence = .Some(Sequence { index, count, parity: take(mut b, 8)?.to_u8() })
             }
             4 => {
@@ -54,16 +56,24 @@ priv fn decode_content(data: [u8], version: u64) -> Content fails { Error } {
                 for _ in 0..count { out.push(take(mut b, 8)?.to_u8()) }
                 pieces.push(Piece { from, to: out.len(), charset })
             }
-            5 => { gs1 = true }
+            5 => {
+                gs1 = true
+                is_escaped = true
+            }
             7 => { charset = charset_of(designator(mut b)?) }
             8 => {
                 kanji(mut b, length_width(version, [8, 10, 12]), mut out)?
                 pieces.push(Piece { from, to: out.len(), charset: .ShiftJis })
             }
             9 => {
-                gs1 = true
-                // Which industry the content is for.
-                let _ = take(mut b, 8)?
+                is_escaped = true
+                // Which industry the content is for: two digits, or a letter and 100. It belongs to the content.
+                match take(mut b, 8)? {
+                    n if n < 100 => out.push_bytes([ '0' + (n / 10).to_u8(), '0' + (n % 10).to_u8() ]),
+                    n if (n >= 165 && n <= 190) || (n >= 197 && n <= 222) => out.push((n - 100).to_u8()),
+                    _ => { fail .Content }
+                }
+                pieces.push(Piece { from, to: out.len(), charset: .Ascii })
             }
             // A Chinese addition to the standard, GB/T 18284.
             13 => {
@@ -74,7 +84,7 @@ priv fn decode_content(data: [u8], version: u64) -> Content fails { Error } {
             _ => { fail .Content }
         }
     }
-    Content { text: text_of(out, pieces), bytes: move out, sequence, gs1 }
+    Content { text: text_of(out, pieces, sequence is .Some(_)), bytes: move out, sequence, gs1 }
 }
 
 priv fn digits(mut b: Bits, width: u64, mut out: Vec<u8>) fails { Error } {
@@ -92,7 +102,7 @@ priv fn digits(mut b: Bits, width: u64, mut out: Vec<u8>) fails { Error } {
     }
 }
 
-priv fn letters(mut b: Bits, width: u64, gs1: bool, mut out: Vec<u8>) fails { Error } {
+priv fn letters(mut b: Bits, width: u64, is_escaped: bool, mut out: Vec<u8>) fails { Error } {
     let count = take(mut b, width)?
     let from = out.len()
     while count > 1 {
@@ -107,10 +117,10 @@ priv fn letters(mut b: Bits, width: u64, gs1: bool, mut out: Vec<u8>) fails { Er
         if one >= 45 { fail .Content }
         out.push(LETTERS[one])
     }
-    if gs1 { unescape(mut out, from) }
+    if is_escaped { unescape(mut out, from) }
 }
 
-/// In GS1 content `%` stands for the separator between elements, and `%%` for a percent sign.
+/// After mode 5 or 9, `%` stands for the separator between elements, and `%%` for a percent sign.
 priv fn unescape(mut out: Vec<u8>, from: u64) {
     let to = from
     let at = from
@@ -143,7 +153,7 @@ priv fn hanzi(mut b: Bits, width: u64, mut out: Vec<u8>) fails { Error } {
     for _ in 0..take(mut b, width)? {
         let packed = take(mut b, 13)?
         let lead = packed / 0x60
-        if lead > 0x55 { fail .Content }
+        if packed % 0x60 > 0x5d { fail .Content }
         out.push((lead + (if lead < 0x0a { 0xa1 } else { 0xa6 })).to_u8())
         out.push((packed % 0x60 + 0xa1).to_u8())
     }

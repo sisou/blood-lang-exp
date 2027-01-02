@@ -1,4 +1,4 @@
-"""Writes ../code/charsets.blood from Python's own character sets."""
+"""Writes ../code/charsets.blood from Python's own character sets: `python3 charsets.py`."""
 
 import pathlib
 
@@ -21,8 +21,9 @@ def character(raw, charset):
 def kanji(packed):
     lead, trail = divmod(packed, 0xC0)
     pair = (lead << 8) + trail + (0x8140 if lead < 0x1F else 0xC140)
-    # Browsers read Shift JIS as Microsoft's code page 932, too.
-    return character(pair.to_bytes(2, "big"), "cp932")
+    # Browsers read Shift JIS as Microsoft's code page 932, too. Its private characters have no meaning.
+    value = character(pair.to_bytes(2, "big"), "cp932")
+    return 0 if 0xE000 <= value < 0xF900 else value
 
 
 def hanzi(packed):
@@ -50,12 +51,15 @@ for row in ROWS:
     high = [character(bytes([b]), row) or 0xFFFD for b in range(0x80, 0x100)] if row else [0xFFFD] * 128
     lines += [f"    // {row or 'iso8859_12'}", "    [", *numbers(high, "        "), "    ],"]
 lines.append("]")
-for name, unpack, what in (("KANJI", kanji, "kanji in Shift JIS"), ("HANZI", hanzi, "hanzi in GB 2312")):
+# The last rows of Shift JIS, with rare kanji such as 髙, don't fit into 13 bits. Only bytes can hold them.
+for name, unpack, what, size in (
+    ("KANJI", kanji, "kanji in Shift JIS", 60 * 0xC0), ("HANZI", hanzi, "hanzi in GB 2312", 0x2000),
+):
     lines += [
         "",
         f"/// The characters for {what} as they are packed into 13 bits, or 0.",
-        f"const {name}: [u16; {0x2000}] = [",
-        *numbers([unpack(packed) for packed in range(0x2000)], "    "),
+        f"const {name}: [u16; {size}] = [",
+        *numbers([unpack(packed) for packed in range(size)], "    "),
         "]",
     ]
 OUT.write_text("\n".join(lines) + "\n")

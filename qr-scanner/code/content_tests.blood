@@ -16,9 +16,29 @@ test "GS1 content has separators instead of percent signs" {
     assert content.gs1 && content.bytes == b"A\x1dB%C"
 }
 
+test "a symbol can name its character set, also in the middle" {
+    // The numbers 26 and 3 for UTF-8 and Latin-1, in one, two and three bytes. Both characters are ä.
+    for (utf8, latin) in [
+        ("00011010", "00000011"), ("10000000 00011010", "10000000 00000011")
+        ("11000000 00000000 00011010", "11000000 00000000 00000011")
+    ] {
+        assert text_in("0111 $utf8 0100 00000010 11000011 10100100  0111 $latin 0100 00000001 11100100")? == "ää"
+    }
+    // Number 900 in two bytes, which nobody has given out: it's guessed.
+    assert text_in("0111 10000011 10000100 0100 00000001 01000001")? == "A"
+    assert (try text_in("0111 11100000 0100 00000001 01000001")) is .Err(.Content)
+    // Code page 437, and a byte order mark that isn't part of the text.
+    assert text_in("0111 00000010 0100 00000001 10000001")? == "ü"
+    assert text_in("0100 00000100 11101111 10111011 10111111 01000001")? == "A"
+}
+
 test "content that makes no sense is refused" {
-    // A mode that doesn't exist, 1000 in three digits, 45 as a letter, more bytes than there are, half a length.
-    for bits in ["1111", "0001 0000000011 1111101000", "0010 000000001 101101", "0100 00001000 01000001", "0001 0000"] {
+    // A mode that doesn't exist, 1000 in three digits, 45 as a letter, more bytes than there are, half a length, the
+    // third part of two, no industry, a hanzi beyond the end of its row.
+    for bits in [
+        "1111", "0001 0000000011 1111101000", "0010 000000001 101101", "0100 00001000 01000001", "0001 0000",
+        "0011 0010 0001 00000000", "1001 01100100", "1101 0001 00000001 0000001011111",
+    ] {
         assert (try text_in(bits)) is .Err(.Content)
     }
 }
@@ -40,15 +60,37 @@ test "guesses the character set if the symbol doesn't say it" {
     assert guess_charset(b"Caf\xe9") == .Single(WINDOWS_1252)
     assert guess_charset(b"gar\xe7on") == .Single(WINDOWS_1252)
     assert guess_charset(b"\x93quotes\x94") == .Single(WINDOWS_1252)
-    // 日本 in Shift JIS.
-    assert guess_charset(b"\x93\xfa\x96\x7b") == .ShiftJis
+    // Joe’s, l’œuvre, l’école and préférés.
+    assert guess_charset(b"Joe\x92s") == .Single(WINDOWS_1252) && guess_charset(b"l\x92\x9cuvre") == .Single(WINDOWS_1252)
+    assert guess_charset(b"l\x92\xe9cole") == .Single(WINDOWS_1252)
+    assert guess_charset(b"pr\xe9f\xe9r\xe9s") == .Single(WINDOWS_1252)
+    // 日本, 3階 and 山﨑 in Shift JIS.
+    assert guess_charset(b"\x93\xfa\x96\x7b") == .ShiftJis && guess_charset(b"3\x8aK") == .ShiftJis
+    assert guess_charset(b"\x8eR\xfa\xb1") == .ShiftJis
+}
+
+test "other segments help to guess the character set" {
+    // 日 in kanji mode, then ｱ as a byte.
+    assert text_in("1000 00000001 0111000111010  0100 00000001 10110001")? == "日ｱ"
+    // A part of a message: the end of a character of UTF-8, then é and the start of another one.
+    let part = "0011 0001 0010 00000000  0100 00000100 10100100 11000011 10101001 11000011"
+    assert text_in(part)? == "\u{fffd}é\u{fffd}"
+}
+
+test "only GS1 content is called that" {
+    // Mode 9 for the industries 37 and a, then `%` in mode 2.
+    for (bits, text) in [("00100101", "37\x1d"), ("11000101", "a\x1d")] {
+        let content = decode_content(bits_of("1001 $bits  0010 000000001 100110"), 1)?
+        assert !content.gs1 && content.text == text
+    }
 }
 
 test "broken characters are replaced" {
     let out = ""
     push_text(mut out, b"\x93\xfaA\x93", .ShiftJis)
-    push_text(mut out, b"\xff\xfeA\x00\x3c\xd8", .Utf16)
-    push_text(mut out, b"\xd8\x3c\xdf\x08\xdf", .Utf16)
+    push_text(mut out, b"\xff\xfeA\x00\x3c\xd8", .Utf16 { swapped: false })
+    push_text(mut out, b"\xd8\x3c\xdf\x08\xdf", .Utf16 { swapped: false })
     push_text(mut out, b"A\xc4\xe3\xc4B\xff\xffC", .Gb2312)
-    assert out == "日A\u{fffd}\u{feff}A\u{fffd}🌈\u{fffd}A你\u{fffd}B\u{fffd}C"
+    push_text(mut out, b"D\x00", .Utf16 { swapped: true })
+    assert out == "日A\u{fffd}\u{feff}A\u{fffd}🌈\u{fffd}A你\u{fffd}B\u{fffd}CD"
 }

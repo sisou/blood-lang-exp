@@ -67,9 +67,11 @@ export class Scanner {
    *
    * The source can be a canvas of any kind, a video, an image, an ImageBitmap, a VideoFrame, ImageData or anything else
    * with `data`, `width` and `height`. Scan a WebGL canvas right after drawing to it, because browsers clear it once
-   * it's on the screen. Sources with more than 16.8 million pixels are scaled down to that, but not raw pixels.
+   * it's on the screen. Sources with more than 16.8 million pixels are scaled down to that, but not raw pixels. An
+   * image with `srcset` counts with its `naturalWidth`. To get all pixels of a "2x" one, scan
+   * `await createImageBitmap(image)`.
    *
-   * @param {CanvasImageSource | Pixels} source
+   * @param {Exclude<CanvasImageSource, SVGImageElement> | Pixels} source
    * @param {object} [options]
    * @param {boolean} [options.thorough] Takes more time to find more. That's good for a single picture. In a video, the
    *   next frame is another chance.
@@ -156,7 +158,7 @@ export class Scanner {
 /** The bytes of scanner.wasm. Node can't fetch files, so it reads them. */
 async function bytesOf(from) {
   if (from instanceof ArrayBuffer || ArrayBuffer.isView(from)) return from;
-  if (from.protocol === "file:") return process.getBuiltinModule("node:fs").readFileSync(from);
+  if (String(from).startsWith("file:")) return process.getBuiltinModule("node:fs").readFileSync(new URL(from));
   const response = await fetch(from);
   if (!response.ok) throw new Error(`${response.url}: ${response.status} ${response.statusText}`);
   return response.arrayBuffer();
@@ -172,7 +174,7 @@ function sizeOf(source) {
   // Also a video without a frame yet, and an image that is still loading.
   if (width === 0 || height === 0 || source.readyState < 2 || source.complete === false) return [0, 0];
   const { data } = source;
-  if (data && (data.BYTES_PER_ELEMENT !== 1 || data.length !== width * height * 4)) {
+  if (data && (data.BYTES_PER_ELEMENT !== 1 || data.length !== width * height * 4 || width % 1 || height % 1)) {
     throw new TypeError("The data needs four bytes for each of width × height pixels");
   }
   return [width, height];

@@ -3,9 +3,9 @@ namespace qr_scanner.detect
 test "mixes transparent pixels with the paper" {
     let g = Gray.empty()
     let rgba: Vec<u8> = [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 51, 255, 0, 0, 255]
-    g.load_rgba(rgba, 3, 2, .White)
+    load_rgba(mut g, rgba, 3, 2, .White)
     assert g.w == 3 && g.h == 2 && g.pixels == [0u8, 255, 255, 255, 204, 77]
-    g.load_rgba(rgba, 3, 2, .Black)
+    load_rgba(mut g, rgba, 3, 2, .Black)
     assert g.pixels == [0u8, 255, 0, 0, 0, 77]
 }
 
@@ -53,10 +53,10 @@ test "the limit between dark and light follows a shadow" {
 }
 
 test "splits rows of any length into dark and light runs" (seed: u64) {
-    let d = Dice { state: seed }
+    let d = std.rand.seeded(seed)
     for n in 1..100u64 {
         let row: Vec<u8> = []
-        for _ in 0..n { row.push((roll(mut d, 2) * 200).to_u8()) }
+        for _ in 0..n { row.push((d.below(2) * 200).to_u8()) }
         let limits: Vec<u8> = Vec.filled((n + 31) / 32 * 32, 100)
         let (dark, light): (Vec<Run>, Vec<Run>) = ([], [])
         find_runs(row, limits, mut dark, mut light)
@@ -99,10 +99,10 @@ test "joins the runs of a region, also where it's two at first" {
 }
 
 test "undoes blur that mixes modules with their neighbours" {
-    let d = Dice { state: 5 }
+    let d = std.rand.seeded(5)
     let size: u64 = 25
     let m = qr_scanner.code.Modules.new(size)
-    for i in 0..size * size { m.set(i % size, i / size, roll(mut d, 2) == 1) }
+    for i in 0..size * size { m.set(i % size, i / size, d.below(2) == 1) }
     let shades: Vec<f64> = []
     for y in 0..size {
         for x in 0..size {

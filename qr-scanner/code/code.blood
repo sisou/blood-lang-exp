@@ -89,30 +89,31 @@ priv fn is_masked(mask: u64, x: u64, y: u64) -> bool {
 priv fn raw_codewords(m: Modules, version: u64, mask: u64) -> Vec<u8> {
     let size = m.size()
     let fixed = reserved(version)
-    let out: Vec<u8> = Vec.filled(codewords(version), 0)
-    let at: u64 = 0
-    let right = size - 1
-    while right >= 1 {
-        if right == 6 { right = 5 }
-        let upwards = (right + 1) & 2 == 0
+    let out = Vec.with_capacity<u8>(size * size / 8)
+    let byte: u8 = 0
+    let bits: u64 = 0
+    for pair in 0..size / 2 {
+        let right = size - 1 - pair * 2
+        // The timing pattern has a column of its own.
+        if right <= 6 { right -= 1 }
         for step in 0..size {
-            let y = if upwards { size - 1 - step } else { step }
+            let y = if pair % 2 == 0 { size - 1 - step } else { step }
             for x in [right, right - 1] {
-                if fixed[y * size + x] != 0 || at / 8 >= out.len() { continue }
-                if m.is_dark(x, y) != is_masked(mask, x, y) { out[at / 8] |= 0x80u8 >> (at % 8).to_u8() }
-                at += 1
+                if fixed[y * size + x] != 0 { continue }
+                byte = (byte << 1) | (if m.is_dark(x, y) != is_masked(mask, x, y) { 1 } else { 0 })
+                bits += 1
+                // Up to seven modules are left over at the end.
+                if bits % 8 == 0 { out.push(byte) }
             }
         }
-        if right < 2 { break }
-        right -= 2
     }
     out
 }
 
 /// Sorts the codewords into their blocks, corrects each and joins their data. Also returns the number of errors.
 priv fn repaired(raw: [u8], version: u64, level: Level) -> (Vec<u8>, u64) fails { Error } {
-    let b = blocks_of(version, level)
-    let limit = correctable(version, level)
+    let b = blocks_of(version, level, raw.len())
+    let limit = correctable(version, level, b.check)
     let out: Vec<u8> = Vec.with_capacity(raw.len())
     let corrected: u64 = 0
     for i in 0..b.count {

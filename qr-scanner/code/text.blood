@@ -8,7 +8,7 @@ priv enum Charset {
     Unsaid
     Ascii
     Utf8
-    Utf16
+    Utf16 { swapped: bool }
     ShiftJis
     Gb2312
     /// One byte for each character, with this row of `HIGH_HALVES`.
@@ -19,8 +19,8 @@ priv enum Charset {
 @derive(Copy)
 priv struct Piece { from: u64, to: u64, charset: Charset }
 
-/// The character set that a symbol names with one of these numbers. Big5 and Korean aren't known here: then it's guessed,
-/// like without a number.
+/// The character set that a symbol names with one of these numbers. If it isn't known here, it's guessed, like without
+/// a number.
 priv fn charset_of(number: u64) -> Charset {
     match number {
         0 | 2 => .Single(CP437),
@@ -30,11 +30,13 @@ priv fn charset_of(number: u64) -> Charset {
         22 => .Single(WINDOWS_1251),
         23 => .Single(WINDOWS_1252),
         24 => .Single(WINDOWS_1256),
-        25 => .Utf16,
+        25 => .Utf16 { swapped: false },
+        33 => .Utf16 { swapped: true },
         26 => .Utf8,
-        27 | 170 => .Ascii,
-        // GB 18030, whose common characters are those of GB 2312.
-        29 => .Gb2312,
+        // Of Big5 (28) and Korean (30), only these characters are known here.
+        27 | 28 | 30 | 170 => .Ascii,
+        // GB 2312, GBK and GB 18030, which share their common characters.
+        29 | 31 | 32 => .Gb2312,
         // ISO/IEC 8859, whose part 12 was never made.
         n if n >= 3 && n <= 18 && n != 14 => .Single(LATIN_1 + n - 3),
         _ => .Unsaid,
@@ -42,12 +44,14 @@ priv fn charset_of(number: u64) -> Charset {
 }
 
 /// The text of all pieces together.
-priv fn text_of(bytes: [u8], pieces: [Piece]) -> str {
+priv fn text_of(bytes: [u8], pieces: [Piece], is_part: bool) -> str {
     let unsaid: Vec<u8> = []
     for p in pieces {
         if p.charset == .Unsaid { unsaid.push_bytes(bytes[p.from..p.to]) }
     }
-    let guess = guess_charset(unsaid)
+    let guess: Charset = if is_part && is_cut_utf8(unsaid) { .Utf8 } else { guess_charset(unsaid) }
+    // Next to kanji, bytes are what has no place among them, such as katakana of half the width.
+    if guess != .Utf8 && pieces.any({ p => p.charset == .ShiftJis }) { guess = .ShiftJis }
     let out = ""
     let at: u64 = 0
     while at < pieces.len() {
@@ -71,6 +75,14 @@ priv fn guess_charset(bytes: [u8]) -> Charset {
     if looks_japanese(bytes) { .ShiftJis } else { .Single(WINDOWS_1252) }
 }
 
+/// Whether bytes are UTF-8, apart from a character that is cut at either end. The parts of a message can be like that.
+priv fn is_cut_utf8(bytes: [u8]) -> bool {
+    let from: u64 = 0
+    while from < bytes.len() && from < 3 && bytes[from] & 0xc0 == 0x80 { from += 1 }
+    let whole = bytes[from..std.num.max(from, std.bytes.utf8_rewind_incomplete(bytes, bytes.len()))]
+    whole.is_valid_utf8() && whole.any({ b => b >= 0x80 })
+}
+
 /// Whether bytes are Shift JIS and hardly anything else: three or more Japanese characters in a row, or one that would
 /// need unprintable characters in Latin-1.
 priv fn looks_japanese(bytes: [u8]) -> bool {
@@ -85,12 +97,15 @@ priv fn looks_japanese(bytes: [u8]) -> bool {
             at += 1
             continue
         }
-        if b < 0xa0 { unprintable = true }
         if b >= 0xa1 && b <= 0xdf {
             at += 1
         } else {
             if at + 1 >= bytes.len() || kanji_at(b, bytes[at + 1]) == 0 { return false }
+            let next = bytes[at + 1]
             at += 2
+            // In Windows-1252, this is an apostrophe or a letter such as œ or é before another letter, as in l’œuvre.
+            if (b == 0x92 || b >= 0x99) && (std.text.is_ascii_alpha(next) || next == 0x9c || next >= 0xc0) { continue }
+            if b < 0xa0 { unprintable = true }
         }
         run += 1
         longest = std.num.max(longest, run)
@@ -100,11 +115,10 @@ priv fn looks_japanese(bytes: [u8]) -> bool {
 
 /// The character for two bytes of Shift JIS, or 0.
 priv fn kanji_at(lead: u8, trail: u8) -> u32 {
-    if !(lead >= 0x81 && lead <= 0x9f) && !(lead >= 0xe0 && lead <= 0xeb) { return 0 }
+    if !(lead >= 0x81 && lead <= 0x9f) && !(lead >= 0xe0 && lead <= 0xfc) { return 0 }
     if trail < 0x40 || trail > 0xfc { return 0 }
     let row = lead.to_u64() - (if lead < 0xa0 { 0x81 } else { 0xc1 })
-    let index = row * 0xc0 + trail.to_u64() - 0x40
-    if index < KANJI.len() { KANJI[index].to_u32() } else { 0 }
+    KANJI[row * 0xc0 + trail.to_u64() - 0x40].to_u32()
 }
 
 /// The character for two bytes of GB 2312, or 0.
@@ -129,7 +143,7 @@ priv fn push_text(mut out: str, bytes: [u8], charset: Charset) {
                 out.push_scalar(if b < 0x80 { b.to_u32() } else { HIGH_HALVES[row][b.to_u64() - 0x80].to_u32() })
             }
         }
-        .Utf16 => push_utf16(mut out, bytes),
+        .Utf16 { swapped } => push_utf16(mut out, bytes, swapped),
         .ShiftJis => push_pairs(mut out, bytes, true),
         .Gb2312 => push_pairs(mut out, bytes, false),
     }
@@ -161,14 +175,14 @@ priv fn push_pairs(mut out: str, bytes: [u8], japanese: bool) {
     }
 }
 
-/// UTF-16 with the high byte first, unless a byte order mark says otherwise.
-priv fn push_utf16(mut out: str, bytes: [u8]) {
-    let swapped = bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe
+/// UTF-16 with the high byte first, unless it's `swapped` or a byte order mark says that it is.
+priv fn push_utf16(mut out: str, bytes: [u8], swapped: bool) {
+    let low_first = swapped || bytes.starts_with(b"\xff\xfe")
     let high: u32 = 0
     for i in 0..bytes.len() / 2 {
         let a = bytes[i * 2].to_u32()
         let b = bytes[i * 2 + 1].to_u32()
-        let unit = if swapped { (b << 8) | a } else { (a << 8) | b }
+        let unit = if low_first { (b << 8) | a } else { (a << 8) | b }
         if high != 0 {
             let first = high
             high = 0
