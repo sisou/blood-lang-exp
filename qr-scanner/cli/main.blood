@@ -1,33 +1,92 @@
 /// The command line program.
 namespace qr_scanner.cli
 
+/// Find and read QR codes in pictures and videos.
+@derive(cli.Command)
+@cli.Command(name: "qr-scanner", version: "0.1.0", after_help: """
+PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, TIFF and YUV4MPEG2 (.y4m) are built in. For everything else, such as
+MP4, WebM or HEIC, ffmpeg has to be installed. It hands over at most 60 frames per second. What is in a file
+decides, not its name.
+
+Standard input can be a picture or YUV4MPEG2. The latter is read while it comes in, so that this finds the
+codes that a camera sees, as soon as it sees them:
+
+  ffmpeg -f v4l2 -i /dev/video0 -pix_fmt gray -f yuv4mpegpipe - | qr-scanner -
+
+Exit status: 0 if there is a code, 1 if there is none, 2 if a file can't be read or the command line can't be
+understood.
+""")
+priv struct Args {
+    @cli.Command(help: "Print a line of JSON for each code, with its place and, in a video, its time")
+    json: bool
+    @cli.Command(help: "Stop at the first code of each file")
+    first: bool
+    @cli.Command(help: "Print a code for each frame of a video that shows it, and not only for the first one")
+    all: bool
+    @cli.Command(value_name: "N", default: "1", help: "Look only at every Nth frame of a video")
+    step: u64
+    @cli.Command(positional: true, help: "A picture or a video, or - for standard input")
+    file: cli.RawOperand
+    @cli.Command(positional: true, value_name: "FILE", help: "More files")
+    more: Vec<cli.RawOperand>
+}
+
+/// The program.
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let scanner = qr_scanner.detect.Scanner.new()
-        let gray = qr_scanner.detect.Gray.empty()
-        for path in std.os.args() {
-            try {
-                let picture = image.decode(std.sys.Fs.read(path)?, image.Caps.default())?
-                gray.load_rgba(picture.pixels, picture.w.to_u64(), picture.h.to_u64(), .White)
-                let started = std.perf.now_ns()
-                let all = scanner.scan(gray, .Thorough)
-                let micros = (std.perf.now_ns() - started) / 1000
-                for f in all {
-                    let line = std.bytes.Bytes.new()
-                    line.push_str("{\"file\":")
-                    std.json.push_str(mut line, path)
-                    line.push_byte(',')
-                    qr_scanner.report.push_fields(mut line, f)
-                    line.push_str("}\n")
-                    std.sys.Stdio.write_out(line)?
-                }
-                std.sys.Stdio.eprintln("$path: ${all.len()} in $micros us")
-            } catch {
-                std.sys.IoError { path: at, kind } => std.sys.Stdio.eprintln("$at: ${kind.message()}"),
-                image.Error.Malformed | image.Error.Unsupported => std.sys.Stdio.eprintln("$path: not a picture"),
-                image.Error.PixelLimit { .. } => std.sys.Stdio.eprintln("$path: too large"),
-            }
-        }
-        0
+    provide { std.sys.Host } { start() }
+}
+
+/// Reads the arguments and does what they say. Returns the exit status.
+priv fn start() -> u8 needs { std.sys.Env, System } {
+    let args = cli.try_parse_env_as<Args>("", "") catch { usage => { return cli.report(usage) } }
+    if args.step == 0 {
+        complain("--step has to be 1 or more")
+        return 2
     }
+    scan_all(args)
+}
+
+/// What the program needs from the system for files.
+priv bundle System = { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+
+/// Why a file can't be read, as text for the user.
+priv struct Unreadable { reason: str }
+
+/// What was asked for, and what is used again from file to file.
+priv struct Job {
+    args: Args
+    has_found: bool = false
+    scanner: qr_scanner.detect.Scanner
+    picture: qr_scanner.detect.Gray
+}
+
+/// Looks for codes in all files. Returns the exit status.
+priv fn scan_all(args: Args) -> u8 needs { System } {
+    let job = Job {
+        args: args.clone(), scanner: qr_scanner.detect.Scanner.new(), picture: qr_scanner.detect.Gray.empty()
+    }
+    let files: Vec<cli.RawOperand> = [args.file.clone()]
+    files.append_cloned(args.more)
+    let is_all_read = true
+    for file in files {
+        try { scan_file(mut job, file)? } catch {
+            Unreadable { reason } => {
+                let name = if file.is_stdin() { "standard input" } else { name_of(file) }
+                complain("$name: $reason")
+                is_all_read = false
+            },
+            std.sys.IoError { kind, .. } => {
+                // Whoever reads the output has enough, like `head`.
+                if kind is .BrokenPipe { break }
+                complain("can't write: ${kind.message()}")
+                return 2
+            },
+        }
+    }
+    if !is_all_read { 2 } else if job.has_found { 0 } else { 1 }
+}
+
+/// Says on standard error what went wrong.
+priv fn complain(what: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(std.text.escape_term_hazards("qr-scanner: $what"))
 }

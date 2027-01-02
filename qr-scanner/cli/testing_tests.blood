@@ -1,0 +1,47 @@
+/// Helpers for the tests in this folder.
+namespace qr_scanner.cli
+
+/// An empty machine without ffmpeg.
+priv bundle Sandbox = { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Process.Test }
+
+/// What a run of the program left behind.
+priv struct Ran { status: u8, out: str, err: str }
+
+/// Runs the program with these arguments, which have blanks between them.
+priv fn run(args: str) -> Ran
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio.CaptureControl, System }
+    fails { std.Malformed }
+{
+    std.sys.Env.Test.clear_args()
+    for arg in args.split(" ") { std.sys.Env.Test.push_arg(arg) }
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let status = start()
+    Ran { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+}
+
+/// The bytes of a file that `oracle/media.py` made.
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    provide { std.sys.SystemFs } { std.sys.Fs.read("fixtures/$name")? }
+}
+
+/// Copies such files into the sandbox.
+priv fn put(names: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in names { std.sys.Fs.write(name, fixture(name)?)? }
+}
+
+/// A video with two frames per second, which are pictures that `oracle/media.py` made.
+priv fn video_of(names: [str]) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let out = std.bytes.of_str("YUV4MPEG2 W116 H116 F2:1 Cmono\n")
+    for name in names {
+        let picture = image.decode(fixture("$name.png")?, CAPS)?
+        out.push_bytes(b"FRAME\n")
+        for i in 0..116 * 116u64 { out.push(picture.pixels[i * 4]) }
+    }
+    out
+}
+
+/// The start of each line of JSON, which tells where a code was and what it says.
+priv fn outline(json: str) -> str {
+    std.text.join([line.split(",\"bytes\"")[0].clone() for line in json.trim().split("\n")], "\n")
+}

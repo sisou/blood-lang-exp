@@ -1,0 +1,60 @@
+namespace qr_scanner.cli
+
+/// Runs a shell script in place of ffmpeg. Returns what it writes, or why it has failed.
+priv fn read_all(script: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move child)
+    let (words, bytes) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    try {
+        while read_on(mut child, mut words, mut bytes)? > 0 { assert words.len() <= MAX_WORDS }
+        std.text.from_utf8_lossy(bytes)
+    } catch { Unreadable { reason } => reason }
+}
+
+test "what ffmpeg writes counts if it ends well" {
+    provide { std.sys.SystemProcess } {
+        assert read_all("printf one; sleep 0.1; printf two; echo 'a warning' >&2")? == "onetwo"
+        assert read_all("exit 0")? == ""
+    }
+}
+
+test "ffmpeg can say as much as it likes" {
+    provide { std.sys.SystemProcess } {
+        // This is more than a pipe holds, so that it would hang if nobody read it.
+        let talk = "yes 'a line of fifty bytes, which is of no use to anybody' | head -n 4000 >&2"
+        assert read_all("printf one; $talk; printf two")? == "onetwo"
+        assert read_all("$talk; echo 'the end' >&2; exit 1")? == "ffmpeg: the end"
+    }
+}
+
+test "the reason comes from ffmpeg if it fails" {
+    provide { std.sys.SystemProcess } {
+        assert read_all("printf one; echo '[in#0 @ 0x5] no such thing' >&2; echo 'Giving up' >&2; exit 183")?
+            == "ffmpeg: no such thing"
+        assert read_all("exit 1")? == "ffmpeg: no reason given"
+        assert read_all("kill -9 $$$$")? == "ffmpeg: no reason given"
+    }
+}
+
+test "the line that says why ffmpeg failed" {
+    for (words, reason) in [
+        ("[mov @ 0x1] moov atom not found\n[in#0 @ 0x2] Error opening input: Bad data\nError opening input files\n",
+            "Error opening input: Bad data")
+        ("a.mkv: Invalid data\n\n", "a.mkv: Invalid data"), ("[oops\n", "[oops"), ("", "no reason given")
+        ("\n \n", "no reason given")
+    ] {
+        assert reason_of(words) == reason
+    }
+}
+
+test "ffmpeg can't take a name for an option or an address" {
+    for name in ["-i.mp4", "http://example.com/a.mp4", "a%03d.png"] {
+        let args = ffmpeg(name).args
+        assert args.contains("file:$name") && !args.contains(name)
+    }
+}

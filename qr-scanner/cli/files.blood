@@ -1,0 +1,154 @@
+namespace qr_scanner.cli
+
+/// How much of a file is read to see what it is.
+priv const START: u64 = 1 << 16
+
+/// The largest picture that is read, as it is in the file.
+priv const MAX_FILE: u64 = 1 << 29
+
+/// The largest picture that is decoded, and how many parts its file can have, such as the frames of a GIF.
+priv const CAPS: image.Caps = image.Caps { max_pixels: qr_scanner.video.MAX_PIXELS, max_chunks: 1 << 20 }
+
+/// Looks for codes in a file and prints them.
+priv fn scan_file(mut job: Job, file: cli.RawOperand) needs { System } fails { Unreadable, std.sys.IoError } {
+    let name = name_of(file)
+    if file.is_stdin() {
+        let is_known = scan_bytes(mut job, name, true) { mut into =>
+            std.sys.Stdio.read_in(mut into) catch { e => fail unreadable(e) }
+        }?
+        if !is_known { fail Unreadable { reason: "neither a picture that can be read here nor YUV4MPEG2" } }
+        return
+    }
+    let fd = std.sys.Fs.open_os(file.path, .Read) catch { e => fail unreadable(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let is_known = scan_bytes(mut job, name, is_targa(fd)) { mut into =>
+        std.sys.Fs.read_some(fd, mut into) catch { e => fail unreadable(e) }
+    }?
+    if is_known { return }
+    let stat = std.sys.Fs.stat_fd(fd) catch { e => fail unreadable(e) }
+    if !(stat.kind is .File) { fail Unreadable { reason: "not a picture or YUV4MPEG2, and ffmpeg needs a real file" } }
+    scan_with_ffmpeg(mut job, name, file.path)?
+}
+
+priv fn unreadable(e: std.sys.IoError) -> Unreadable { Unreadable { reason: e.kind.message() } }
+
+/// Whether a file ends like a TGA picture. There is no telling from its start.
+priv fn is_targa(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let mark = b"TRUEVISION-XFILE.\0"
+    let size = std.sys.Fs.size(fd) ?? 0
+    let end = std.bytes.Bytes.new()
+    if size < mark.len() { return false }
+    (std.sys.Fs.read_at(fd, size - mark.len(), mark.len(), mut end) ?? 0) > 0 && end.view_of().eq(mark)
+}
+
+/// Looks for codes in a picture or a stream, which `read` hands out piece by piece. Returns false if it's neither.
+/// `is_picture` says that it's a picture even if its start doesn't look like one.
+priv fn scan_bytes(
+    mut job: Job, name: str, is_picture: bool, read: (mut std.bytes.Bytes) -> u64 fails E
+) -> bool needs { std.sys.Stdio } fails { Unreadable, std.sys.IoError, E } {
+    let bytes = std.bytes.Bytes.with_capacity(START)
+    // A stream can come in slowly, so this doesn't wait for more than it needs.
+    while bytes.len() < qr_scanner.video.SIGNATURE.len() && read(mut bytes)? > 0 {}
+    if bytes.is_empty() { fail Unreadable { reason: "it's empty" } }
+    if bytes.view_of().starts_with(qr_scanner.video.SIGNATURE) {
+        scan_stream(mut job, name, move bytes, read)?
+        return true
+    }
+    while bytes.len() < START && read(mut bytes)? > 0 {}
+    if !is_picture && (try image.inspect(bytes, CAPS)) is .Err(.Unsupported) { return false }
+    while read(mut bytes)? > 0 {
+        if bytes.len() > MAX_FILE { fail Unreadable { reason: "too large for a picture" } }
+    }
+    scan_picture(mut job, name, bytes)?
+}
+
+/// Looks for codes in YUV4MPEG2, as it comes in. `bytes` is its start.
+priv fn scan_stream(
+    mut job: Job, name: str, move bytes: std.bytes.Bytes, read: (mut std.bytes.Bytes) -> u64 fails E
+) needs { std.sys.Stdio } fails { Unreadable, std.sys.IoError, E } {
+    let reader = qr_scanner.video.Reader.new()
+    let watch = qr_scanner.video.Watch.new(job.args.all)
+    while true {
+        let at: u64 = 0
+        while reader.next(bytes, mut at) catch { why => fail broken_stream(why) } {
+            let frame = reader.count - 1
+            if frame % job.args.step != 0 { continue }
+            let found = watch.note(job.scanner.scan(reader.picture, watch.effort()))
+            if !tell(mut job, name, .Some(Moment { frame, seconds: reader.seconds() }), found)? { return }
+        }
+        bytes.clear()
+        if read(mut bytes)? == 0 { break }
+    }
+    reader.finish() catch { why => fail broken_stream(why) }
+}
+
+priv fn broken_stream(why: qr_scanner.video.Error) -> Unreadable {
+    Unreadable {
+        reason: match why {
+            .Malformed => "not YUV4MPEG2 of a kind that can be read here",
+            .TooLarge => "its frames are too large",
+            .Truncated => "it ends in the middle of a frame",
+        }
+    }
+}
+
+/// Looks for codes in a picture or in an animated GIF. Returns false if it can't be decoded.
+priv fn scan_picture(mut job: Job, name: str, bytes: [u8]) -> bool
+    needs { std.sys.Stdio } fails { Unreadable, std.sys.IoError }
+{
+    if is_animated(bytes) {
+        scan_gif(mut job, name, bytes)?
+        return true
+    }
+    let picture = image.decode(bytes, CAPS) catch {
+        image.Error.PixelLimit { w, h } => fail Unreadable { reason: "$w x $h pixels are too many" },
+        image.Error.Malformed | image.Error.Unsupported => { return false },
+    }
+    let found = look(mut job, picture, .Thorough)
+    let _ = tell(mut job, name, .None, found)?
+    true
+}
+
+/// Everything in a picture. If parts of it are transparent, it's drawn on white, and on black if that shows nothing.
+priv fn look(
+    mut job: Job, picture: view image.Image, effort: qr_scanner.detect.Effort
+) -> Vec<qr_scanner.detect.Found> {
+    let (w, h) = (picture.w.to_u64(), picture.h.to_u64())
+    job.picture.load_rgba(picture.pixels, w, h, .White)
+    let found = job.scanner.scan(job.picture, effort)
+    if !found.is_empty() || !is_transparent(picture.pixels) { return found }
+    job.picture.load_rgba(picture.pixels, w, h, .Black)
+    job.scanner.scan(job.picture, effort)
+}
+
+priv fn is_transparent(rgba: [u8]) -> bool {
+    for i in 0..rgba.len() / 4 {
+        if rgba[i * 4 + 3] != 255 { return true }
+    }
+    false
+}
+
+/// Whether this is a GIF with more than one frame.
+priv fn is_animated(bytes: [u8]) -> bool {
+    try {
+        let gif = image.gif_open(bytes, CAPS)?
+        let _ = image.gif_next(bytes, mut gif)?
+        image.gif_next(bytes, mut gif)? is .Some(_)
+    } catch { image.Error.PixelLimit { .. } | image.Error.Malformed | image.Error.Unsupported => false }
+}
+
+priv fn scan_gif(mut job: Job, name: str, bytes: [u8]) needs { std.sys.Stdio } fails { Unreadable, std.sys.IoError } {
+    let broken = Unreadable { reason: "it's broken after the first frames" }
+    let gif = image.gif_open(bytes, CAPS) catch { _ => fail broken }
+    let watch = qr_scanner.video.Watch.new(job.args.all)
+    let (number, millis) = (0u64, 0u64)
+    while (image.gif_next(bytes, mut gif) catch { _ => fail broken }) is .Some(frame) {
+        if number % job.args.step == 0 {
+            let found = watch.note(look(mut job, gif.frame(), watch.effort()))
+            let moment = Moment { frame: number, seconds: millis.to_f64() / 1000.0 }
+            if !tell(mut job, name, .Some(moment), found)? { return }
+        }
+        number += 1
+        millis += frame.delay_ms.to_u64()
+    }
+}

@@ -1,0 +1,257 @@
+namespace qr_scanner.cli
+
+test "wrong arguments are explained on standard error" {
+    provide { Sandbox } {
+        for (args, complaint) in [
+            ("--json", "<FILE>"), ("--frob a.png", "unexpected argument '--frob'"), ("--step x a.png", "--step")
+            ("--step -1 a.png", "-1"), ("--step 0 a.png", "--step has to be 1 or more")
+        ] {
+            let ran = run(args)?
+            assert ran.status == 2 && ran.out == "" && ran.err.contains(complaint)
+        }
+    }
+}
+
+test "help and version go to standard output" {
+    provide { Sandbox } {
+        for args in ["--help", "-h"] {
+            let ran = run(args)?
+            assert ran.status == 0 && ran.err == ""
+            for part in ["Usage: qr-scanner [OPTIONS] <FILE> [FILE]...", "--json", "--first", "--all", "--step <N>"
+                "Exit status: 0"] {
+                assert ran.out.contains(part)
+            }
+        }
+        assert run("--version")?.out == "0.1.0\n"
+    }
+}
+
+test "the text of a code is on a line" {
+    provide { Sandbox } {
+        put(["hello.png", "still.gif", "blank.png"])?
+        let ran = run("hello.png")?
+        assert ran.status == 0 && ran.out == "hello\n" && ran.err == ""
+        // With the name of the file only if there are several.
+        ran = run("hello.png blank.png still.gif hello.png")?
+        assert ran.status == 0 && ran.out == "hello.png: hello\nstill.gif: one\nhello.png: hello\n" && ran.err == ""
+        ran = run("blank.png")?
+        assert ran.status == 1 && ran.out == "" && ran.err == ""
+    }
+}
+
+test "a code as JSON" {
+    provide { Sandbox } {
+        put(["hello.png"])?
+        let out = run("--json hello.png")?.out.trim_end()
+        assert out.starts_with(r#"{"file":"hello.png","text":"hello","bytes":"aGVsbG8=","version":1,"level":"H""#)
+        assert out.ends_with(r#","mask":3,"corrected":0,"corners":[[16,16],[100,16],[100,100],[16,100]]}"#)
+    }
+}
+
+test "a bad file doesn't stop the others" {
+    provide { Sandbox } {
+        put(["hello.png"])?
+        std.sys.Fs.make_dir_all("folder")?
+        std.sys.Fs.write("empty", [])?
+        std.sys.Fs.write("notes.txt", std.bytes.of_str("hello"))?
+        // Without a whole header it can be anything.
+        std.sys.Fs.write("half.png", fixture("hello.png")?[..20].to_vec())?
+        let ran = run("gone folder empty notes.txt half.png hello.png")?
+        assert ran.status == 2 && ran.out == "hello.png: hello\n"
+        assert ran.err == """
+            qr-scanner: gone: No such file or directory
+            qr-scanner: folder: Is a directory
+            qr-scanner: empty: it's empty
+            qr-scanner: notes.txt: can't start ffmpeg: Permission denied
+            qr-scanner: half.png: can't start ffmpeg: Permission denied
+
+            """
+        assert run("gone")?.status == 2
+    }
+}
+
+test "names don't have to be text" {
+    provide { Sandbox } {
+        std.sys.Fs.write_os(std.path.OsPath.from_bytes(b"\xff.png"), fixture("hello.png")?)?
+        std.sys.Fs.write_os(std.path.OsPath.from_bytes(b"\xff.mp4"), [1, 2, 3])?
+        let (json, file) = (std.bytes.Bytes.from_vec(b"--json"), std.bytes.Bytes.from_vec(b"\xff.png"))
+        assert scan_all(cli.parse_bytes<Args>([json, file])?) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with(r#"{"file":"\\xff.png","text":"hello""#)
+        assert scan_all(cli.parse_bytes<Args>([std.bytes.Bytes.from_vec(b"\xff.mp4")])?) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?
+            == "qr-scanner: \\xff.mp4: this needs ffmpeg, which can only get names in UTF-8\n"
+    }
+}
+
+test "what isn't drawn can be light or dark" {
+    provide { Sandbox } {
+        put(["dark.png", "light.png"])?
+        assert run("dark.png light.png")?.out == "dark.png: hello\nlight.png: hello\n"
+    }
+}
+
+test "a picture is known by what is in it" {
+    provide { Sandbox } {
+        // TGA says what it is only at its end. Here that is after the part that is always read.
+        let picture = image.decode(fixture("hello.png")?, CAPS)?
+        let targa: Vec<u8> = [0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 44, 1, 44, 1, 8, 32]
+        for y in 0..300u64 {
+            for x in 0..300u64 { targa.push(if x < 116 && y < 116 { picture.pixels[(y * 116 + x) * 4] } else { 255 }) }
+        }
+        targa.push_bytes(b"\0\0\0\0\0\0\0\0TRUEVISION-XFILE.\0")
+        assert targa.len() > START
+        std.sys.Fs.write("a.mp4", targa)?
+        std.sys.Fs.write("b.txt", image.jpeg_encode(picture, 80)?)?
+        std.sys.Fs.write("c", image.bmp_encode(picture)?)?
+        std.sys.Fs.write("d.png", video_of(["hello"])?)?
+        assert run("a.mp4 b.txt c d.png")?.out == "a.mp4: hello\nb.txt: hello\nc: hello\nd.png: hello\n"
+    }
+}
+
+test "pictures that are too large are refused" {
+    provide { Sandbox } {
+        let bitmap = image.bmp_encode(image.decode(fixture("blank.png")?, CAPS)?)?
+        for at in [18u64, 22] {
+            bitmap[at + 1] = 0x28
+            bitmap[at + 2] = 0
+        }
+        std.sys.Fs.write("large.bmp", bitmap)?
+        let ran = run("large.bmp")?
+        assert ran.status == 2 && ran.err == "qr-scanner: large.bmp: 10356 x 10356 pixels are too many\n"
+    }
+}
+
+test "an animated GIF is a video" {
+    provide { Sandbox } {
+        put(["slides.gif"])?
+        for (options, lines) in [
+            ("--json", """
+                {"file":"slides.gif","time":0.1,"frame":1,"text":"one"
+                {"file":"slides.gif","time":0.35,"frame":2,"text":"two"
+                """)
+            ("--json --all --step 3", """
+                {"file":"slides.gif","time":0.4,"frame":3,"text":"one"
+                {"file":"slides.gif","time":0.4,"frame":3,"text":"two"
+                """)
+        ] {
+            let ran = run("$options slides.gif")?
+            assert ran.status == 0 && ran.err == "" && outline(ran.out) == lines
+        }
+        assert run("--first slides.gif")?.out == "one\n"
+        // What comes before the broken part counts.
+        let whole = fixture("slides.gif")?
+        std.sys.Fs.write("broken.gif", whole[..whole.len() - 200].to_vec())?
+        let ran = run("broken.gif")?
+        assert ran.status == 2 && ran.out == "one\ntwo\n"
+        assert ran.err == "qr-scanner: broken.gif: it's broken after the first frames\n"
+    }
+}
+
+test "a code in a video comes with its time" {
+    provide { Sandbox } {
+        std.sys.Fs.write("a.y4m", video_of(["blank", "blank", "hello", "hello", "escape", "hello"])?)?
+        let hello = r#"{"file":"a.y4m","time":1,"frame":2,"text":"hello""#
+        let escape = r#"{"file":"a.y4m","time":2,"frame":4,"text":"a\u001b[1mb\tc\nd""#
+        for (options, lines) in [
+            ("--json", "$hello\n$escape"), ("--json --first", "$hello"), ("--json --step 4", "$escape")
+            ("--json --all", """
+                $hello
+                {"file":"a.y4m","time":1.5,"frame":3,"text":"hello"
+                $escape
+                {"file":"a.y4m","time":2.5,"frame":5,"text":"hello"
+                """)
+        ] {
+            let ran = run("$options a.y4m")?
+            assert ran.status == 0 && ran.err == "" && outline(ran.out) == lines
+        }
+        // Each file starts from nothing.
+        assert run("--first a.y4m a.y4m")?.out == "a.y4m: hello\na.y4m: hello\n"
+        assert run("--step 99 a.y4m")?.status == 1
+    }
+}
+
+test "a broken video is read as far as possible" {
+    provide { Sandbox } {
+        let whole = video_of(["hello", "blank"])?
+        for (bytes, out, trouble) in [
+            (whole[..whole.len() - 1].to_vec(), "hello\n", "it ends in the middle of a frame")
+            (whole[..20].to_vec(), "", "it ends in the middle of a frame")
+            (std.bytes.of_str("YUV4MPEG2 W0 H0\n"), "", "not YUV4MPEG2 of a kind that can be read here")
+            (std.bytes.of_str("YUV4MPEG2 W4000000000 H4000000000\nFRAME\n"), "", "its frames are too large")
+        ] {
+            std.sys.Fs.write("a.y4m", bytes)?
+            let ran = run("a.y4m")?
+            assert ran.status == 2 && ran.out == out && ran.err == "qr-scanner: a.y4m: $trouble\n"
+        }
+    }
+}
+
+test "standard input can be a picture or a video" {
+    provide { Sandbox } {
+        for (input, out) in [
+            (fixture("hello.png")?, "hello\n"), (fixture("slides.gif")?, "one\ntwo\n")
+            (video_of(["blank", "hello"])?, "hello\n")
+        ] {
+            std.sys.Stdio.Capture.feed(input)
+            let ran = run("-")?
+            assert ran.status == 0 && ran.out == out && ran.err == ""
+        }
+        for (input, trouble) in [
+            ("", "it's empty"), ("hello", "neither a picture that can be read here nor YUV4MPEG2")
+        ] {
+            std.sys.Stdio.Capture.feed_text(input)
+            let ran = run("-")?
+            assert ran.status == 2 && ran.err == "qr-scanner: standard input: $trouble\n"
+        }
+        put(["hello.png"])?
+        std.sys.Stdio.Capture.feed(fixture("still.gif")?)
+        assert run("hello.png -")?.out == "hello.png: hello\n-: one\n"
+        // After two dashes it's a file that has this name.
+        std.sys.Fs.write("-", fixture("hello.png")?)?
+        assert run("-- -")?.out == "hello\n"
+    }
+}
+
+/// Writes before each output how many bytes of the input nobody has read yet.
+priv layer Witness: std.sys.Stdio needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(std.bytes.of_str("${std.sys.Stdio.Capture.stdin_left()} "))?
+        std.sys.Stdio.write_out(bytes)?
+    }
+    ..
+}
+
+test "a code is printed before the rest of the video has come" {
+    provide { Sandbox } {
+        let frame = video_of(["blank", "blank"])?.len() - video_of(["blank"])?.len()
+        std.sys.Stdio.Capture.feed(video_of(["hello", "blank", "escape", "blank", "blank"])?)
+        provide { Witness } { assert scan_all(cli.parse<Args>(["-"])?) == 0 }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let first = std.num.parse_u64(out.split(" ")[0])?
+        let second = std.num.parse_u64(out.split("\n")[1].split(" ")[0])?
+        assert first > 3 * frame && first <= 4 * frame && second > frame && second <= 2 * frame
+    }
+}
+
+test "a terminal gets no control characters" {
+    provide { Sandbox } {
+        put(["escape.png", "blank.png"])?
+        assert run("escape.png")?.out == "a\u{1b}[1mb\tc\nd\n"
+        std.sys.Stdio.Capture.set_tty(true)
+        assert run("escape.png")?.out == "a\\x1b[1mb\tc\nd\n"
+        assert run("escape.png blank.png")?.out == "escape.png: a\\x1b[1mb\tc\nd\n"
+        assert run("--json escape.png")?.out.contains(r#""a\u001b[1mb\tc\nd""#)
+        assert run("gone\u{1b}[1m")?.err == "qr-scanner: gone\\x1b[1m: No such file or directory\n"
+    }
+}
+
+test "nobody has to read all of the output" {
+    provide { std.sys.Stdio.BrokenPipe, std.sys.MemFs, std.sys.Process.Test } {
+        put(["hello.png"])?
+        assert scan_all(cli.parse<Args>(["hello.png", "gone"])?) == 0
+    }
+    provide { std.sys.Stdio.Full, std.sys.MemFs, std.sys.Process.Test } {
+        put(["hello.png"])?
+        assert scan_all(cli.parse<Args>(["hello.png"])?) == 2
+    }
+}

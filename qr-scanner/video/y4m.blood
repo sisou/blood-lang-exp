@@ -1,0 +1,175 @@
+/// Reading video.
+namespace qr_scanner.video
+
+/// How every YUV4MPEG2 stream starts.
+pub const SIGNATURE: str = "YUV4MPEG2 "
+
+/// Why a stream can't be read.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// It isn't YUV4MPEG2, or not of a kind that is known here.
+    Malformed
+    /// Its frames have more than `MAX_PIXELS`.
+    TooLarge
+    /// It ends in the middle of its header or of a frame.
+    Truncated
+}
+
+/// The largest frames, 8192 by 8192 pixels for example.
+pub const MAX_PIXELS: u64 = 1 << 26
+
+/// The longest line that describes a stream or a frame. Usually it has less than 100 bytes.
+priv const MAX_LINE: u64 = 4096
+
+/// Reads YUV4MPEG2, which ffmpeg and many other programs can write: a line about the video, and for each frame a line
+/// and then its samples, without compression. The brightness comes first in a frame. Colours are skipped.
+pub struct Reader {
+    /// The latest frame.
+    pub picture: qr_scanner.detect.Gray
+    /// How many frames there were up to now.
+    pub count: u64
+    /// Frames per second, as a fraction.
+    priv rate: (u64, u64)
+    /// Bits per sample. Up to 8 of them are in one byte, more in two with the lower one first.
+    priv depth: u64
+    /// The bytes after the brightness of each frame.
+    priv colours: u64
+    priv part: Part
+    /// The start of a line, or the lower byte of a sample, if the rest hasn't come yet.
+    priv rest: Vec<u8>
+}
+
+/// What comes next.
+@derive(Copy)
+priv enum Part { Header, FrameHeader, Brightness, Colours { left: u64 } }
+
+pub fn Reader.new() -> Reader {
+    Reader {
+        picture: qr_scanner.detect.Gray.empty(), count: 0, rate: (25, 1), depth: 8, colours: 0, part: .Header, rest: []
+    }
+}
+
+/// Takes the bytes from `at` on, until there is a new frame in `picture`. Returns false if there aren't enough bytes
+/// for that. Then it goes on with the next ones, wherever the stream was cut.
+pub fn Reader.next(mut r: Reader, bytes: [u8], mut at: u64) -> bool fails { Error } {
+    while at < bytes.len() {
+        match r.part {
+            .Header => {
+                if !take_line(mut r.rest, bytes, mut at)? { continue }
+                read_header(mut r, std.text.from_utf8_lossy(r.rest))?
+                r.part = .FrameHeader
+                r.rest.clear()
+            },
+            .FrameHeader => {
+                if !take_line(mut r.rest, bytes, mut at)? { continue }
+                if r.rest.len() < 5 || !r.rest[..5].eq(b"FRAME") { fail .Malformed }
+                r.part = .Brightness
+                r.rest.clear()
+                r.picture.pixels.clear()
+            },
+            .Brightness => {
+                take_samples(mut r, bytes, mut at)
+                if r.picture.pixels.len() == r.picture.w * r.picture.h {
+                    r.part = if r.colours > 0 { .Colours(r.colours) } else { .FrameHeader }
+                    r.count += 1
+                    return true
+                }
+            },
+            .Colours(left) => {
+                let n = std.num.min(left, bytes.len() - at)
+                at += n
+                r.part = if n < left { .Colours(left - n) } else { .FrameHeader }
+            },
+        }
+    }
+    false
+}
+
+/// Checks that the stream isn't cut off if it ends here.
+pub fn Reader.finish(r: Reader) fails { Error } {
+    if !(r.part is .FrameHeader) || !r.rest.is_empty() { fail .Truncated }
+}
+
+/// When the latest frame is shown, in seconds after the first one.
+pub fn Reader.seconds(r: Reader) -> f64 {
+    if r.count == 0 { return 0.0 }
+    (r.count - 1).to_f64() * r.rate.1.to_f64() / r.rate.0.to_f64()
+}
+
+/// Adds bytes to the line, and returns whether that was all of it. The end of the line is skipped.
+priv fn take_line(mut line: Vec<u8>, bytes: [u8], mut at: u64) -> bool fails { Error } {
+    let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+    if line.len() + (end - at) > MAX_LINE { fail .Malformed }
+    line.push_bytes(bytes[at..end])
+    at = end
+    if end == bytes.len() { return false }
+    at += 1
+    true
+}
+
+/// Adds samples to the picture, up to its end. All of them become 8 bits deep.
+priv fn take_samples(mut r: Reader, bytes: [u8], mut at: u64) {
+    let left = r.picture.w * r.picture.h - r.picture.pixels.len()
+    if r.depth == 8 {
+        let n = std.num.min(left, bytes.len() - at)
+        r.picture.pixels.push_bytes(bytes[at..at + n])
+        at += n
+        return
+    }
+    let shift = (r.depth - 8).to_u32()
+    while left > 0 && at < bytes.len() {
+        if r.rest.is_empty() {
+            r.rest.push(bytes[at])
+        } else {
+            let sample = bytes[at].to_u32() << 8 | r.rest[0].to_u32()
+            r.picture.pixels.push(std.num.min(sample >> shift, 255).to_u8())
+            r.rest.clear()
+            left -= 1
+        }
+        at += 1
+    }
+}
+
+/// Reads a line like `YUV4MPEG2 W640 H480 F30000:1001 Ip A1:1 C420jpeg`. Only the size has to be there.
+priv fn read_header(mut r: Reader, line: str) fails { Error } {
+    if !line.starts_with(SIGNATURE) { fail .Malformed }
+    let (w, h, layout) = (0u64, 0u64, "420")
+    for word in line.split(" ") {
+        if word.starts_with("W") { w = number(word[1..]) }
+        if word.starts_with("H") { h = number(word[1..]) }
+        if word.starts_with("C") { layout = word[1..].clone() }
+        if word.starts_with("F") {
+            let parts = word.split(":")
+            if parts.len() != 2 { continue }
+            let rate = (number(parts[0][1..]), number(parts[1]))
+            if rate.0 > 0 && rate.1 > 0 { r.rate = rate }
+        }
+    }
+    if w == 0 || h == 0 { fail .Malformed }
+    if w > MAX_PIXELS / h { fail .TooLarge }
+    let (depth, colours) = measure(layout, w, h)?
+    r.depth = depth
+    r.colours = colours
+    r.picture.w = w
+    r.picture.h = h
+}
+
+/// A number, or 0 if the text isn't one.
+priv fn number(text: str) -> u64 { (std.num.parse_u32(text) ?? 0).to_u64() }
+
+/// How many bits a sample has, and how many bytes of colours there are in a frame, for the name of a layout. `420jpeg`,
+/// `422`, `444alpha` and `mono` have 8 bits, `420p10` and `mono10` have more.
+priv fn measure(layout: str, w: u64, h: u64) -> (u64, u64) fails { Error } {
+    let half = (w + 1) / 2
+    for (family, samples) in [
+        ("420", half * ((h + 1) / 2) * 2), ("422", half * h * 2), ("411", (w + 3) / 4 * h * 2)
+        ("444alpha", w * h * 3), ("444", w * h * 2), ("mono", 0)
+    ] {
+        if !layout.starts_with(family) { continue }
+        let kind = layout[family.len()..]
+        if kind is "" | "jpeg" | "mpeg2" | "paldv" { return (8, samples) }
+        let depth = if kind.starts_with("p") { number(kind[1..]) } else { number(kind) }
+        if depth > 8 && depth <= 16 { return (depth, samples * 2) }
+    }
+    fail .Malformed
+}

@@ -1,0 +1,62 @@
+namespace qr_scanner.video
+
+/// A code that says this, as part of a message if it has an index.
+priv fn saying(text: str, index: Option<u64>) -> qr_scanner.detect.Found {
+    let sequence: Option<qr_scanner.code.Sequence> = match index {
+        .Some(i) => .Some(qr_scanner.code.Sequence { index: i, count: 2, parity: 0 }),
+        .None => .None,
+    }
+    qr_scanner.detect.Found {
+        code: qr_scanner.code.Code {
+            text: text.clone(), bytes: std.bytes.of_str(text), version: 1, level: .M, mask: 0, corrected: 0
+            mirrored: false, sequence, gs1: false
+        }
+        corners: [qr_scanner.detect.Point { x: 0.0, y: 0.0 }; 4]
+    }
+}
+
+priv fn texts(found: [qr_scanner.detect.Found]) -> Vec<str> { [f.code.text.clone() for f in found] }
+
+test "each code is told of once" {
+    let watch = Watch.new(false)
+    assert watch.note([]).is_empty()
+    assert texts(watch.note([saying("a", .None), saying("b", .None)])) == ["a", "b"]
+    assert texts(watch.note([saying("b", .None), saying("c", .None), saying("c", .None)])) == ["c"]
+    assert watch.note([saying("a", .None)]).is_empty()
+}
+
+test "parts of a message can say the same" {
+    let watch = Watch.new(false)
+    assert texts(watch.note([saying("a", .Some(0)), saying("a", .Some(1)), saying("a", .None)])) == ["a", "a", "a"]
+    assert watch.note([saying("a", .Some(1))]).is_empty()
+}
+
+test "a code can be told of in every frame" {
+    let watch = Watch.new(true)
+    for _ in 0..3u64 { assert texts(watch.note([saying("a", .None), saying("b", .None)])) == ["a", "b"] }
+}
+
+/// How many frames without a code pass until the next one is looked at thoroughly.
+priv fn quick_looks(mut watch: Watch) -> u64 {
+    let n: u64 = 0
+    while watch.effort() == .Quick {
+        let _ = watch.note([])
+        n += 1
+    }
+    n
+}
+
+test "a thorough look comes first, and again after nothing was seen for a while" {
+    for repeats in [false, true] {
+        let watch = Watch.new(repeats)
+        assert quick_looks(mut watch) == 0
+        let _ = watch.note([])
+        assert quick_looks(mut watch) == PATIENCE
+        // The same code again and again is something to see as well.
+        for _ in 0..3 * PATIENCE {
+            let _ = watch.note([saying("a", .None)])
+            assert watch.effort() == .Quick
+        }
+        assert quick_looks(mut watch) == PATIENCE
+    }
+}

@@ -1,0 +1,53 @@
+namespace qr_scanner.cli
+
+/// A frame of a video: its number from 0 on, and when it is shown.
+@derive(Copy)
+priv struct Moment { frame: u64, seconds: f64 }
+
+/// What the output calls a file.
+priv fn name_of(file: cli.RawOperand) -> str { file.path.display_safe() }
+
+/// Prints what was found in a picture or a frame, each code right away. Returns whether to go on with this file.
+priv fn tell(mut job: Job, name: str, moment: Option<Moment>, found: [qr_scanner.detect.Found]) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    for f in found {
+        job.has_found = true
+        let line = if job.args.json { json_line(name, moment, f) } else { text_line(job, name, f.code.text) }
+        std.sys.Stdio.write_out_no_sigpipe(line)?
+        if job.args.first { return false }
+    }
+    true
+}
+
+priv fn json_line(name: str, moment: Option<Moment>, f: qr_scanner.detect.Found) -> std.bytes.Bytes {
+    let line = std.bytes.Bytes.new()
+    line.push_str("{\"file\":")
+    std.json.push_str(mut line, name)
+    if moment is .Some(m) {
+        let time = ""
+        std.text.push_f64_trimmed(mut time, m.seconds, 3)
+        line.push_str(",\"time\":$time,\"frame\":${m.frame}")
+    }
+    line.push_byte(',')
+    qr_scanner.report.push_fields(mut line, f)
+    line.push_str("}\n")
+    line
+}
+
+priv fn text_line(job: Job, name: str, text: str) -> std.bytes.Bytes needs { std.sys.Stdio } {
+    let line = if !job.args.more.is_empty() { "$name: $text" } else { text.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str(if std.sys.Stdio.is_tty(1) { harmless(line) } else { line })
+    out.push_byte('\n')
+    out
+}
+
+/// The same text, but control characters are spelled out, because a terminal would obey them. Newlines and tabs stay.
+priv fn harmless(text: str) -> str {
+    let lines = [
+        std.text.join([std.text.escape_term_hazards(part) for part in line.split("\t")], "\t")
+        for line in text.split("\n")
+    ]
+    std.text.join(lines, "\n")
+}

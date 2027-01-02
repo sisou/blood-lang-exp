@@ -1,0 +1,38 @@
+namespace qr_scanner.video
+
+/// How many frames in a row can show nothing before one is looked at thoroughly.
+priv const PATIENCE: u64 = 30
+
+/// Remembers what was seen in a video.
+pub struct Watch {
+    /// Whether to tell of a code in every frame that shows it, and not only in the first one.
+    priv repeats: bool
+    priv known: Vec<Known> = []
+    /// How many frames are left before the next thorough look.
+    priv left: u64 = 0
+}
+
+/// What makes a code different from others.
+@derive(Eq)
+priv struct Known { bytes: Vec<u8>, sequence: Option<qr_scanner.code.Sequence> }
+
+pub fn Watch.new(repeats: bool) -> Watch { Watch { repeats } }
+
+/// How hard to look at the next frame. Quick is enough for most of them, as there are many. But a code that is hard to
+/// read needs more, so the first frame gets it, which can be the only one, and then one now and then while there is
+/// nothing to see.
+pub fn Watch.effort(w: Watch) -> qr_scanner.detect.Effort { if w.left == 0 { .Thorough } else { .Quick } }
+
+/// Takes everything that was found in the next frame, and returns what there is to tell of.
+pub fn Watch.note(mut w: Watch, move found: Vec<qr_scanner.detect.Found>) -> Vec<qr_scanner.detect.Found> {
+    w.left = if w.left == 0 || !found.is_empty() { PATIENCE } else { w.left - 1 }
+    if w.repeats { return found }
+    let out: Vec<qr_scanner.detect.Found> = []
+    for f in move found {
+        let one = Known { bytes: f.code.bytes.clone(), sequence: f.code.sequence }
+        if w.known.contains(one) { continue }
+        w.known.push(move one)
+        out.push(move f)
+    }
+    out
+}

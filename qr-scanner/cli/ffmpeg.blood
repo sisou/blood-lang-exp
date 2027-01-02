@@ -1,0 +1,68 @@
+namespace qr_scanner.cli
+
+/// How long ffmpeg can take to end after its last frame, in nanoseconds.
+priv const PATIENCE: u64 = 10_000_000_000
+
+/// How much of what ffmpeg says is kept, in bytes.
+priv const MAX_WORDS: u64 = 4096
+
+/// Looks for codes in a file that ffmpeg decodes. Its first stream of pictures counts, turned as it's meant to be seen.
+priv fn scan_with_ffmpeg(mut job: Job, name: str, path: std.path.OsPath)
+    needs { std.sys.Process, std.sys.Stdio } fails { Unreadable, std.sys.IoError }
+{
+    let text = path.to_str() catch {
+        std.Malformed { .. } => fail Unreadable { reason: "this needs ffmpeg, which can only get names in UTF-8" }
+    }
+    let child = std.sys.spawn_io(ffmpeg(text), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true
+    }) catch {
+        std.sys.IoError { kind, .. } => fail Unreadable {
+            reason: if kind is .NotFound { "this needs ffmpeg, which isn't installed" }
+                else { "can't start ffmpeg: ${kind.message()}" }
+        }
+    }
+    defer std.sys.IoChild.abort(move child)
+    let words = std.bytes.Bytes.new()
+    let bytes = std.bytes.Bytes.with_capacity(START)
+    if read_on(mut child, mut words, mut bytes)? == 0 { fail Unreadable { reason: "ffmpeg finds no pictures in it" } }
+    scan_stream(mut job, name, move bytes) { mut into => read_on(mut child, mut words, mut into)? }?
+}
+
+/// Reads more of what ffmpeg decodes. `words` gets the last of what it says. Returns 0 at the end, if all went well.
+priv fn read_on(mut child: std.sys.IoChild, mut words: std.bytes.Bytes, mut into: std.bytes.Bytes) -> u64
+    fails { Unreadable }
+{
+    let got = child.read_stdout_some(mut into) catch { e => fail unreadable(e) }
+    let exit: Option<std.sys.Exit> = if got > 0 { .None }
+        else { child.wait_within(PATIENCE) catch { e => fail unreadable(e) } }
+    while (child.read_stderr_within(mut words, 0) ?? 0) > 0 {
+        if words.len() > MAX_WORDS { words.consume(words.len() - MAX_WORDS) }
+    }
+    if got > 0 || exit is .Some(.Code(0)) { return got }
+    fail Unreadable { reason: "ffmpeg: ${reason_of(std.text.from_utf8_lossy(words))}" }
+}
+
+/// Why ffmpeg has failed, in its own words. Its very last lines only say that it has. The one that says why comes from
+/// one of its parts: `[in#0 @ 0x5621551ee640] Error opening input: Invalid data found when processing input`
+priv fn reason_of(words: str) -> str {
+    let lines = words.trim().split("\n")
+    for i in 0..lines.len() {
+        let line = lines[lines.len() - 1 - i]
+        if line.starts_with("[") && (try line.split_once("] ")) is .Ok(parts) { return parts.after.clone() }
+    }
+    let last = lines[lines.len() - 1].clone()
+    if last.is_empty() { "no reason given" } else { last }
+}
+
+/// The command that decodes a file. YUV4MPEG2 has no times, so if the frames of a video come irregularly, ffmpeg
+/// repeats or drops some to get a steady rate. This is limited, as it can otherwise take a thousand frames per second.
+priv fn ffmpeg(path: str) -> std.sys.Command {
+    let cmd = std.sys.command("ffmpeg")
+    for arg in [
+        "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i", "file:$path"
+        "-fpsmax", "60", "-pix_fmt", "gray", "-f", "yuv4mpegpipe", "-"
+    ] {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd
+}

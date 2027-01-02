@@ -1,0 +1,142 @@
+namespace qr_scanner.video
+
+/// A stream of two frames with 3 by 2 pixels. The brightness of the first one is 10 to 15 and of the second one 20 to
+/// 25. All samples of other planes are 99.
+priv fn stream_of(layout: str, others: u64) -> Vec<u8> {
+    let out = std.bytes.of_str("YUV4MPEG2 W3 H2 F30000:1001 Ip A0:0$layout XYSCSS=whatever Xcomment\n")
+    for first in [10u8, 20] {
+        out.push_bytes(b"FRAME Ip\n")
+        for i in 0..6u8 { out.push(first + i) }
+        for _ in 0..others { out.push(99) }
+    }
+    out
+}
+
+/// Reads a stream that comes in two pieces. Returns what its frames show.
+priv fn frames_of(stream: [u8], cut: u64) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    let reader = Reader.new()
+    for piece in [stream[..cut], stream[cut..]] {
+        let at: u64 = 0
+        while reader.next(piece, mut at)? { out.push(reader.picture.pixels.clone()) }
+        assert at == piece.len()
+    }
+    reader.finish()?
+    assert reader.count == out.len() && reader.picture.w == 3 && reader.picture.h == 2
+    out
+}
+
+test "a stream can be cut anywhere" {
+    let layouts = [
+        ("", 4u64), (" C420", 4), (" C420jpeg", 4), (" C420mpeg2", 4), (" C420paldv", 4), (" C411", 4), (" C422", 8)
+        (" C444", 12), (" C444alpha", 18), (" Cmono", 0)
+    ]
+    for (layout, others) in layouts {
+        let stream = stream_of(layout, others)
+        for cut in 0..=stream.len() {
+            let want: Vec<Vec<u8>> = [[10, 11, 12, 13, 14, 15], [20, 21, 22, 23, 24, 25]]
+            assert frames_of(stream, cut)? == want
+        }
+    }
+}
+
+test "samples with more than 8 bits" {
+    for (layout, shift, others) in [("420p10", 2u32, 8u64), ("422p12", 4, 16), ("444p16", 8, 24), ("mono9", 1, 0)] {
+        let stream = std.bytes.of_str("YUV4MPEG2 W3 H2 C$layout\nFRAME\n")
+        for sample in [0u32, 1, 100, 200, 254, 255] { stream.push_u16_le(((sample << shift) + 1).to_u16()) }
+        for _ in 0..others { stream.push(99) }
+        for cut in 0..=stream.len() {
+            let want: Vec<Vec<u8>> = [[0, 1, 100, 200, 254, 255]]
+            assert frames_of(stream, cut)? == want
+        }
+    }
+    // More than 10 bits can hold is as bright as it gets.
+    let stream = std.bytes.of_str("YUV4MPEG2 W3 H2 Cmono10\nFRAME\n")
+    for _ in 0..12u64 { stream.push(255) }
+    let white: Vec<Vec<u8>> = [[255, 255, 255, 255, 255, 255]]
+    assert frames_of(stream, 0)? == white
+}
+
+test "a frame is there as soon as its brightness is" {
+    let reader = Reader.new()
+    let stream = stream_of("", 4)
+    let brightness_end = stream.len() - 4
+    let at: u64 = 0
+    assert reader.next(stream[..brightness_end], mut at)? && reader.next(stream[..brightness_end], mut at)?
+    assert at == brightness_end && reader.count == 2
+}
+
+test "frames have a time" {
+    for (rate, seconds) in [
+        ("F25:1", 0.04f64), ("F30000:1001", 1001.0 / 30000.0), ("F1:10", 10.0)
+        // 25 per second if it's unknown.
+        ("", 0.04), ("F0:0", 0.04), ("F0:1", 0.04), ("F1:0", 0.04), ("F", 0.04), ("Fast", 0.04), ("F1:2:3", 0.04)
+    ] {
+        let reader = Reader.new()
+        assert reader.seconds() == 0.0
+        let stream = std.bytes.of_str("YUV4MPEG2 W1 H1 $rate Cmono\nFRAME\n1FRAME\n2")
+        let at: u64 = 0
+        assert reader.next(stream, mut at)? && reader.seconds() == 0.0
+        assert reader.next(stream, mut at)? && reader.seconds() == seconds
+    }
+}
+
+test "a stream can end only after a frame" {
+    let stream = stream_of("", 4)
+    let header = std.bytes.find_byte(stream, 0, stream.len(), '\n') + 1
+    let frame = (stream.len() - header) / 2
+    for end in 0..=stream.len() {
+        let is_whole = end == header || end == header + frame || end == stream.len()
+        let ended = try frames_of(stream[..end], 0)
+        assert ended.is_ok() == is_whole && (is_whole || ended is .Err(.Truncated))
+    }
+}
+
+/// Why the stream can't be read, or nothing if it can.
+priv fn trouble_of(stream: [u8]) -> Option<Error> {
+    let reader = Reader.new()
+    let at: u64 = 0
+    try {
+        while reader.next(stream, mut at)? {}
+        .None
+    } catch { why => .Some(why) }
+}
+
+test "what isn't a stream is refused" {
+    for bad in [
+        "GIF89a\n", "YUV4MPEG\n", "YUV4MPEG2\n", "YUV4MPEG2 \n", "YUV4MPEG2 W3\n", "YUV4MPEG2 H3\n"
+        "YUV4MPEG2 W0 H3\n", "YUV4MPEG2 W3 H0\n", "YUV4MPEG2 W-3 H3\n", "YUV4MPEG2 W3 Hx\n", "YUV4MPEG2 W H\n"
+        "YUV4MPEG2 W99999999999999999999999 H1\n", "YUV4MPEG2 W3 H3 C\u{e9}\n", "YUV4MPEG2 W3 H3 C421\n"
+        "YUV4MPEG2 W3 H3 C420p8\n", "YUV4MPEG2 W3 H3 C420p17\n", "YUV4MPEG2 W3 H3 C420p\n"
+        "YUV4MPEG2 W3 H3 Cmono\u{e9}\n"
+        "YUV4MPEG2 W1 H1 Cmono\nFRAM\n", "YUV4MPEG2 W1 H1 Cmono\nFRAME\n1frame\n", "YUV4MPEG2 W1 H1 Cmono\n\n"
+    ] {
+        assert trouble_of(std.bytes.of_str(bad)) is .Some(.Malformed)
+    }
+    // Words that aren't text or aren't known don't matter.
+    assert trouble_of(b"YUV4MPEG2 X\xff\xfe \xe9 W1  H1 Cmono \xc3\nFRAME\n1") is .None
+}
+
+test "a huge size takes no memory" {
+    for huge in ["W4294967295 H4294967295", "W8193 H8192", "W1 H67108865", "W67108865 H1"] {
+        assert trouble_of(std.bytes.of_str("YUV4MPEG2 $huge\nFRAME\n")) is .Some(.TooLarge)
+    }
+    // The largest picture is fine, but there is only as much of it as has come.
+    let reader = Reader.new()
+    let at: u64 = 0
+    assert !reader.next(std.bytes.of_str("YUV4MPEG2 W8192 H8192 C444p16\nFRAME\n12345"), mut at)?
+    assert reader.picture.pixels.len() == 2
+}
+
+test "a line has to end" {
+    let endless: Vec<u8> = Vec.filled(1000, 'X')
+    let reader = Reader.new()
+    let at: u64 = 0
+    assert !reader.next(std.bytes.of_str(SIGNATURE), mut at)?
+    for _ in 0..4u64 {
+        at = 0
+        assert !reader.next(endless, mut at)?
+    }
+    at = 0
+    assert (try reader.next(endless, mut at)) is .Err(.Malformed)
+}
