@@ -56,18 +56,19 @@ pub fn bench_decode_public_key(mut b: std.perf.Bencher) -> u64 {
     n
 }
 
-/// Times `Verifier.new`, which a client does once.
-pub fn bench_new_verifier(mut b: std.perf.Bencher) -> u64 {
+/// Times the table that a verifier makes at its first check, which a client does once.
+pub fn bench_first_check(mut b: std.perf.Bencher) -> u64 {
     let n: u64 = 0
-    while b.step() { n += Verifier.new().lines.len() }
+    while b.step() { n += mnt6.lines_of(mnt6.G2_GENERATOR).len() }
     n
 }
 
-/// Times `Verifier.verify_hash` for a valid signature.
+/// Times `Verifier.verify_hash` for a valid signature, after the first.
 pub fn bench_verify_hash(mut b: std.perf.Bencher) -> u64 {
     let verifier = Verifier.new()
     let .Some(key) = decode_public_key(KEY) else { return 0 }
     let .Some(signature) = decode_signature(SIGNATURE) else { return 0 }
+    if !verifier.verify_hash(key, HASH, signature) { return 0 }
     let n: u64 = 0
     while b.step() {
         if verifier.verify_hash(key, HASH, signature) { n += 1 }

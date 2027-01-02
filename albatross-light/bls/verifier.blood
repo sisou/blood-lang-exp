@@ -1,24 +1,26 @@
 namespace albatross_light.bls
 
 /// Checks signatures. It holds what all checks have in common, the lines of the pairing through
-/// multiples of `G2_GENERATOR`: 280 KB that take a little longer to make than one check, so keep it.
+/// multiples of `G2_GENERATOR`: 280 KB that take half as long to make as one check, so keep it.
 ///
-/// Upstream keeps the same table in a global, see `g2_generator_prepared` in `types/public_key.rs`.
+/// Upstream keeps the same table in a global, see `g2_generator_prepared` in `types/public_key.rs`. Like upstream's,
+/// this one is made when it is first needed, so a verifier that checks nothing costs nothing.
 pub struct Verifier { priv lines: Vec<mnt6.Line> }
 
 /// Makes a verifier. One is enough for all keys and signatures.
-pub fn Verifier.new() -> Verifier { Verifier { lines: mnt6.lines_of(mnt6.G2_GENERATOR) } }
+pub fn Verifier.new() -> Verifier { Verifier { lines: [] } }
 
 /// Whether `signature` is one of the owner of `key` for a message with this Blake2s hash, as
 /// `PublicKey::verify_hash` decides it. Nothing is valid for a key at infinity.
 ///
 /// The equation is `e(signature, G2_GENERATOR) = e(hash_to_g1(hash), key)`, checked with one
 /// product of pairings and the hash's point negated.
-pub fn Verifier.verify_hash(v: Verifier, key: PublicKey, hash: [u8; 32], signature: Signature) -> bool {
+pub fn Verifier.verify_hash(mut v: Verifier, key: PublicKey, hash: [u8; 32], signature: Signature) -> bool {
     let .Some(q) = key.point.to_affine() else { return false }
     // Upstream computes this case and always gets false too: the pairing with a signature at
     // infinity is one, the other pairing is of two points of prime order, so it is not one.
     let .Some(p) = signature.point.to_affine() else { return false }
     let h = hash_to_g1(hash)
+    if v.lines.is_empty() { v.lines = mnt6.lines_of(mnt6.G2_GENERATOR) }
     mnt6.pairings_cancel(p, v.lines, h.neg(), q)
 }

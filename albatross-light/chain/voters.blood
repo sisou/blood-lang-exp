@@ -60,20 +60,20 @@ priv fn verify_proposer(block: albatross_light.block.Block, key: [u8; 32], previ
 /// those that an election block elects. `entropy` is that of a skip block's seed.
 /// = `Block::verify_validators`
 priv fn verify_votes(
-    verifier: albatross_light.bls.Verifier, mut voters: Voters,
+    mut verifier: albatross_light.bls.Verifier, mut voters: Voters,
     block: albatross_light.block.Block, entropy: Option<[u8; 32]>,
 ) -> Option<Voters> fails { albatross_light.block.BlockError } {
     match block {
         .Macro(b) => {
             let .Some(proof) = b.justification else { fail .InvalidJustification }
-            if !have_signed(verifier, mut voters, proof.sig, { => b.header().precommit_hash(proof.round) }) {
+            if !have_signed(mut verifier, mut voters, proof.sig, { => b.header().precommit_hash(proof.round) }) {
                 fail .InvalidJustification
             }
         }
         .Micro(b) => {
             let .Some(.Skip(sig)) = b.justification else { return .None }
             let .Some(random) = entropy else { fail .InvalidSkipBlockProof }
-            if !have_signed(verifier, mut voters, sig, { => b.header().skip_hash(random) }) {
+            if !have_signed(mut verifier, mut voters, sig, { => b.header().skip_hash(random) }) {
                 fail .InvalidSkipBlockProof
             }
         }
@@ -85,7 +85,7 @@ priv fn verify_votes(
 /// Whether enough of the voters signed `message`, which is only made if there are enough votes.
 /// See `TendermintProof::verify` and `SkipBlockProof::verify`.
 priv fn have_signed(
-    verifier: albatross_light.bls.Verifier, mut voters: Voters,
+    mut verifier: albatross_light.bls.Verifier, mut voters: Voters,
     sig: albatross_light.block.MultiSignature, message: () -> [u8; 32],
 ) -> bool {
     let .Some(votes) = sig.votes(voters.validators) else { return false }

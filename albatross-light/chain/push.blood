@@ -18,7 +18,7 @@ pub fn Blockchain.push(mut chain: Blockchain, move block: albatross_light.block.
     let latest = latest_timestamp()
     let owner = verify_proposal(chain, new, parent, latest) catch { e => fail .InvalidBlock(e) }
     let entropy = if new.is_skip() { parent.entropy } else { albatross_light.curve25519.seed_entropy(new.seed()) }
-    let elected = verify_votes(chain.verifier, mut chain.voters, new, entropy) catch { e => fail .InvalidBlock(e) }
+    let elected = verify_votes(mut chain.verifier, mut chain.voters, new, entropy) catch { e => fail .InvalidBlock(e) }
 
     let events: Vec<Event> = []
     if find_fork(chain.store, new, entropy, owner) is .Some(proof) { events.push(.Fork(proof)) }

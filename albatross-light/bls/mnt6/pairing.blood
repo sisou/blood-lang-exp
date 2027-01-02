@@ -4,12 +4,11 @@ namespace albatross_light.bls.mnt6
 /// `t = z^2`.
 priv struct Runner { x: Fq3, y: Fq3, z: Fq3, t: Fq3 }
 
-/// Doubles `r` and returns the tangent there, evaluated at `p`.
-///
-/// Lines come scaled by factors in `Fq3` and by `X W`, all of which the final exponentiation
-/// turns into one. With the slope `m / (z' t)` in the twisted curve's coordinates, the tangent is
-/// `m (x - t p.x X) - 2 y^2 + z' t p.y X W`.
-priv fn double_step(mut r: Runner, p: Affine<Fq>) -> Fq6 {
+/// Where the loop for `q` starts.
+priv fn runner_of(q: Affine<Fq3>) -> Runner { Runner { x: q.x, y: q.y, z: Field.one<Fq3>(), t: Field.one<Fq3>() } }
+
+/// Doubles `r`. Returns `m` and `2 y^2` of the point that it was, which the tangent there is made of.
+priv fn double(mut r: Runner) -> (Fq3, Fq3) {
     let yy = r.y.sqr()
     let yy2 = yy.add(yy)
     let s = r.x.mul(yy2.add(yy2))
@@ -17,19 +16,14 @@ priv fn double_step(mut r: Runner, p: Affine<Fq>) -> Fq6 {
     let x = m.sqr().sub(s).sub(s)
     let y = m.mul_sub_mul(s.sub(x), yy, yy2.add(yy2).add(yy2).add(yy2))
     let z = r.y.add(r.y).mul(r.z)
-    let line = Fq6 {
-        c0: m.mul(r.x.sub(r.t.scale(p.x).times_x())).sub(yy2)
-        c1: z.mul(r.t.scale(p.y)).times_x()
-    }
     r = Runner { x, y, z, t: z.sqr() }
-    line
+    (m, yy2)
 }
 
-/// Adds `q` to `r` and returns the line through both, evaluated at `p`.
+/// Adds `q` to `r`. Returns `m`, which the line through both is made of.
 ///
-/// With the slope `m / z'`, the line is `m (q.x - p.x X) - q.y z' + z' p.y X W`. The two points
-/// are never equal or opposite, because `q` has prime order and `r` is a small multiple of it.
-priv fn add_step(mut r: Runner, q: Affine<Fq3>, p: Affine<Fq>) -> Fq6 {
+/// The two points are never equal or opposite, because `q` has prime order and `r` is a small multiple of it.
+priv fn add(mut r: Runner, q: Affine<Fq3>) -> Fq3 {
     let h = q.x.mul(r.t).sub(r.x)
     let m = q.y.mul(r.z.mul(r.t)).sub(r.y)
     let hh = h.sqr()
@@ -39,22 +33,53 @@ priv fn add_step(mut r: Runner, q: Affine<Fq3>, p: Affine<Fq>) -> Fq6 {
     let y = m.mul_sub_mul(v.sub(x), r.y, hhh)
     let z = r.z.mul(h)
     r = Runner { x, y, z, t: z.sqr() }
-    let u = q.x
-    u.c1 = u.c1.sub(p.x)
-    Fq6 { c0: m.mul_sub_mul(u, q.y, z), c1: z.scale(p.y).times_x() }
+    m
 }
 
-/// Goes through the Miller loop of the ate pairing for `q`, which has to have order `r`. Calls `visit`
-/// with the value at `p` of each line and whether the loop squares before it takes that line.
-priv fn each_line(q: Affine<Fq3>, p: Affine<Fq>, visit: (Fq6, bool) -> ()) {
-    let r = Runner { x: q.x, y: q.y, z: Field.one<Fq3>(), t: Field.one<Fq3>() }
+/// Doubles `r` and returns the tangent there, evaluated at `p`.
+///
+/// Lines come scaled by factors in `Fq3` and by `X W`, all of which the final exponentiation
+/// turns into one. With the slope `m / (z' t)` in the twisted curve's coordinates, the tangent is
+/// `m (x - t p.x X) - 2 y^2 + z' t p.y X W`.
+priv fn double_step(mut r: Runner, p: Affine<Fq>) -> Fq6 {
+    let x = r.x
+    let t = r.t
+    let (m, yy2) = double(mut r)
+    Fq6 { c0: m.mul(x.sub(t.scale(p.x).times_x())).sub(yy2), c1: r.z.mul(t.scale(p.y)).times_x() }
+}
+
+/// Adds `q` to `r` and returns the line through both, evaluated at `p`.
+///
+/// With the slope `m / z'`, the line is `m (q.x - p.x X) - q.y z' + z' p.y X W`.
+priv fn add_step(mut r: Runner, q: Affine<Fq3>, p: Affine<Fq>) -> Fq6 {
+    let m = add(mut r, q)
+    let u = q.x
+    u.c1 = u.c1.sub(p.x)
+    Fq6 { c0: m.mul_sub_mul(u, q.y, r.z), c1: r.z.scale(p.y).times_x() }
+}
+
+/// Goes through the Miller loop of the ate pairing for `q`, which has to have order `r`. Calls `visit` for each
+/// step: with nothing where the loop squares and doubles its point, and with `q` or its opposite where it adds that.
+priv fn each_step(q: Affine<Fq3>, visit: (Option<Affine<Fq3>>) -> ()) {
     let digits = window_digits(FROBENIUS_FACTOR, 2, true)
     let i = digits.len() - 1
     while i > 0 {
         i -= 1
-        visit(double_step(mut r, p), true)
+        visit(.None)
         let d = digits[i]
-        if d != 0 { visit(add_step(mut r, if d > 0 { q } else { q.neg() }, p), false) }
+        if d != 0 { visit(.Some(if d > 0 { q } else { q.neg() })) }
+    }
+}
+
+/// Calls `visit` with the value at `p` of each line of the loop for `q`, and whether the loop squares before it takes
+/// that line.
+priv fn each_line(q: Affine<Fq3>, p: Affine<Fq>, visit: (Fq6, bool) -> ()) {
+    let r = runner_of(q)
+    each_step(q) { added =>
+        match added {
+            .None => visit(double_step(mut r, p), true),
+            .Some(point) => visit(add_step(mut r, point, p), false),
+        }
     }
 }
 

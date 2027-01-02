@@ -14,24 +14,35 @@ priv fn value_at(l: Line, p: Affine<Fq>) -> Fq6 {
 /// order `r`.
 ///
 /// Finding them is most of the work of a Miller loop and does not depend on the other point, so it
-/// pays to keep them for a point that many pairings share. Making them takes a little longer than
-/// one whole signature check.
+/// pays to keep them for a point that many pairings share. Making them takes about as long as half a
+/// signature check.
 pub fn lines_of(q: Affine<Fq3>) -> Vec<Line> {
-    // The values at two points tell the coefficients. The points need not be on the curve.
-    let one = Field.one<Fq>()
-    let first: Vec<Fq6> = []
-    each_line(q, Affine { x: Field.zero<Fq>(), y: one }) { value, _ => first.push(value) }
-    let second: Vec<Fq6> = []
-    each_line(q, Affine { x: one, y: one }) { value, _ => second.push(value) }
-    // `each_line` scales a line by some factor, which is what it has in place of `p.y`.
-    let inverses = inverses_of([value.c1 for value in first])
-    [
-        Line {
-            offset: first[i].c0.mul(inverses[i])
-            slope: first[i].c0.sub(second[i].c0).mul(inverses[i])
+    // A line is `constant - by_x p.x + by_y p.y W`, as `double_step` and `add_step` have it for their `p`.
+    let constants: Vec<Fq3> = []
+    let by_x: Vec<Fq3> = []
+    let by_y: Vec<Fq3> = []
+    let r = runner_of(q)
+    each_step(q) { added =>
+        match added {
+            .None => {
+                let x = r.x
+                let t = r.t
+                let (m, yy2) = double(mut r)
+                constants.push(m.mul(x).sub(yy2))
+                by_x.push(m.mul(t).times_x())
+                by_y.push(r.z.mul(t).times_x())
+            }
+            .Some(point) => {
+                let m = add(mut r, point)
+                constants.push(m.mul_sub_mul(point.x, point.y, r.z))
+                by_x.push(m.times_x())
+                by_y.push(r.z.times_x())
+            }
         }
-        for i in 0..first.len()
-    ]
+    }
+    // A kept line has one in place of `by_y`. That factor is in `Fq3`, so the final exponentiation removes it.
+    let inverses = inverses_of(by_y)
+    [Line { offset: constants[i].mul(inverses[i]), slope: by_x[i].mul(inverses[i]) } for i in 0..constants.len()]
 }
 
 /// The inverses of elements other than zero, for the price of one inversion and three products each.

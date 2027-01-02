@@ -16,7 +16,7 @@ pub fn Blockchain.push_macro(mut chain: Blockchain, move block: albatross_light.
     let new = without_body(.Macro(block))
     new.verify(chain.network, chain.policy, latest_timestamp()) catch { e => fail .InvalidBlock(e) }
     new.verify_macro_successor(chain.macro_head(), chain.policy) catch { e => fail .InvalidBlock(e) }
-    let elected = verify_votes(chain.verifier, mut chain.voters, new, .None) catch { e => fail .InvalidBlock(e) }
+    let elected = verify_votes(mut chain.verifier, mut chain.voters, new, .None) catch { e => fail .InvalidBlock(e) }
 
     let mismatch = chain.checkpoint is .Some(trusted)
         && trusted.block_number == new.block_number() && trusted.hash != hash
