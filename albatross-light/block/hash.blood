@@ -18,6 +18,21 @@ impl std.Show for BlockHash {
 /// Lowercase hex, as upstream prints it.
 pub fn BlockHash.to_hex(hash: BlockHash) -> str { std.enc.hex_str(hash.bytes) }
 
+/// The text is no hash: it isn't 64 hexadecimal digits.
+@derive(Copy, Eq, Show)
+pub struct BadHash {}
+
+/// The 32 bytes of a hash of any kind that is written as 64 hexadecimal digits, small or capital.
+pub fn parse_hash(text: str) -> [u8; 32] fails { BadHash } {
+    if text.len() != 64 { fail BadHash {} }
+    let bytes: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(text, mut bytes) catch { _ => fail BadHash {} }
+    bytes
+}
+
+/// Reads a hash from its 64 hexadecimal digits, small or capital.
+pub fn BlockHash.parse(text: str) -> BlockHash fails { BadHash } { BlockHash { bytes: parse_hash(text)? } }
+
 /// The Blake2b hash of `data` with 32 bytes, which names blocks, transactions and accounts.
 pub fn blake2b_256(data: [u8]) -> [u8; 32] {
     let out: [u8; 32] = [0; 32]

@@ -49,9 +49,7 @@ priv fn read_saved(saved: Saved) -> Option<albatross_light.block.Checkpoint> nee
 pub fn block_in(text: [u8], policy: albatross_light.block.Policy) -> Option<albatross_light.block.Checkpoint> {
     let read: Option<albatross_light.block.Checkpoint> = try {
         let fields = std.json.Cursor.new(text)
-        let hash = albatross_light.block.BlockHash { bytes: [0; 32] }
-        let digits = fields.field("hash")?.as_str()?
-        if digits.len() != 64 || std.enc.hex_decode(digits, mut hash.bytes)? != 32 { fail std.NotFound {} }
+        let hash = albatross_light.block.BlockHash.parse(fields.field("hash")?.as_str()?)?
         albatross_light.block.Checkpoint { block_number: fields.field("election_block")?.decode<u32>()?, hash }
     }
     if read is .Some(block) && policy.is_election_block_at(block.block_number) { read } else { .None }

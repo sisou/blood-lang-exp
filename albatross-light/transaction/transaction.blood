@@ -18,16 +18,9 @@ impl std.Show for TransactionHash {
 /// Lowercase hex, as wallets and nodes show it.
 pub fn TransactionHash.to_hex(hash: TransactionHash) -> str { std.enc.hex_str(hash.bytes) }
 
-/// The text is no hash: it isn't 64 hexadecimal digits.
-@derive(Copy, Eq, Show)
-pub struct BadHash {}
-
 /// Reads a hash from its 64 hexadecimal digits, small or capital.
-pub fn TransactionHash.parse(text: str) -> TransactionHash fails { BadHash } {
-    if text.len() != 64 { fail BadHash {} }
-    let hash = TransactionHash { bytes: [0; 32] }
-    let _ = std.enc.hex_decode(text, mut hash.bytes) catch { _ => fail BadHash {} }
-    hash
+pub fn TransactionHash.parse(text: str) -> TransactionHash fails { albatross_light.block.BadHash } {
+    TransactionHash { bytes: albatross_light.block.parse_hash(text)? }
 }
 
 /// The flag of a transaction that makes a contract, whose address is its recipient.
@@ -129,7 +122,7 @@ priv fn read_basic(mut r: std.bytes.Reader) -> Transaction fails { albatross_lig
         sender: albatross_light.account.Address.of_key(key)
         sender_type: .Basic
         sender_data: []
-        recipient: read_address(mut r)?
+        recipient: albatross_light.account.read_address(mut r)?
         recipient_type: .Basic
         recipient_data: []
         value: albatross_light.block.read_coin(mut r)?
@@ -148,10 +141,10 @@ priv fn read_basic(mut r: std.bytes.Reader) -> Transaction fails { albatross_lig
 priv fn read_extended(mut r: std.bytes.Reader) -> Transaction fails { albatross_light.block.DecodeError } {
     // Fields are read in the order in which they are written here.
     let t = Transaction {
-        sender: read_address(mut r)?
+        sender: albatross_light.account.read_address(mut r)?
         sender_type: read_account_type(mut r)?
         sender_data: read_data(mut r, MAX_SENDER_DATA)?
-        recipient: read_address(mut r)?
+        recipient: albatross_light.account.read_address(mut r)?
         recipient_type: read_account_type(mut r)?
         recipient_data: read_data(mut r, MAX_RECIPIENT_DATA)?
         value: albatross_light.block.read_coin(mut r)?
@@ -162,7 +155,7 @@ priv fn read_extended(mut r: std.bytes.Reader) -> Transaction fails { albatross_
     }
     if t.flags & ~(CREATES_CONTRACT | SIGNALS) != 0 { fail .BadFlags }
     // The proof can have any form here, even a wrong one.
-    let _ = take_counted(mut r)?
+    let _ = albatross_light.block.read_byte_vec(mut r)?
     t
 }
 
@@ -172,17 +165,9 @@ priv const MAX_SENDER_DATA: u64 = 1
 priv const MAX_RECIPIENT_DATA: u64 = 2112
 
 priv fn read_data(mut r: std.bytes.Reader, most: u64) -> Vec<u8> fails { albatross_light.block.DecodeError } {
-    let data = take_counted(mut r)?
+    let data = albatross_light.block.read_byte_vec(mut r)?
     if data.len() > most { fail .DataTooLong }
     data.to_vec()
-}
-
-priv fn read_address(mut r: std.bytes.Reader) -> albatross_light.account.Address
-    fails { albatross_light.block.DecodeError }
-{
-    let address = albatross_light.account.Address { bytes: [0; 20] }
-    albatross_light.block.read_bytes(mut r, mut address.bytes)?
-    address
 }
 
 priv fn read_account_type(mut r: std.bytes.Reader) -> albatross_light.account.AccountType
@@ -207,22 +192,16 @@ priv fn skip_webauthn_fields(mut r: std.bytes.Reader) fails { albatross_light.bl
     if albatross_light.block.read_u8(mut r)? > 1 { fail .BadVariant }
     // Further parts of what was signed.
     skip_text(mut r)?
-    let _ = take_counted(mut r)?
+    let _ = albatross_light.block.read_byte_vec(mut r)?
 }
 
 priv fn skip_text(mut r: std.bytes.Reader) fails { albatross_light.block.DecodeError } {
-    if !std.bytes.is_valid_utf8(take_counted(mut r)?) { fail .BadText }
+    if !std.bytes.is_valid_utf8(albatross_light.block.read_byte_vec(mut r)?) { fail .BadText }
 }
 
 priv fn take(mut r: std.bytes.Reader, count: u64) -> [u8] fails { albatross_light.block.DecodeError } {
     let .Some(bytes) = r.take(count) else { fail .UnexpectedEnd }
     bytes
-}
-
-/// Bytes that come after their number.
-priv fn take_counted(mut r: std.bytes.Reader) -> [u8] fails { albatross_light.block.DecodeError } {
-    let count = albatross_light.block.read_u64(mut r)?
-    take(mut r, count)?
 }
 
 /// The number of points of the curve P-256, big-endian.

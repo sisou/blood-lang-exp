@@ -308,5 +308,5 @@ test "a transaction's hash is written and read in hex" {
     for other in [
         "", "${text[1..]}", "${text[2..]}", "0$text", "00$text", "0x${text[2..]}", " ${text[1..]}", "${text[1..]}\n",
         "g${text[1..]}", "é${text[2..]}",
-    ] { assert (try TransactionHash.parse(other)) == .Err(BadHash {}) }
+    ] { assert (try TransactionHash.parse(other)) == .Err(albatross_light.block.BadHash {}) }
 }

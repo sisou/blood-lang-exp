@@ -35,10 +35,7 @@ priv const BASE32: str = "0123456789ABCDEFGHJKLMNPQRSTUVXY"
 
 /// The address that belongs to a public key: 32 bytes for Ed25519, 33 for ES256.
 pub fn Address.of_key(key: [u8]) -> Address {
-    let hash: [u8; 32] = [0; 32]
-    let hashed = try std.crypto.blake2b_into(key, mut hash)
-    // Only an output length out of range can fail.
-    assert hashed.is_ok()
+    let hash = albatross_light.block.blake2b_256(key)
     let address = Address { bytes: [0; 20] }
     let _ = std.slice.copy_bytes(mut address.bytes, hash[..20])
     address

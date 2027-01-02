@@ -119,8 +119,15 @@ priv fn push_option<T>(mut out: Vec<u8>, option: Option<T>, push: (mut Vec<u8>, 
     }
 }
 
+/// A byte vector: its length, then the bytes. They stay where they are.
+pub fn read_byte_vec(mut r: std.bytes.Reader) -> [u8] fails { DecodeError } {
+    let len = read_u64(mut r)?
+    let .Some(bytes) = r.take(len) else { fail .UnexpectedEnd }
+    bytes
+}
+
 /// A byte vector: its length, then the bytes.
-priv fn push_byte_vec(mut out: Vec<u8>, bytes: [u8]) {
+pub fn push_byte_vec(mut out: Vec<u8>, bytes: [u8]) {
     push_varint(mut out, bytes.len())
     out.push_bytes(bytes)
 }

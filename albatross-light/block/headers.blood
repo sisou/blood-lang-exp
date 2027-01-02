@@ -49,7 +49,7 @@ pub fn MacroHeader.elected(h: MacroHeader) -> Option<view Validators> {
     match h.validators { .Some(set) => .Some(set), .None => .None }
 }
 
-priv fn read_block_hash(mut r: std.bytes.Reader) -> BlockHash fails { DecodeError } {
+pub fn read_block_hash(mut r: std.bytes.Reader) -> BlockHash fails { DecodeError } {
     BlockHash { bytes: read_hash(mut r)? }
 }
 
@@ -59,11 +59,7 @@ priv fn read_seed(mut r: std.bytes.Reader) -> [u8; 96] fails { DecodeError } {
     seed
 }
 
-priv fn read_extra_data(mut r: std.bytes.Reader) -> Vec<u8> fails { DecodeError } {
-    let len = read_u64(mut r)?
-    let .Some(bytes) = r.take(len) else { fail .UnexpectedEnd }
-    bytes.to_vec()
-}
+priv fn read_extra_data(mut r: std.bytes.Reader) -> Vec<u8> fails { DecodeError } { read_byte_vec(mut r)?.to_vec() }
 
 priv fn read_interlink(mut r: std.bytes.Reader) -> Vec<BlockHash> fails { DecodeError } {
     let len = read_u64(mut r)?

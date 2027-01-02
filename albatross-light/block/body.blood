@@ -14,7 +14,7 @@ pub struct MacroBody { pub transactions: Vec<RewardTransaction> }
 
 /// The largest number of luna, which is the largest integer that JavaScript numbers are safe for.
 /// = `Coin::MAX_SAFE_VALUE`
-priv const MAX_COIN: u64 = 9_007_199_254_740_991
+pub const MAX_COIN: u64 = 9_007_199_254_740_991
 /// The size of an encoded reward transaction.
 priv const REWARD_SIZE: u64 = 48
 

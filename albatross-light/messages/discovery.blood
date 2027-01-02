@@ -87,7 +87,7 @@ pub fn Discovery.new(
 pub fn Discovery.greeting(d: Discovery) -> Vec<u8> {
     let message: Vec<u8> = [0]
     // This tells the node how it can be reached.
-    push_byte_vec(mut message, d.dialed.to_bytes())
+    albatross_light.block.push_byte_vec(mut message, d.dialed.to_bytes())
     message.push_bytes(d.nonce)
     message.push_bytes(d.genesis.bytes)
     albatross_light.block.push_varint(mut message, MAX_CONTACTS)
@@ -159,7 +159,7 @@ priv fn Discovery.read_message(
             let own = read_contact(mut r) catch { _ => fail .Garbled }
             let .Some(node) = own else { fail .BadContact }
             if node.id != d.remote { fail .BadContact }
-            let signature = read_byte_vec(mut r) catch { _ => fail .Garbled }
+            let signature = albatross_light.block.read_byte_vec(mut r) catch { _ => fail .Garbled }
             if !is_signed(d.remote, NONCE_TAG, d.nonce, signature) { fail .BadSignature }
             // How often the node wants contacts of us.
             let _ = read_interval(mut r) catch { _ => fail .Garbled }
@@ -182,9 +182,9 @@ priv fn read_handshake(mut r: std.bytes.Reader) -> ([u8; 32], albatross_light.bl
     fails { albatross_light.block.DecodeError }
 {
     // The address that the node sees us at.
-    let _ = read_byte_vec(mut r)?
+    let _ = albatross_light.block.read_byte_vec(mut r)?
     let challenge = albatross_light.block.read_hash(mut r)?
-    let genesis = read_block_hash(mut r)?
+    let genesis = albatross_light.block.read_block_hash(mut r)?
     // How many contacts it wants, and with which services. We have none.
     let _ = albatross_light.block.read_u16(mut r)?
     let _ = albatross_light.block.read_u32(mut r)?

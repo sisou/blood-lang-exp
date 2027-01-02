@@ -156,11 +156,8 @@ priv fn read_outcome(step: std.json.Cursor, move result: str, move events: Vec<s
 priv fn read_hash(object: std.json.Cursor, key: str) -> albatross_light.block.BlockHash
     fails { std.json.Bad, BadRecording }
 {
-    let bytes = read_hex(object, key)?
-    let hash = albatross_light.block.BlockHash { bytes: [0; 32] }
-    if bytes.len() != 32 { fail BadRecording { reason: "\"$key\" is not a hash" } }
-    let _ = std.slice.copy_bytes(mut hash.bytes, bytes)
-    hash
+    let digits = object.field(key)?.as_str()?
+    albatross_light.block.BlockHash.parse(digits) catch { _ => fail BadRecording { reason: "\"$key\" is not a hash" } }
 }
 
 priv fn read_hex(object: std.json.Cursor, key: str) -> Vec<u8> fails { std.json.Bad, BadRecording } {

@@ -25,3 +25,15 @@ test "block hashes print as hex" {
     let hex = "ab${"00".repeat(31)}"
     assert "$hash" == hex && hash.to_hex() == hex
 }
+
+test "a block hash is read from 64 hex digits, small or capital, and nothing else" {
+    let text = "8c836dc298ea3d5741d532fecb4b86ae6f1a5208797b52ef4b12df1d28ec9bac"
+    let hash = BlockHash.parse(text)?
+    assert hash.to_hex() == text && hash.bytes[0] == 0x8c && hash.bytes[31] == 0xac
+    assert (try BlockHash.parse("8C836DC298EA3D5741D532FECB4B86AE6F1A5208797B52EF4B12DF1D28EC9BAC")) == .Ok(hash)
+    assert parse_hash(text)? == hash.bytes
+    for other in [
+        "", "${text[1..]}", "${text[2..]}", "0$text", "00$text", "0x${text[2..]}", " ${text[1..]}", "${text[1..]}\n",
+        "g${text[1..]}", "é${text[2..]}",
+    ] { assert (try BlockHash.parse(other)) == .Err(BadHash {}) }
+}

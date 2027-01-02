@@ -74,7 +74,5 @@ priv fn read_node(mut r: std.bytes.Reader) -> Node fails { BadKey, albatross_lig
 }
 
 priv fn read_value(mut r: std.bytes.Reader) -> Vec<u8> fails { albatross_light.block.DecodeError } {
-    let len = albatross_light.block.read_u64(mut r)?
-    let .Some(bytes) = r.take(len) else { fail .UnexpectedEnd }
-    bytes.to_vec()
+    albatross_light.block.read_byte_vec(mut r)?.to_vec()
 }

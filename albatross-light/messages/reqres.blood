@@ -198,20 +198,20 @@ priv fn read_response(mut r: std.bytes.Reader, request: Request) -> Response
     match request {
         .Head => .Head(Heads {
             number: albatross_light.block.read_u32(mut r)?
-            head: read_block_hash(mut r)?
-            macro_head: read_block_hash(mut r)?
-            election_head: read_block_hash(mut r)?
+            head: albatross_light.block.read_block_hash(mut r)?
+            macro_head: albatross_light.block.read_block_hash(mut r)?
+            election_head: albatross_light.block.read_block_hash(mut r)?
         }),
         .MacroChain { max_epochs, .. } => {
             if read_error(mut r)? { return .Unknown }
             let count = albatross_light.block.read_u64(mut r)?
             if count > max_epochs.to_u64() { fail Failure.Garbled }
             let epochs: Vec<albatross_light.block.BlockHash> = albatross_light.block.claimed_vec(r, count, 32)
-            for _ in 0..count { epochs.push(read_block_hash(mut r)?) }
+            for _ in 0..count { epochs.push(albatross_light.block.read_block_hash(mut r)?) }
             let checkpoint: Option<albatross_light.block.Checkpoint> = if albatross_light.block.read_option(mut r)? {
                 .Some(albatross_light.block.Checkpoint {
                     block_number: albatross_light.block.read_u32(mut r)?
-                    hash: read_block_hash(mut r)?
+                    hash: albatross_light.block.read_block_hash(mut r)?
                 })
             } else {
                 .None
@@ -237,7 +237,7 @@ priv fn read_response(mut r: std.bytes.Reader, request: Request) -> Response
         .Accounts(keys) => {
             if read_error(mut r)? { return .Unknown }
             let proven = albatross_light.trie.read_proof(mut r, keys) catch { _ => fail Failure.Garbled }
-            .Accounts { block: read_block_hash(mut r)?, root: proven.root, values: proven.values }
+            .Accounts { block: albatross_light.block.read_block_hash(mut r)?, root: proven.root, values: proven.values }
         }
         .Receipts { .. } => {
             let count = albatross_light.block.read_u64(mut r)?
@@ -291,12 +291,6 @@ priv fn read_error(mut r: std.bytes.Reader) -> bool fails { albatross_light.bloc
     let is_error = albatross_light.block.read_variant(mut r, 2)? == 1
     if is_error { let _ = albatross_light.block.read_u32(mut r)? }
     is_error
-}
-
-priv fn read_block_hash(mut r: std.bytes.Reader) -> albatross_light.block.BlockHash
-    fails { albatross_light.block.DecodeError }
-{
-    albatross_light.block.BlockHash { bytes: albatross_light.block.read_hash(mut r)? }
 }
 
 priv fn read_block(mut r: std.bytes.Reader) -> albatross_light.block.Block

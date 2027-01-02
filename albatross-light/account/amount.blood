@@ -6,7 +6,7 @@ pub const LUNA_PER_NIM: u64 = 100_000
 
 /// The largest amount that can be written down at all, the largest integer that JavaScript numbers are safe
 /// for. = `Coin::MAX_SAFE_VALUE`
-pub const MAX_AMOUNT: u64 = 9_007_199_254_740_991
+pub const MAX_AMOUNT: u64 = albatross_light.block.MAX_COIN
 
 /// The text is no amount: digits, and perhaps a point and one to five more.
 @derive(Copy, Eq, Show)

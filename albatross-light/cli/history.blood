@@ -92,7 +92,7 @@ priv fn chosen_hash(sought: Sought) -> albatross_light.transaction.TransactionHa
 /// Reads the hash of a transaction that the user gave.
 pub fn read_hash(text: str) -> albatross_light.transaction.TransactionHash fails { Unusable } {
     albatross_light.transaction.TransactionHash.parse(text) catch {
-        albatross_light.transaction.BadHash {} =>
+        albatross_light.block.BadHash {} =>
             fail Unusable { reason: "${quoted(text)} is not a hash: it has to have 64 hex digits" }
     }
 }

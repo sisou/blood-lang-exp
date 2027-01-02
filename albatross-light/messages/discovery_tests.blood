@@ -23,7 +23,7 @@ priv fn dial() -> Discovery {
 priv fn signed_contact(identity: albatross_light.noise.Identity, addresses: Vec<Vec<u8>>, rest: [u8]) -> Vec<u8> {
     let contact: Vec<u8> = []
     albatross_light.block.push_varint(mut contact, addresses.len())
-    for address in addresses { push_byte_vec(mut contact, address) }
+    for address in addresses { albatross_light.block.push_byte_vec(mut contact, address) }
     contact.push_bytes(identity.id().key)
     contact.push_bytes(rest)
     let signed = contact.clone()

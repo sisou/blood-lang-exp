@@ -6,7 +6,7 @@ priv fn bytes_of(c: std.json.Cursor, key: str) -> Vec<u8> fails { std.json.Bad, 
     std.enc.hex_decode_vec(c.field(key)?.as_str()?)?
 }
 
-priv fn hash_of(c: std.json.Cursor, key: str) -> TransactionHash fails { std.json.Bad, BadHash } {
+priv fn hash_of(c: std.json.Cursor, key: str) -> TransactionHash fails { std.json.Bad, albatross_light.block.BadHash } {
     TransactionHash.parse(c.field(key)?.as_str()?)?
 }
 

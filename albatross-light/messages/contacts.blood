@@ -44,7 +44,7 @@ priv fn read_contact(mut r: std.bytes.Reader) -> Option<Contact> fails { albatro
     let count = albatross_light.block.read_u64(mut r)?
     let addresses: Vec<albatross_light.transport.Address> = []
     for _ in 0..count {
-        let address = read_byte_vec(mut r)?
+        let address = albatross_light.block.read_byte_vec(mut r)?
         if count > MAX_ADDRESSES { continue }
         if albatross_light.transport.Address.from_bytes(address) is .Some(known) { addresses.push(known) }
     }
@@ -53,11 +53,11 @@ priv fn read_contact(mut r: std.bytes.Reader) -> Option<Contact> fails { albatro
     if albatross_light.block.read_option(mut r)? {
         // The address of its validator, and the validator's signature.
         if r.skip(20) is .None { fail .UnexpectedEnd }
-        let _ = read_byte_vec(mut r)?
+        let _ = albatross_light.block.read_byte_vec(mut r)?
     }
     let timestamp = albatross_light.block.read_u64(mut r)?
     let end = r.pos()
-    let signature = read_byte_vec(mut r)?
+    let signature = albatross_light.block.read_byte_vec(mut r)?
     if count > MAX_ADDRESSES || !is_signed(id, CONTACT_TAG, r.view_of()[start..end], signature) { return .None }
     addresses.retain { address => address.id is .None || address.id == .Some(id) }
     for address in mut addresses { address.id = .None }
@@ -86,7 +86,7 @@ priv fn tagged(tag: u8, bytes: [u8]) -> Vec<u8> {
 
 /// Appends our signature.
 priv fn push_signature(mut out: Vec<u8>, identity: albatross_light.noise.Identity, tag: u8, bytes: [u8]) {
-    push_byte_vec(mut out, identity.sign(tagged(tag, bytes)))
+    albatross_light.block.push_byte_vec(mut out, identity.sign(tagged(tag, bytes)))
 }
 
 /// Whether the node made this signature, which comes from others and can have any length.
@@ -97,14 +97,3 @@ priv fn is_signed(id: albatross_light.noise.PeerId, tag: u8, bytes: [u8], signat
     id.verifies(tagged(tag, bytes), fixed)
 }
 
-/// Bytes with their number before them.
-priv fn read_byte_vec(mut r: std.bytes.Reader) -> [u8] fails { albatross_light.block.DecodeError } {
-    let len = albatross_light.block.read_u64(mut r)?
-    let .Some(bytes) = r.take(len) else { fail .UnexpectedEnd }
-    bytes
-}
-
-priv fn push_byte_vec(mut out: Vec<u8>, bytes: [u8]) {
-    albatross_light.block.push_varint(mut out, bytes.len())
-    out.push_bytes(bytes)
-}
