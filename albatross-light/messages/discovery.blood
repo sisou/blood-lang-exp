@@ -35,6 +35,8 @@ pub enum DiscoveryError {
     BadContact
     /// The node didn't sign our nonce.
     BadSignature
+    /// The node opened a second stream for the handshake. `Discovery` reads one, and whoever has it notices another.
+    Repeated
 }
 
 /// What the node has to send next.

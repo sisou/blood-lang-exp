@@ -164,6 +164,12 @@ priv fn read_proposal(
     let .Some(index) = agreed else { return }
     let use_of: Use = match index { 0 => .Ping, 1 => .Discovery, 2 => .Request, _ => .Gossip }
     let rest = std.mem.take(mut p.inbound[i].proposal)
+    if use_of == .Discovery {
+        // Upstream ends a connection whose node opens this stream a second time, so no node of its kind does. The first
+        // one may have ended in the middle of a message, and nothing on a new one could be read after that.
+        if p.heard_discovery { fail .Discovery(.Repeated) }
+        p.heard_discovery = true
+    }
     if use_of != .Request {
         p.inbound[i].until = std.u64.MAX
         // One stream is enough for each of the others. A new one takes the place of the old one.

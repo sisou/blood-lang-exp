@@ -103,6 +103,8 @@ pub struct Peer {
     /// Our stream for it. This number and that of the stream for gossip are 0 as long as there is no stream.
     /// Whatever is done to stream 0 has no effect.
     priv discovery_stream: u32
+    /// Whether the node has opened its stream for it. There is only one for each connection.
+    priv heard_discovery: bool
 
     priv subscription: albatross_light.gossipsub.Subscription
     /// The version of gossip that the node wants to speak, once it has said so.
@@ -143,6 +145,7 @@ pub fn Peer.open(setup: Setup, now: u64) -> Peer {
         address: setup.address.clone()
         discovery: []
         discovery_stream: 0
+        heard_discovery: false
         subscription: albatross_light.gossipsub.Subscription.new(TOPIC, MAX_ANNOUNCEMENT, TRANSACTIONS)
         gossip_protocol: .None
         gossip_stream: 0

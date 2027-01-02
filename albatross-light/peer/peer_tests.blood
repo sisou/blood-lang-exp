@@ -118,6 +118,34 @@ test "a node that refuses the discovery handshake or gives it up is left" {
     }
 }
 
+test "a node that opens a second stream for discovery is left" {
+    // During the handshake or after it, while its first one is open, and after that has ended in the middle of a
+    // message or at the end of one.
+    for case in 0..5u64 {
+        let l = if case == 0 { begun(std.u64.MAX)? } else { joined(std.u64.MAX)? }
+        match case {
+            2 => l.node.finish(NODE_DISCOVERY)
+            3 => l.node.reset(NODE_DISCOVERY)
+            4 => {
+                l.node.send(NODE_DISCOVERY, unhex(albatross_light.testkit.HANDSHAKE)[..5])
+                l.node.reset(NODE_DISCOVERY)
+            }
+            _ => {}
+        }
+        l.run()?
+        let _ = l.node.open(albatross_light.messages.DISCOVERY)
+        assert (try l.run()) == .Err(.Discovery(.Repeated))
+        assert l.events.is_empty()
+        check_ended(mut l, .Discovery(.Repeated))
+    }
+    // A stream that isn't agreed on to be for discovery is none.
+    let l = joined(std.u64.MAX)?
+    let _ = l.node.open("/nimiq/discovery/0.0.2")
+    l.run()?
+    assert l.events.is_empty()
+    l.wait(START + 30 * SECOND)?
+}
+
 test "the streams for discovery can end after the handshake" {
     let l = joined(std.u64.MAX)?
     // What the node says on those of ours that it only has to listen to doesn't matter either.
