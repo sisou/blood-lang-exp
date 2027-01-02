@@ -30,7 +30,7 @@ priv fn follow(plan: Follow) -> u8
     let session = open_session(move start)?
     let status = watch(mut session, plan) catch {
         std.sys.IoError { kind, .. } => {
-            complain("cannot go on: ${kind.message()}")
+            complain(stuck(kind))
             1
         }
     }
@@ -184,12 +184,8 @@ priv fn status_lines(
         return [if number < log.from { "catching up" } else { "catching up: ${head_text(chain)}" }]
     }
     if !changed { return [] }
-    match now {
-        .Synced => ["synced: ${head_text(chain)}"],
-        // Either the chain stands still, or the clock is wrong.
-        .Stalled => ["the latest block is more than a minute old by the clock of this computer: ${head_text(chain)}"],
-        _ => ["agrees with too few nodes to be sure: ${head_text(chain)}"],
-    }
+    // The words of `shell` and of the page for the same thing.
+    [progress_text(now, chain, log.from)]
 }
 
 priv fn head_text(chain: albatross_light.chain.Blockchain) -> str {

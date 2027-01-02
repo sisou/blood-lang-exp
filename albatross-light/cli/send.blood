@@ -150,7 +150,7 @@ priv fn bad_transfer_text(why: albatross_light.transaction.BadTransfer) -> str {
 priv fn make_payment(mut s: Session, plan: Plan) -> u8 needs { System } fails { Stop } {
     let (signed, head) = prepare_payment(mut s, plan) catch {
         Unusable { reason } => return refuse(reason)
-        std.sys.IoError { kind, .. } => return refuse("cannot go on: ${kind.message()}")
+        std.sys.IoError { kind, .. } => return refuse(stuck(kind))
         why => {
             complain("nothing was sent")
             fail why

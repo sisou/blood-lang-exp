@@ -149,7 +149,7 @@ priv fn perform(args: Args) -> u8 needs { System } {
         }
     } catch {
         std.sys.IoError { kind, .. } => {
-            complain("cannot go on: ${kind.message()}")
+            complain(stuck(kind))
             1
         }
     }
@@ -157,6 +157,9 @@ priv fn perform(args: Args) -> u8 needs { System } {
 
 /// Says on standard error what went wrong.
 priv fn complain(what: str) needs { std.sys.Stdio } { insist("albatross-light: $what\n") }
+
+/// What to complain of when reading or writing has failed, so that nothing more can be done or told.
+priv fn stuck(kind: std.sys.IoKind) -> str { "cannot go on: ${kind.message()}" }
 
 /// Writes something to standard error that the user has to know. If that fails, for example because nobody reads it any
 /// more, it goes to standard output. If that fails as well, the exit status has to do.

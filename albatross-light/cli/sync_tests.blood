@@ -390,7 +390,7 @@ test "a new status is told at once, and the progress once in a second" {
             "10: waiting for nodes"
             "11: catching up: block 456 in epoch 2"
             "21: catching up: block 457 in epoch 3"
-            "51: agrees with too few nodes to be sure: block 457 in epoch 3"
+            "51: too few nodes agree to be sure: block 457 in epoch 3"
             "91: synced: block 457 in epoch 3"
             "101: the latest block is more than a minute old by the clock of this computer: block 457 in epoch 3"
             "121: waiting for nodes"

@@ -38,7 +38,7 @@ priv fn follow_payment(
     let p = Followed { question, fee: plan.deal.fee, last, due: std.sys.Clock.now() + GRACE }
     let status = try { watch_payment(mut s, mut p)? } catch {
         std.sys.IoError { kind, .. } => {
-            complain("cannot go on: ${kind.message()}")
+            complain(stuck(kind))
             // The client doesn't say any more whether a node has got it.
             p.is_sent = true
             // A session doesn't get far after that either.

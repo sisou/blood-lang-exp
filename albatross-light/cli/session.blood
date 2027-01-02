@@ -88,7 +88,7 @@ priv fn in_session(network: Network, reach: Reach, task: Task) -> u8
         // Whoever reads the answer has seen enough of it.
         std.sys.IoError { kind: .BrokenPipe, .. } => 1
         std.sys.IoError { kind, .. } => {
-            complain("cannot go on: ${kind.message()}")
+            complain(stuck(kind))
             1
         }
         why => {

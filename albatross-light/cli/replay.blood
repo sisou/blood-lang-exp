@@ -76,7 +76,7 @@ priv fn replay_recording(
             .Queries(queries) => {
                 done.skipped += 1
                 done.questions += queries.len()
-                "${pad_start("$number", 5)}  query            ${count_of(queries.len(), "question")} skipped\n"
+                "${pad_start("$number", 5)}  query            ${counted(queries.len(), "question")} skipped\n"
             }
             .Change(change) => {
                 let block = change.read_block()
@@ -138,8 +138,6 @@ priv fn push_difference(mut out: str, what: str, ours: str, upstream: str) {
 priv fn summary(what: str, tally: Tally) -> str {
     let verdict = if tally.different == 0 { "all as upstream" } else { "${tally.different} NOT as upstream" }
     let seconds = std.text.fmt_f64_fixed(tally.ns.to_f64() / 1_000_000_000.0, 2)
-    let skipped = "${count_of(tally.questions, "question")} in ${count_of(tally.skipped, "step")} skipped"
-    "$what: ${count_of(tally.steps, "step")} replayed in $seconds s, $verdict; $skipped\n"
+    let skipped = "${counted(tally.questions, "question")} in ${counted(tally.skipped, "step")} skipped"
+    "$what: ${counted(tally.steps, "step")} replayed in $seconds s, $verdict; $skipped\n"
 }
-
-priv fn count_of(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
