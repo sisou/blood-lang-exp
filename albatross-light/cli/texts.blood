@@ -89,26 +89,42 @@ priv fn read_addresses(operands: Vec<str>) -> Vec<albatross_light.account.Addres
     let addresses: Vec<albatross_light.account.Address> = []
     let start: u64 = 0
     while start < words.len() {
-        let end = start
-        let length: u64 = 0
-        while end < words.len() && length < 36 {
-            length += words[end].len()
-            end += 1
-        }
+        let (end, length) = address_end(words, start)
         if (try albatross_light.account.Address.parse(std.text.join(words[start..end].to_vec(), " "))) is .Ok(address) {
             addresses.push(address)
             start = end
             continue
         }
-        // If a part is missing, the next address has made up for it. That one isn't to blame.
+        // If a part is missing, the next address has made up for it. That one isn't to blame. But there can be `NQ` in
+        // the middle of an address that is merely wrong. So the words are cut where an address begins that is right.
+        // If there is none, they are one address if they are as long as one and the next one or nothing follows.
+        let is_whole = length == 36 && (end == words.len() || begins_address(words[end]))
+        let (sound, first): (Option<u64>, Option<u64>) = (.None, .None)
         for i in start + 1..end {
-            if std.text.ascii_upper_str(words[i]).starts_with("NQ") {
-                end = i
-                break
-            }
+            if !begins_address(words[i]) { continue }
+            if first is .None { first = .Some(i) }
+            if sound is .None && is_address_at(words, i) { sound = .Some(i) }
         }
-        let _ = read_address(std.text.join(words[start..end].to_vec(), " "))?
+        let cut = sound ?? (if is_whole { end } else { first ?? end })
+        let _ = read_address(std.text.join(words[start..cut].to_vec(), " "))?
         return []
     }
     addresses
 }
+
+/// Where the address ends that begins with the word at `start`, if it is one, and how many characters it has then.
+priv fn address_end(words: Vec<str>, start: u64) -> (u64, u64) {
+    let (end, length) = (start, 0u64)
+    while end < words.len() && length < 36 {
+        length += words[end].len()
+        end += 1
+    }
+    (end, length)
+}
+
+priv fn is_address_at(words: Vec<str>, start: u64) -> bool {
+    let (end, _) = address_end(words, start)
+    (try albatross_light.account.Address.parse(std.text.join(words[start..end].to_vec(), " "))).is_ok()
+}
+
+priv fn begins_address(word: str) -> bool { std.text.ascii_upper_str(word).starts_with("NQ") }

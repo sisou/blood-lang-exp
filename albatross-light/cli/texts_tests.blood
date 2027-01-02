@@ -118,3 +118,22 @@ test "a word is named that makes an address wrong, and the right one is blamed" 
         assert addresses_in(operands.split(" ")) == [why.clone()]
     }
 }
+
+test "an address that is wrong is blamed as a whole if it has NQ in the middle" {
+    // The address of the test above with other check digits.
+    let wrong = "NQ00 NNST BDDM NQ24 1DDM NNST BDDM NNST BDDM"
+    let why = "\"$wrong\" is not an address: its check digits don't fit, so something in it is wrong"
+    for operands in ["$wrong", "$wrong $ONE", "$ONE $wrong", "$ONE $wrong $TWO"] {
+        assert addresses_in(operands.split(" ")) == [why.clone()] && addresses_in([operands.clone()]) == [why.clone()]
+    }
+    let small = std.text.lower(wrong)
+    assert addresses_in(small.split(" ")) == [why.replace(wrong, small)]
+    // An address that lacks its end has none of that. The start of the next one has filled it up, and isn't blamed.
+    let short = wrong[..39].clone()
+    let length = "\"$short\" is not an address: it has to have 36 characters, not counting spaces"
+    for operands in ["$short $ONE", "$short $ONE $TWO", "$TWO $short $ONE"] {
+        assert addresses_in(operands.split(" ")) == [length.clone()]
+    }
+    // What follows it is neither an address nor the rest of one, so a part of it may as well be missing.
+    assert addresses_in("$wrong x".split(" ")) == ["\"NQ00 NNST BDDM\" is not an address: ${length.split(": ")[1]}"]
+}
