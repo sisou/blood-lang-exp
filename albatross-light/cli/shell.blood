@@ -75,6 +75,8 @@ priv fn serve_user(mut s: Session, plan: Visit) -> u8 needs { System } fails { S
         s.worst = std.num.max(s.worst, status)
         // Nobody asks for these any more.
         s.found.clear()
+        // The command has told why: the nodes are on a chain that this program doesn't know.
+        if s.is_over { return 1 }
         if s.signal is .Some(_) && !goes_on(s) {
             // Whatever was shown until then may be fine, but the other lines aren't done any more.
             if status == 0 { complain("stopped") }

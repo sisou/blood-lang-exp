@@ -29,6 +29,9 @@ priv struct Session {
     report: Report
     /// The highest exit status of what was done so far, if the session is for more than one thing.
     worst: u8 = 0
+    /// Whether the chain has turned out to be another one than this program knows, and a command has told that itself
+    /// instead of failing with `Stop.WrongChain`. No other command is done after that.
+    is_over: bool = false
 }
 
 /// Why a command can't go on.
@@ -140,7 +143,7 @@ pub fn network_word(network: Network) -> str {
 
 /// Whether the session goes on once the present command has ended: only with a user, and then Ctrl-C is just about that
 /// command.
-priv fn goes_on(s: Session) -> bool { s.has_user && s.signal != .Some(.Term) }
+priv fn goes_on(s: Session) -> bool { s.has_user && s.signal != .Some(.Term) && !s.is_over }
 
 /// Lets the client work until it is up to date. Questions can be asked from then on.
 priv fn catch_up(mut s: Session) needs { System } fails { Stop, std.sys.IoError } {

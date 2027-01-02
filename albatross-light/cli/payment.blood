@@ -44,24 +44,33 @@ priv fn follow_payment(
             // A session doesn't get far after that either.
             return leave_open(s, plan, hash, p, false)
         }
-        why => {
-            // The last things that the client has found out may be all that there is to know.
-            let end = tell_findings(mut s, mut p)
-            if end is .Some(status) && status != 0 { complain("stopped") }
-            end ?? {
-                end_early(mut s, why)
-                // Unless the program ends now, a node gets what is on its way to it, also if that wasn't told yet.
-                let is_out = s.client.forget_question(question)
-                if is_out && (why != .Interrupted || goes_on(s)) { p.is_sent = true }
-                return leave_open(s, plan, hash, p, goes_on(s))
-            }
-        }
+        why => stop_following(mut s, mut p, why) ?? return leave_open(s, plan, hash, p, goes_on(s))
     }
     if status == UNSURE {
         complain("don't send it again before you know what became of it. This looks it up:")
         insist("${search_command(plan, hash, goes_on(s))}\n")
     }
     status
+}
+
+/// Ends the work on a payment for this reason. Returns the exit status if it's certain what has become of the payment.
+/// Otherwise `p` says whether a node may have got it.
+///
+/// The reason isn't passed on, so that the user learns about the payment first. A wrong chain ends a session all the
+/// same, as it does in every other command: `Session.is_over` says so.
+priv fn stop_following(mut s: Session, mut p: Followed, why: Stop) -> Option<u8> needs { System } {
+    // The last things that the client has found out may be all that there is to know.
+    let end = tell_findings(mut s, mut p)
+    if why is .WrongChain(_) { s.is_over = true }
+    if end is .Some(status) {
+        if why is .WrongChain(_) { end_early(mut s, why) } else if status != 0 { complain("stopped") }
+        return end
+    }
+    end_early(mut s, why)
+    // Unless the program ends now, a node gets what is on its way to it, also if that wasn't told yet.
+    let is_out = s.client.forget_question(p.question)
+    if is_out && (why != .Interrupted || goes_on(s)) { p.is_sent = true }
+    .None
 }
 
 /// Tells what the user has to know if `send` ends before it's certain what becomes of the payment. Returns the exit

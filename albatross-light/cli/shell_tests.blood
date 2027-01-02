@@ -260,6 +260,52 @@ test "if the session ends with a payment, the command that looks it up is one fo
     }
 }
 
+test "a wrong chain that is found while a payment is followed ends the session" {
+    // The client is sure of what became of the payment at that moment, or it isn't.
+    for end in [100 * SECOND, std.u64.MAX] {
+        provide { Sandbox, ConsoleInput, Script([(0, .Type("status\nstatus\n"))]) } {
+            found_payments(1, 462, end)?
+            let s = session_among(1)?
+            defer s.client.close()
+            catch_up(mut s)?
+            s.has_user = true
+            let plan = plan_for(12_50000, PAID)?
+            let signed = sign_payment(plan, 462, s.client.chain().policy())?
+            let hash = signed.hash
+            let p = Followed { question: s.client.pay(signed, 462), fee: 138, last: 502, due: std.u64.MAX }
+            // After five seconds, it is in a block, and later it is final.
+            let until = std.sys.Clock.now() + if end == std.u64.MAX { 5 * SECOND } else { 60 * SECOND }
+            while std.sys.Clock.now() < until { go_on(mut s, .Some(until))? }
+            std.sys.Stdio.Capture.clear_stderr()
+            assert goes_on(s)
+            let wrong = albatross_light.block.BlockHash { bytes: [7; 32] }
+            let status = stop_following(mut s, mut p, .WrongChain(wrong)) ?? leave_open(s, plan, hash, p, goes_on(s))
+            let told = std.sys.Stdio.Capture.stderr_text()?
+            let sent = "handed to nodes over 1 connection\n"
+            let why = "albatross-light: the chain has an election block that isn't the one this program knows: "
+            assert told.starts_with("$sent$why${"07".repeat(32)}\n")
+            if end == std.u64.MAX {
+                assert status == UNSURE && p.is_sent
+                // The command that looks it up is one for the shell outside, as this session ends.
+                let command = "albatross-light transaction unit ${hash.to_hex()}"
+                assert told.ends_with("is final, and only if this doesn't find it then:\n$command\n")
+            } else {
+                assert status == 0 && told.len() == sent.len() + why.len() + 65
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("final             it has arrived in block 463\n")
+            }
+            assert s.is_over && !goes_on(s)
+            // Of the lines that were typed, one is still done: the session only looks after a command.
+            std.sys.Stdio.Capture.clear_stderr()
+            let before = std.sys.Stdio.Capture.stdout_text()?.len()
+            let visit = Visit { network: .Unit, reach: plan.reach.clone() }
+            let ended: Option<u8> = try serve_user(mut s, visit)
+            assert ended == .Some(1)
+            let shown = std.sys.Stdio.Capture.stdout_text()?[before..].clone()
+            assert shown.split("last final block").len() == 2
+        }
+    }
+}
+
 test "a line that the user has given up is never done" {
     // The program has got the line already, but hasn't seen Enter.
     let pay = "send --key key --to '$PAID' --amount 12.5 --yes"
