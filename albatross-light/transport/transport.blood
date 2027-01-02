@@ -51,6 +51,11 @@ priv const SECOND: u64 = 1_000_000_000
 priv const LOOKUP_TIME: u64 = 10 * SECOND
 /// How long to try each address of a host.
 priv const CONNECT_TIME: u64 = 5 * SECOND
+/// How many addresses of a host are tried. = `MAX_DIAL_ATTEMPTS` of libp2p's DNS transport
+priv const MAX_ATTEMPTS: u64 = 16
+/// How long it may take in all until a connection is open, however many addresses its host has. Upstream gives a dial
+/// as long, see `timeout` in `network-libp2p/src/swarm.rs`.
+priv const DIAL_TIME: u64 = 20 * SECOND
 /// For TLS and the upgrade together.
 priv const HANDSHAKE_TIME: u64 = 10 * SECOND
 /// How long a server may take no bytes while there are some for it.
@@ -78,6 +83,10 @@ priv struct Conn {
     priv closing: bool
     /// The addresses that weren't tried yet, the next one last.
     priv targets: Vec<std.sys.SocketAddr>
+    /// How many were tried.
+    priv attempts: u64
+    /// When to give up if it isn't open by then.
+    priv dial_until: u64
     priv fd: Option<std.os.Fd>
     /// The state machines, once there is a connection: none or one.
     priv pipe: Vec<Pipe>
@@ -143,6 +152,8 @@ pub fn Transport.dial(mut t: Transport, address: Address) -> u64 needs { Service
         stage: .Lookup
         closing: false
         targets: []
+        attempts: 0
+        dial_until: now + DIAL_TIME
         fd: .None
         pipe: Vec.new_linear()
         deadline: now + LOOKUP_TIME
@@ -293,7 +304,8 @@ priv fn Transport.end_lookup(mut t: Transport, id: u64, found: Vec<str>) needs {
 /// Tries the next address of a connection. If there is none, it ends for the given reason.
 priv fn Transport.connect_next(mut t: Transport, i: u64, move why: Why) needs { Services } {
     t.conns[i].stage = .Connect
-    while (try t.conns[i].targets.pop()).ok() is .Some(target) {
+    while t.conns[i].attempts < MAX_ATTEMPTS && (try t.conns[i].targets.pop()).ok() is .Some(target) {
+        t.conns[i].attempts += 1
         match move (try t.start_socket(i, target)) {
             .Ok(_) => return,
             // That there is no way for IPv6 says less than why the IPv4 address before it failed.
@@ -323,7 +335,7 @@ priv fn Transport.start_socket(mut t: Transport, i: u64, target: std.sys.SocketA
         .None => {}
     }
     t.conns[i].watches_room = true
-    t.conns[i].deadline = std.sys.Clock.now() + CONNECT_TIME
+    t.conns[i].deadline = std.num.min(std.sys.Clock.now() + CONNECT_TIME, t.conns[i].dial_until)
 }
 
 /// Closes the socket of a connection, if it has one.
@@ -369,7 +381,7 @@ priv fn Transport.begin_pipe(mut t: Transport, i: u64) needs { Services } fails 
     let handshake = if address.secure { t.start_tls(address.host, random[16..48])? } else { Vec.new_linear() }
     t.conns[i].pipe.push_linear(Pipe.open(address, nonce, move handshake))
     t.conns[i].stage = t.conns[i].pipe[0].stage()
-    t.conns[i].deadline = std.sys.Clock.now() + HANDSHAKE_TIME
+    t.conns[i].deadline = std.num.min(std.sys.Clock.now() + HANDSHAKE_TIME, t.conns[i].dial_until)
 }
 
 /// TLS that wants to see a certificate for the host.
@@ -487,7 +499,8 @@ priv fn Transport.expire(mut t: Transport) needs { Services } {
             continue
         }
         match t.conns[i].stage {
-            .Connect => {
+            // The time for one address is over, not that for all of them.
+            .Connect if now < t.conns[i].dial_until => {
                 t.close_socket(i)
                 t.connect_next(i, .TimedOut { stage: .Connect })
             }
