@@ -30,14 +30,15 @@ pub fn Address.parse(text: str) -> Address fails { BadAddress } {
     } else {
         fail refusal
     }
-    let host = parts[2].clone()
-    let sound = match parts[1] {
-        "ip4" => (try std.sys.Ipv4Addr.parse(host)).is_ok(),
-        "ip6" => (try std.sys.Ipv6Addr.parse(host)).is_ok(),
-        "dns" | "dns4" | "dns6" => is_dns_name(host),
-        _ => false,
+    // An IP address is kept in the one spelling that `from_bytes` gives it too, so that two addresses of one place are
+    // equal, as they are for upstream, which keeps the number. A name stays as it was written, as it does there.
+    let host = match parts[1] {
+        "ip4" => "${std.sys.Ipv4Addr.parse(parts[2]) catch { _ => fail refusal }}",
+        "ip6" => "${std.sys.Ipv6Addr.parse(parts[2]) catch { _ => fail refusal }}",
+        "dns" | "dns4" | "dns6" if is_dns_name(parts[2]) => parts[2].clone(),
+        _ => fail refusal,
     }
-    if port == 0 || !sound { fail refusal }
+    if port == 0 { fail refusal }
     Address { host, port, secure }
 }
 

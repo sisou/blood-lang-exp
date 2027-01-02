@@ -241,6 +241,29 @@ test "no more than sixteen addresses of a host are tried" {
     }
 }
 
+test "a host whose name no certificate can be for is not called" {
+    provide { Network } {
+        let s = server(9000)?
+        defer s.stop()
+        let t = client()?
+        defer t.shutdown()
+        let label = "x".repeat(64)
+        for name in ["a..b", "-x.example", "$label.example"] {
+            std.sys.DnsTable.set(name, ["127.0.0.1"])
+            assert Address.parse("/dns4/$name/tcp/9000/wss")?.host == name
+            let id = t.dial(Address { host: name.clone(), port: 9000, secure: true })
+            assert run(mut t, 1)? == [.Closed { id, why: .Unreachable { kind: .Invalid } }]
+            assert (try s.accept()).is_err()
+            // Without TLS, the name is as good as any other.
+            let id = t.dial(Address { host: name.clone(), port: 9000, secure: false })
+            assert run(mut t, 1)?.is_empty()
+            s.accept()?
+            t.close(id)?
+            assert run(mut t, 1)? == [.Closed { id, why: .Local }]
+        }
+    }
+}
+
 test "a silent server is given up" {
     provide { Network } {
         let s = server(9000)?

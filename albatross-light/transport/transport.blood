@@ -161,6 +161,12 @@ pub fn Transport.dial(mut t: Transport, address: Address) -> u64 needs { Service
         refused: false
     })
     let i = t.conns.len() - 1
+    // Some names that the resolver takes are none that a certificate can be for. Such a host can't be talked to at any
+    // of its addresses, so none is looked up or called. The reason is the one that `start_tls` would give.
+    if address.secure && (try tls.ServerName.parse(address.host)).is_err() {
+        t.end(i, .Unreachable { kind: .Invalid })
+        return id
+    }
     if (try std.sys.IpAddr.parse(address.host)) is .Ok(ip) {
         t.conns[i].targets.push(.from_ip(ip, address.port))
         t.connect_next(i, .NoAddress)

@@ -11,6 +11,20 @@ test "addresses are read" {
     assert Address.parse("/dns/example.com/tcp/80/ws")?.secure == false
 }
 
+test "an IP address has one spelling, and a name is kept as it was written" {
+    for (text, host) in [
+        ("/ip6/0:0:0:0:0:0:0:1/tcp/443/wss", "::1"), ("/ip6/2001:DB8:0:0::1/tcp/443/wss", "2001:db8::1"),
+        ("/ip6/::ffff:1.2.3.4/tcp/443/wss", "::ffff:1.2.3.4"), ("/ip4/203.0.113.7/tcp/443/wss", "203.0.113.7"),
+        ("/dns4/Seed1.Example.com/tcp/443/wss", "Seed1.Example.com"), ("/dns4/1.2.3.4/tcp/443/wss", "1.2.3.4"),
+    ] {
+        let address = Address.parse(text)?
+        assert address.host == host
+        // What nodes are told and what they tell is the same address.
+        assert Address.from_bytes(address.to_bytes()) == .Some(address.clone())
+    }
+    assert Address.parse("/ip6/0:0:0:0:0:0:0:1/tcp/443/wss")? == Address.parse("/ip6/::1/tcp/443/wss")?
+}
+
 test "other addresses are refused" {
     for text in [
         "", "/", "/dns4/a/tcp/443", "/dns4/a/tcp/0/ws", "/dns4/a/tcp/65536/ws", "/dns4/a/udp/1/ws",
