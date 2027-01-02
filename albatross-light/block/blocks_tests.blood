@@ -5,11 +5,15 @@ test "blocks decode and hash like upstream" {
         let raw = albatross_light.testkit.load("blocks.json")?
         let blocks = std.json.Cursor.new(raw).field("blocks")?
         let count: u64 = 0
+        // Those that are there for what they lack: micro blocks without a justification.
+        let bare: Vec<u64> = []
         while blocks.next_elem()? is .Some(c) {
-            check_description(Block.decode(bytes_of(c, "bytes")?)?, c)?
+            let block = Block.decode(bytes_of(c, "bytes")?)?
+            if block is .Micro(micro) && micro.justification is .None { bare.push(count) }
+            check_description(block, c)?
             count += 1
         }
-        assert count == 18
+        assert count == 18 && bare == [8, 17]
     }
 }
 
@@ -42,7 +46,7 @@ test "mutated blocks decode and verify like upstream" {
             assert c.field("verify")?.as_str()? == outcome(result)
             good += 1
         }
-        assert (good, bad) == (674, 196)
+        assert (good, bad) == (725, 215)
     }
 }
 

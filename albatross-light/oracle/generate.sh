@@ -14,7 +14,18 @@ oracle build --features network --bin albatross-light-oracle
 
 out="$here/../fixtures"
 mkdir -p "$out"
-for part in main test crypto unit accounts transactions messages history; do
+parts=(main test crypto unit accounts transactions messages history)
+jobs=()
+for part in "${parts[@]}"; do
     oracle run --quiet --features network --bin albatross-light-oracle -- "$part" "$out" &
+    jobs+=($!)
 done
-for job in $(jobs -p); do wait "$job"; done
+# All of them are waited for: one that still runs writes files, also after this script has ended.
+failed=()
+for i in "${!parts[@]}"; do
+    wait "${jobs[$i]}" || failed+=("${parts[$i]}")
+done
+if [ ${#failed[@]} -gt 0 ]; then
+    echo "failed, so their files may be old or incomplete: ${failed[*]}" >&2
+    exit 1
+fi

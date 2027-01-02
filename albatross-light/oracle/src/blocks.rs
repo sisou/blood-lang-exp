@@ -69,7 +69,8 @@ pub fn fixtures() -> Value {
         let rec = Recorder::new(NETWORK, &genesis, NOW);
         let lb = rec.light.read();
         samples.push(genesis.clone());
-        samples.push(w.micro(&lb, &genesis, Opts::default()));
+        let micro = w.micro(&lb, &genesis, Opts::default());
+        samples.push(micro.clone());
         samples.push(w.micro(&lb, &genesis, Opts {
             micro: Some(&|h| h.extra_data.clear()),
             ..Default::default()
@@ -105,10 +106,11 @@ pub fn fixtures() -> Value {
             samples.push(b);
         }
         // No justification at all.
-        let mut b = samples[samples.len() - 8].clone();
-        if let Block::Micro(m) = &mut b {
-            m.justification = None;
-        }
+        let mut b = micro;
+        let Block::Micro(m) = &mut b else {
+            unreachable!()
+        };
+        m.justification = None;
         samples.push(b);
     }
 
