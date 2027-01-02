@@ -43,6 +43,8 @@ priv struct HistoryQuestion {
     unsettled_at: Option<u64>
     /// What was told last.
     told: Option<Listing>
+    /// The hashes of its entries, which are those of the claims that they came from.
+    told_hashes: Vec<albatross_light.transaction.TransactionHash>
     /// What was said since then of blocks that don't count any more.
     revoked: Option<Finding>
 }
@@ -71,7 +73,7 @@ priv struct Listing {
 priv fn new_history_question(address: albatross_light.account.Address, count: u64) -> HistoryQuestion {
     HistoryQuestion {
         address, count, namers: [], errand: .None, first_at: .None, is_gathered: false, claims: new_claims()
-        changes: 0, changed_at: 0, unsettled_at: .None, told: .None, revoked: .None
+        changes: 0, changed_at: 0, unsettled_at: .None, told: .None, told_hashes: [], revoked: .None
     }
 }
 
@@ -289,13 +291,15 @@ priv fn choose(
 /// several, that's about the oldest.
 priv fn revoke_entries(mut q: HistoryQuestion, mut found: Vec<Finding>) {
     let .Some(told) = q.told else { return }
-    let gone = q.claims.all.filter { claim => claim.entry is .None && claim.fate is .Replaced | .Missed }
+    let all = q.claims.all
+    let gone = [place for place in 0..all.len() if all[place].entry is .None && all[place].fate is .Replaced | .Missed]
     if gone.is_empty() { return }
     let now: Option<Finding> = .None
-    for shown in told.entries {
-        let hash = shown.entry.hash()
-        if gone.find_index({ claim => claim.hash == hash }) is .Some(i) {
-            now = .Some(.Revoked { number: shown.entry.block_number, is_replaced: gone[i].fate is .Replaced })
+    for k in 0..told.entries.len() {
+        let hash = q.told_hashes[k]
+        if gone.find_index({ place => all[place].hash == hash }) is .Some(i) {
+            let number = told.entries[k].entry.block_number
+            now = .Some(.Revoked { number, is_replaced: all[gone[i]].fate is .Replaced })
         }
     }
     let .Some(finding) = now else { return }
@@ -324,16 +328,17 @@ priv fn tell_history(
         entries: [], unproven: 0, lost: 0, has_more: order.len() > q.count, is_growing: is_waiting
         is_last: is_settled && !is_waiting
     }
+    // The places of the entries. They are only copied if there is something to tell.
+    let shown: Vec<u64> = []
     for place in order {
-        if listing.entries.len() == q.count { break }
-        let .Some(entry) = all[place].entry else { continue }
-        let is_final = all[place].open_block is .None
-        listing.entries.push(Shown { entry: entry.clone(), is_final })
-        if !is_final { listing.is_last = false }
+        if shown.len() == q.count { break }
+        if all[place].entry is .None { continue }
+        shown.push(place)
+        if all[place].open_block is .Some(_) { listing.is_last = false }
     }
     count_missing(q, wanted, mut listing)
     if q.namers.any({ n => n.has_more && !is_discredited(q, n) }) { listing.has_more = true }
-    if q.told is .None && listing.entries.is_empty() {
+    if q.told is .None && shown.is_empty() {
         if !is_settled || is_waiting { return }
         // Nodes have named something, but it couldn't be found out whether any of it is right.
         if listing.has_more && listing.unproven == 0 && listing.lost == 0 {
@@ -342,13 +347,33 @@ priv fn tell_history(
             return
         }
     }
-    if q.told is .Some(told) && told == listing && q.revoked is .None { return }
+    if q.told is .Some(told) && q.revoked is .None && is_told(told, listing, all, shown) { return }
+    for place in shown {
+        if all[place].entry is .Some(entry) {
+            listing.entries.push(Shown { entry: entry.clone(), is_final: all[place].open_block is .None })
+        }
+    }
+    let hashes = [all[place].hash for place in shown]
     let Listing { entries, unproven, lost, has_more, is_growing, is_last } = listing.clone()
     q.told = .Some(listing)
+    q.told_hashes = hashes
     q.revoked = .None
     found.push(.History {
         address: q.address, entries, nodes: q.namers.len(), unproven, lost, has_more, is_growing, is_last
     })
+}
+
+/// Whether `told` is what there is to tell now: `rest` with the entries of the claims at these places.
+priv fn is_told(told: Listing, rest: Listing, all: Vec<Claim>, shown: Vec<u64>) -> bool {
+    let is_same = told.entries.len() == shown.len() && told.unproven == rest.unproven && told.lost == rest.lost
+        && told.has_more == rest.has_more && told.is_growing == rest.is_growing && told.is_last == rest.is_last
+    if !is_same { return false }
+    for k in 0..shown.len() {
+        let claim = all[shown[k]]
+        if told.entries[k].is_final != (claim.open_block is .None) { return false }
+        if !(claim.entry is .Some(entry) && entry == told.entries[k].entry) { return false }
+    }
+    true
 }
 
 /// Counts what isn't in the list although nodes have named it: what was given up, and what is still pursued.

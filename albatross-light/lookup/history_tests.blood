@@ -1745,3 +1745,51 @@ test "if nobody needs links to one block any more, those to another one are aske
         assert !s.asked.any { a => a.what == .Elections { head: 1096, blocks: [456] } }
     }
 }
+
+/// `rest` with the entries of the claims at these places: the whole list, as it is told.
+priv fn whole(rest: Listing, all: Vec<Claim>, shown: Vec<u64>) -> Listing {
+    let listing = Listing { entries: [], ..rest }
+    for place in shown {
+        if all[place].entry is .Some(entry) {
+            listing.entries.push(Shown { entry: entry.clone(), is_final: all[place].open_block is .None })
+        }
+    }
+    listing
+}
+
+test "a list is told again if anything in it differs from the last one, and only then" {
+    // Three proven claims, the second one in a block that can still be replaced.
+    let entries = [entry_in(1122, transfer(1, 1, 9)), entry_in(1121, transfer(2, 1, 9)), entry_in(1120, transfer(3, 1, 9))]
+    let claims: Vec<Claim> = []
+    for entry in entries {
+        let claim = new_claim(entry.hash(), .Some(entry.block_number), [1])
+        claim.entry = .Some(entry.clone())
+        claims.push(claim)
+    }
+    claims[1].open_block = .Some(Place { number: 1121, hash: albatross_light.block.BlockHash { bytes: [7; 32] } })
+    let rest = Listing { entries: [], unproven: 1, lost: 2, has_more: false, is_growing: false, is_last: false }
+    let told = whole(rest, claims, [0, 1])
+    assert is_told(told, rest, claims, [0, 1])
+    // Other entries, fewer, more, or the same in another order.
+    let others: Vec<Vec<u64>> = [[0, 2], [0], [0, 1, 2], [1, 0], []]
+    for shown in others { assert !is_told(told, rest, claims, shown) && told != whole(rest, claims, shown) }
+    // Each of the numbers and marks beside them.
+    let marked: Vec<Listing> = [
+        Listing { entries: [], unproven: 0, ..rest }, Listing { entries: [], lost: 3, ..rest }
+        Listing { entries: [], has_more: true, ..rest }, Listing { entries: [], is_growing: true, ..rest }
+        Listing { entries: [], is_last: true, ..rest }
+    ]
+    for other in marked { assert !is_told(told, other, claims, [0, 1]) && told != whole(other, claims, [0, 1]) }
+    // An entry whose block has become final, or can be replaced now.
+    for place in 0..2u64 {
+        let changed = claims.clone()
+        changed[place].open_block =
+            if place == 1 { .None } else { .Some(Place { number: 1122, hash: albatross_light.block.BlockHash { bytes: [8; 32] } }) }
+        assert !is_told(told, rest, changed, [0, 1]) && told != whole(rest, changed, [0, 1])
+    }
+    // The same transaction in another block, which has the same hash.
+    let changed = claims.clone()
+    changed[0].entry = .Some(entry_in(1123, transfer(1, 1, 9)))
+    assert changed[0].hash == entry_in(1123, transfer(1, 1, 9)).hash()
+    assert !is_told(told, rest, changed, [0, 1]) && told != whole(rest, changed, [0, 1])
+}
