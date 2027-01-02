@@ -130,6 +130,13 @@ priv fn frame_len(start: [u8]) -> u64 {
 priv fn Channel.read_frames(mut c: Channel, bytes: [u8], mut plain: std.bytes.Bytes) fails { ChannelError } {
     let at: u64 = 0
     while at < bytes.len() {
+        // A frame that has come in one piece is read where it is. Only one that is cut is put together first.
+        let end = at + frame_len(bytes[at..])
+        if c.held.is_empty() && end <= bytes.len() {
+            c.read_frame(bytes[at + 2..end], mut plain)?
+            at = end
+            continue
+        }
         let missing = frame_len(c.held) - c.held.len()
         let to = std.num.min(at + missing, bytes.len())
         c.held.push_bytes(bytes[at..to])

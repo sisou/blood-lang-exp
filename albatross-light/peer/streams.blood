@@ -248,6 +248,8 @@ priv fn refuse(mut p: Peer, i: u64) {
 
 /// Acts on bytes that the node sent on a stream of ours.
 priv fn read_reply(mut p: Peer, i: u64, bytes: [u8], mut events: Vec<Event>) fails { Why } {
+    // After the node has agreed to the protocol, all that comes is its answer, and is read where it is.
+    if p.outbound[i].dialer.has_agreed() { return read_answer(mut p, i, bytes, mut events)? }
     p.outbound[i].input.push_bytes(bytes)
     let agreed = p.outbound[i].dialer.receive(mut p.outbound[i].input) catch {
         albatross_light.multistream.Failure.NotAvailable => return give_up(mut p, i, .NoProtocol, mut events)?
@@ -256,9 +258,14 @@ priv fn read_reply(mut p: Peer, i: u64, bytes: [u8], mut events: Vec<Event>) fai
     if !agreed { return }
     if p.outbound[i].purpose is .Gossip { p.is_gossip_agreed = true }
     let input = std.mem.take(mut p.outbound[i].input)
+    read_answer(mut p, i, input, mut events)?
+}
+
+/// Acts on bytes that the node sent on a stream of ours after it agreed to the protocol.
+priv fn read_answer(mut p: Peer, i: u64, bytes: [u8], mut events: Vec<Event>) fails { Why } {
     // On the other streams the node has nothing to say.
     if !(p.outbound[i].purpose is .Request { .. }) { return }
-    let complete = p.outbound[i].answer.receive(input) catch {
+    let complete = p.outbound[i].answer.receive(bytes) catch {
         failure => return give_up(mut p, i, failure, mut events)?
     }
     if !complete { return }

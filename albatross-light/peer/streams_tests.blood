@@ -146,7 +146,7 @@ test "more than 32 streams of the node are refused" {
 
 /// Asks for something and returns the number of the stream for it. The node agrees to answer.
 priv fn asked(mut l: Line, request: u64, what: albatross_light.messages.Request) -> u32 fails { Why } {
-    l.peer.ask(request, what, l.now)
+    l.peer.ask(request, what.clone(), l.now)
     l.run()?
     let stream = l.node.heard[l.node.heard.len() - 1].stream
     assert l.node.agree(stream, REQUESTS) == what.encode()

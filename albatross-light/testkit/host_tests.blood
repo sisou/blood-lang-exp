@@ -83,7 +83,7 @@ priv fn Caller.ask(mut c: Caller, what: albatross_light.messages.Request) -> alb
     needs { albatross_light.transport.Services, Town, std.test.Asserts }
     fails { std.sys.IoError, albatross_light.peer.Why, std.NotFound }
 {
-    c.peer[0].ask(7, what, std.sys.Clock.now())
+    c.peer[0].ask(7, what.clone(), std.sys.Clock.now())
     let told = c.wait()?
     assert told.is_empty() && c.answers.len() == 1
     c.answers.pop()?
@@ -204,7 +204,7 @@ test "a played node without an answer has nobody for the request" {
             albatross_light.messages.Request.Receipts { address, max: 20, after: .None },
             albatross_light.messages.Request.Elections { head: 456, blocks: [328] },
         ] {
-            c.peer[0].ask(7, what, std.sys.Clock.now())
+            c.peer[0].ask(7, what.clone(), std.sys.Clock.now())
             assert c.wait()? == ["Failure.Refused"] && c.answers.is_empty()
         }
     }
@@ -226,7 +226,7 @@ test "an answer of several megabytes arrives" {
         let _ = c.wait()?
         assert size > 6_000_000 && c.ask(what)? is .Elections(blocks) && blocks.is_empty()
         change_host() { mut h => h.replies[0].answer.push(7) }
-        c.peer[0].ask(7, what, std.sys.Clock.now())
+        c.peer[0].ask(7, what.clone(), std.sys.Clock.now())
         assert c.wait()? == ["Failure.Garbled"]
     }
 }

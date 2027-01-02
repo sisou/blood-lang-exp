@@ -67,6 +67,9 @@ pub struct Dialer {
 /// For the answer to a proposal of this protocol.
 pub fn Dialer.new(protocol: str) -> Dialer { Dialer { protocol: protocol.clone(), greeted: false, agreed: false } }
 
+/// Whether the answer has come, and was the protocol itself.
+pub fn Dialer.has_agreed(d: Dialer) -> bool { d.agreed }
+
 /// Takes the answer from the front of `input` and returns whether it is complete. What follows it is left
 /// there. An incomplete line, which is at most `MAX_LINE` bytes, stays too, to be passed again with more
 /// behind it. After a failure the dialer must not be used any more.

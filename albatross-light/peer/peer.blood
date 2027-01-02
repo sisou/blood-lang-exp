@@ -203,12 +203,10 @@ priv fn Peer.read(
 ///
 /// `Answered` or `Failed` follows, or nothing if the node stays silent. How long to wait for it is up to the
 /// caller, and so is the number of open requests. Nodes end a connection with more than 512 streams.
-pub fn Peer.ask(mut p: Peer, request: u64, what: albatross_light.messages.Request, now: u64) {
+pub fn Peer.ask(mut p: Peer, request: u64, move what: albatross_light.messages.Request, now: u64) {
     if !owes_answer(p) { p.asked_at = now }
-    let _ = dial(
-        mut p, .Request { number: request, what: what.clone() }, albatross_light.messages.REQRES, what.encode(),
-        what.max_answer(),
-    )
+    let (encoded, max_answer) = (what.encode(), what.max_answer())
+    let _ = dial(mut p, .Request { number: request, what }, albatross_light.messages.REQRES, encoded, max_answer)
 }
 
 /// Gives a request up. There will be no event for it.
@@ -229,7 +227,8 @@ pub fn Peer.forget(mut p: Peer, request: u64) {
 /// `Takes(false)` can also mean that the node gave up our stream for gossip. What was sent last may be lost then, so
 /// it should be sent again after the next `Takes(true)`. That does no harm: nodes ignore what they know already.
 pub fn Peer.publish(mut p: Peer, transaction: [u8]) -> bool {
-    if p.failure is .Some(_) || !p.takes { return false }
+    // What is too long on its own isn't wrapped first.
+    if p.failure is .Some(_) || !p.takes || transaction.len() > MAX_GOSSIP_UNSENT { return false }
     let rpc = p.subscription.publish(transaction)
     if p.session.unsent(p.gossip_stream) + rpc.len() > MAX_GOSSIP_UNSENT { return false }
     p.session.send(p.gossip_stream, rpc)
