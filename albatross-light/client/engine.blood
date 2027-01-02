@@ -382,8 +382,9 @@ priv fn Engine.perform(mut c: Engine, move actions: Vec<albatross_light.sync.Act
                 if c.find(peer) is .Some(i) { c.links[i].peer[0].forget(request) }
             }
             .Drop { peer, ban, why } => {
+                // Its key is remembered for the case that it has another address. Upstream bans both as well.
                 if ban && c.find(peer) is .Some(i) && c.links[i].peer[0].id() is .Some(id) { c.book.ban(id, now) }
-                c.end(peer, .Dropped(why), mut news)
+                c.end_with(peer, .Dropped(why), ban, mut news)
             }
             .Changed(event) => news.push(.Chain(move event))
             .Warn(doubt) => news.push(.Doubt(doubt))
@@ -417,6 +418,14 @@ priv fn serve(mut c: Engine, move actions: Vec<albatross_light.lookup.Action>, m
 priv fn Engine.end(mut c: Engine, id: u64, move why: End, mut news: Vec<News>)
     needs { std.sys.Clock }
 {
+    c.end_with(id, why, false, mut news)
+}
+
+/// The same. With `ban`, the address isn't called for as long as that of a node which was turned away as banned: a new
+/// key costs a node nothing, so its key alone wouldn't keep it away.
+priv fn Engine.end_with(mut c: Engine, id: u64, move why: End, ban: bool, mut news: Vec<News>)
+    needs { std.sys.Clock }
+{
     let .Some(i) = c.find(id) else { return }
     c.hangups.push(id)
     let link = c.links.swap_remove(i) catch { NotFound {} => return }
@@ -427,6 +436,7 @@ priv fn Engine.end(mut c: Engine, id: u64, move why: End, mut news: Vec<News>)
     let how: Ending = match why {
         .Duplicate => .Duplicate,
         .Banned => .Banned,
+        _ if ban => .Banned,
         .Broken(_) | .Unfit(_) if lasted >= USEFUL => .Useful,
         _ if link.joined_at is .Some(_) => .Failed,
         .Unfit(_) => .Unfit,

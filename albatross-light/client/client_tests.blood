@@ -178,7 +178,7 @@ test "a node of another network is of no use" {
     }
 }
 
-test "a node that sends false blocks is dropped, and not talked to for a while" {
+test "a node that sends false blocks is dropped, and neither it nor its address is talked to for a while" {
     provide { std.sys.SystemFs, albatross_light.testkit.Network } {
         albatross_light.testkit.found_network(456, 460, 462, 3)?
         // Only the bad one can be reached at first.
@@ -188,16 +188,22 @@ test "a node that sends false blocks is dropped, and not talked to for a while" 
         defer c.close()
         assert run(mut c, SECOND)?.contains("lost 9002, 0 ready: Dropped: Refused: InvalidJustification")
         assert c.chain().head().block_number() == 456
+        let calls = look_at(2).calls
 
+        // Its key is known again at another address. At its own address a new key would be enough to come back, which
+        // costs a node nothing, so that one isn't called at all.
+        change_node(3) { mut h => h.identity = albatross_light.testkit.identity(2) }
+        change_node(2) { mut n => n.identity = albatross_light.testkit.identity(9) }
         for n in [1u8, 3] { change_node(n) { mut h => h.until = std.u64.MAX } }
         let told = run(mut c, 20 * SECOND)?
-        assert told.contains("no 9002: Banned")
-        assert c.connected() == 2 && c.chain().head().block_number() == 462
+        assert told.contains("no 9003: Banned") && !told.any({ line => line.contains("9002") })
+        assert c.connected() == 1 && c.chain().head().block_number() == 462
 
         change_node(2) { mut n => n.manner = .Honest }
         let told = run(mut c, 560 * SECOND)?
-        assert told.is_empty()
-        assert run(mut c, 900 * SECOND)?.contains("connected to 9002, 3 ready")
+        assert told.is_empty() && look_at(2).calls == calls
+        let told = run(mut c, 900 * SECOND)?
+        assert told.any({ line => line.starts_with("connected to 9002, ") })
     }
 }
 
