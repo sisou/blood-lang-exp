@@ -69,6 +69,9 @@ test "an answer that isn't the agreed one is a fault" {
         (AGREED.replace("Connection: Upgrade", "Connection: close"), .BadReply),
         (AGREED.replace("Upgrade: websocket", "Upgrade: h2c"), .BadReply),
         (AGREED.replace("\r\n\r\n", "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"), .BadReply),
+        (AGREED.replace("\r\n\r\n", "\r\nSec-WebSocket-Protocol: chat\r\n\r\n"), .BadReply),
+        (AGREED.replace("HTTP/1.1 101 ", "HTTP/1.1 1010 "), .BadReply),
+        (AGREED.replace("HTTP/1.1 101 ", "HTTP/1.1 101"), .BadReply),
     ]
     for (text, fault) in cases {
         let ws = asking()

@@ -119,6 +119,8 @@ priv fn WebSocket.read_reply(mut ws: WebSocket, input: [u8], from: u64) -> u64 f
 priv fn check_reply(reply: [u8], accept: [u8]) fails { WsFault } {
     let line_end = std.bytes.find(reply, 0, reply.len(), "\r\n")
     if line_end < 12 || !std.bytes.eq(reply[0..9], "HTTP/1.1 ") { fail .BadReply }
+    // The status has three digits: `1010` isn't 101.
+    if line_end > 12 && reply[12] != ' ' { fail .BadReply }
     let status = std.num.parse_u16(std.text.from_utf8_lossy(reply[9..12])) catch { _ => fail .BadReply }
     if status != 101 { fail .Refused { status } }
     let upgrade = false
@@ -138,7 +140,9 @@ priv fn check_reply(reply: [u8], accept: [u8]) fails { WsFault } {
             }
         } else if std.bytes.eq_ignore_ascii_case(reply, at, colon, "sec-websocket-accept") {
             accepted = std.bytes.eq(value, accept)
-        } else if std.bytes.eq_ignore_ascii_case(reply, at, colon, "sec-websocket-extensions") {
+        } else if std.bytes.eq_ignore_ascii_case(reply, at, colon, "sec-websocket-extensions")
+            || std.bytes.eq_ignore_ascii_case(reply, at, colon, "sec-websocket-protocol")
+        {
             // None was offered.
             fail .BadReply
         }
