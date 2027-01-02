@@ -116,16 +116,25 @@ priv const MAX_FORKS: u64 = 100
 /// The time between two lines about the progress.
 priv const PROGRESS: u64 = 1_000_000_000
 
+/// What to say about a connection that has come or gone, or about a warning. There is nothing for other news.
+pub fn connection_line(item: albatross_light.client.News) -> Option<str> {
+    match item {
+        .Connected { address, nodes, .. } => .Some("connected to ${address.name()}, ${counted(nodes, "node")}"),
+        .Lost { address, why, nodes } =>
+            .Some("lost ${address.name()}, ${counted(nodes, "node")} left: ${end_text(why)}"),
+        .Unreachable { address, why } => .Some("no connection to ${address.name()}: ${end_text(why)}"),
+        .Doubt(doubt) => .Some("warning: ${doubt_text(doubt)}"),
+        _ => .None,
+    }
+}
+
 /// Something that happened, in a few words.
 priv fn news_lines(
     mut log: Log, item: albatross_light.client.News, chain: albatross_light.chain.Blockchain,
 ) -> Vec<str> {
+    if connection_line(item) is .Some(line) { return [line] }
     match item {
-        .Connected { address, nodes, .. } => ["connected to ${address.name()}, ${counted(nodes, "node")}"],
-        .Lost { address, why, nodes } => ["lost ${address.name()}, ${counted(nodes, "node")} left: ${end_text(why)}"],
-        .Unreachable { address, why } => ["no connection to ${address.name()}: ${end_text(why)}"],
-        .Doubt(doubt) => ["warning: ${doubt_text(doubt)}"],
-        .Interrupted(_) | .Found { .. } => [],
+        .Connected { .. } | .Lost { .. } | .Unreachable { .. } | .Doubt(_) | .Interrupted(_) | .Found { .. } => [],
         .Chain(event) => match event {
             .Fork(proof) => {
                 // There can be any number of blocks, but one line says it all.

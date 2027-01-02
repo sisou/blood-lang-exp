@@ -76,9 +76,12 @@ priv fn send(args: Payout) -> u8 needs { System } fails { std.sys.IoError } {
     in_session(args.network, args.reach, .Payment(plan))?
 }
 
+/// What a payment that is refused ends with: then the user can pay again without a second thought.
+pub const NOTHING_SENT: str = "nothing was sent"
+
 priv fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
     complain(reason)
-    complain("nothing was sent")
+    complain(NOTHING_SENT)
     1
 }
 
@@ -152,7 +155,7 @@ priv fn make_payment(mut s: Session, plan: Plan) -> u8 needs { System } fails { 
         Unusable { reason } => return refuse(reason)
         std.sys.IoError { kind, .. } => return refuse(stuck(kind))
         why => {
-            complain("nothing was sent")
+            complain(NOTHING_SENT)
             fail why
         }
     }
@@ -230,15 +233,20 @@ priv fn look_at_parties(mut s: Session, plan: Plan, until: Option<u64>) -> Parti
     // It doesn't matter when the answer is final.
     defer s.client.forget_question(question)
     let .Some(finding) = finding_until(mut s, question, until)? else { fail Unusable { reason: TOO_LATE } }
+    parties_of(plan.deal, finding)?
+}
+
+/// What nodes have proven about the two sides of a payment, if that is what `finding` is and the payment can succeed.
+pub fn parties_of(deal: Deal, finding: albatross_light.lookup.Finding) -> Parties fails { Unusable } {
     match finding {
-        .Accounts { as_of, holdings } => check_parties(plan.deal, as_of, holdings[0], holdings[1])?
+        .Accounts { as_of, holdings } => check_parties(deal, as_of, holdings[0], holdings[1])?
         .Unanswered(why) => fail Unusable { reason: silence_text(why) }
         _ => fail Unusable { reason: silence_text(.NoGoodAnswer) }
     }
 }
 
-/// The same as `look_at_parties` once there is an answer.
-pub fn check_parties(
+/// Checks what the two sides have for a certain block against the payment.
+priv fn check_parties(
     deal: Deal, as_of: albatross_light.lookup.AsOf, sender: albatross_light.lookup.Holdings,
     recipient: albatross_light.lookup.Holdings,
 ) -> Parties fails { Unusable } {

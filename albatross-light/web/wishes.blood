@@ -57,9 +57,16 @@ priv struct Line {
     text: str
 }
 
-/// Something that a command has found out.
+/// Something that a command has found out. `hash` is that of the one transaction that the page is about, if it is
+/// about one: the page remembers payments by it, and shouldn't have to find it among the lines.
 @derive(std.Json)
-priv struct Page { tell: str = "page", job: u32, lines: Vec<Line> }
+priv struct Page {
+    tell: str = "page"
+    job: u32
+    lines: Vec<Line>
+    @std.Json(omit_empty: true)
+    hash: Option<str> = .None
+}
 
 /// What a command has to say besides that: a `note`, a `problem`, or a `question` that can be answered with yes or no.
 @derive(std.Json)

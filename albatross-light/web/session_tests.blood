@@ -75,6 +75,10 @@ test "a transaction that is final when it is first shown ends its command, and t
         let t = table(468, 3)?
         press(mut t, 1, .Transaction(SENT))
         run(mut t, 500.0)
+        // What shows one transaction names its hash apart from the lines.
+        let _ = do_wishes(mut t)
+        let pages = [json.clone() for json in t.told if json.contains("\"tell\":\"page\"")]
+        assert pages.len() == 1 && pages[0].ends_with("\"}],\"hash\":\"$SENT\"}")
         let first = read(mut t, 1)?
         assert first.contains("block             463, not final yet\n")
         // The nodes of this chain prove it with a block that can still be replaced. One of an earlier epoch is proven
@@ -129,6 +133,12 @@ test "a payment is sent after a yes, and followed until it is final" {
         press(mut t, 7, .Answer(true))
         press(mut t, 7, .Answer(false))
         run(mut t, 100.0)
+        // The page learns the hash from a field of its own, and only with the lines that are about the payment as
+        // it was signed: those before had none to name.
+        let _ = do_wishes(mut t)
+        let signed = [json.clone() for json in t.told if json.contains("\"hash\":")]
+        assert signed.len() == 1 && signed[0].starts_with("{\"tell\":\"page\",\"job\":7,\"lines\":[{\"label\":\"hash\",")
+        assert signed[0].ends_with("\"}],\"hash\":\"$SENT\"}")
         assert read(mut t, 7)? == """
             hash              $SENT
             last block        502, about 2026-12-30 19:44 UTC or later
@@ -245,6 +255,40 @@ test "an order to stop doesn't hand out a payment that no node has got" {
     }
 }
 
+test "a list that can be longer says how to get more of it here, also if only that is news" {
+    provide { Desk } {
+        let t = table(468, 3)?
+        let address = albatross_light.cli.address_of_subject([PAYER])?
+        for (count, hint) in [
+            (25u64, "There can be more: ask for up to 500 entries.\n")
+            (500, "There can be more, but this program shows no more than 500 entries.\n")
+        ] {
+            let job = Job { id: 9, order: .History { address, count } }
+            let list = albatross_light.lookup.Finding.History {
+                address, entries: [], nodes: 2, unproven: 0, lost: 0, has_more: false, is_growing: true, is_last: false
+            }
+            let longer = albatross_light.lookup.Finding.History {
+                address, entries: [], nodes: 2, unproven: 0, lost: 0, has_more: true, is_growing: true, is_last: false
+            }
+            provide { PageClock(t.now, t.wall + t.now) } {
+                assert hear(mut t.session, mut job, list.clone()) is .None
+            }
+            let first = read(mut t, 9)?
+            assert first.contains("Nobody can prove that nothing is missing.\n") && !first.contains("There can be more")
+            // The command line shows the list again for that as well.
+            provide { PageClock(t.now, t.wall + t.now) } {
+                assert hear(mut t.session, mut job, longer.clone()) is .None
+            }
+            assert read(mut t, 9)?.ends_with("Nobody can prove that nothing is missing.\n$hint")
+            // Nothing is told twice.
+            provide { PageClock(t.now, t.wall + t.now) } {
+                assert hear(mut t.session, mut job, longer) is .None
+            }
+            assert read(mut t, 9)? == ""
+        }
+    }
+}
+
 test "a payment only ends for what it waits for" {
     provide { Desk } {
         let t = asked("12.5")?
@@ -296,7 +340,9 @@ test "the page is told when more from a node is of no use" {
         }
         run(mut t, 500.0)
         assert t.open.len() >= 2 && !t.open.contains(wire.to_u32())
-        assert t.told.any { line => line.contains("it sent something that can't be decrypted") }
+        // The log has the words of `sync` for it.
+        assert t.told.any { line => line.contains(", 2 nodes left: it sent something that can't be decrypted\"") }
+        assert t.told.any { line => line.contains("\"connected to ") && line.contains(", 3 nodes\"") }
     }
 }
 
@@ -340,10 +386,19 @@ test "coins of mainnet are only paid if the user knows what they are" {
 }
 
 test "a client can only start with what it needs" {
+    let (micro, checkpoint) = provide { std.sys.SystemFs } {
+        let blocks = albatross_light.testkit.load_blocks("long_chain", 455)?
+        (blocks[0].encode(), blocks[33].encode())
+    }
     for (choice, reason) in [
         (Choice { network: .Unit }, "no nodes of UnitAlbatross are known: name some")
         (Choice { network: .Testnet, nodes: "localhost:8443" },
             "localhost:8443: not an address like /dns4/seed.example.com/tcp/443/wss")
+        // The same blocks as on the command line, with the same answers.
+        (Choice { network: .Unit, genesis: [7] },
+            "the first block: not a block: it is neither the bytes of one nor whole bytes in hex")
+        (Choice { network: .Unit, genesis: micro }, "the first block: not an election block")
+        (Choice { network: .Unit, genesis: checkpoint }, "no chain of UnitAlbatross can start from this block")
     ] {
         provide { std.sys.Clock.Fixed } {
             let said = try { let _ = Session.open(choice, 1)?; "" } catch {

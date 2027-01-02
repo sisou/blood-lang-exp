@@ -58,9 +58,6 @@ priv struct Sent {
     due: u64
 }
 
-/// The exit status if it isn't known what has become of a payment.
-priv const UNSURE: u8 = 3
-
 /// Shows what addresses own. `text` has them in any form. `job` is a new number for each command.
 pub fn Session.account(mut s: Session, job: u32, text: str) needs { std.sys.Clock } {
     let addresses = albatross_light.cli.addresses_of_owners([text.clone()]) catch {
@@ -204,7 +201,7 @@ priv fn stop_payment(mut s: Session, ended: Job, was_out: bool) {
     let final_head = s.engine.chain().macro_head().header().block_number
     problem(mut s, ended.id, albatross_light.cli.open_text(sent.place, sent.last, final_head))
     problem(mut s, ended.id, "don't send it again before block ${sent.last} is final, and only if its hash isn't found then")
-    tell(mut s, Done { job: ended.id, status: UNSURE })
+    tell(mut s, Done { job: ended.id, status: albatross_light.cli.UNSURE })
 }
 
 priv fn was_replaced(job: Job) -> Option<bool> { if job.gone is .Some((_, yes)) { .Some(yes) } else { .None } }
@@ -216,7 +213,7 @@ priv fn refuse(mut s: Session, job: u32, reason: str) {
 
 priv fn refuse_payment(mut s: Session, job: u32, reason: str) {
     problem(mut s, job, reason.clone())
-    refuse(mut s, job, "nothing was sent")
+    refuse(mut s, job, albatross_light.cli.NOTHING_SENT)
 }
 
 priv fn begin(mut s: Session, id: u32, move order: Order) needs { std.sys.Clock } {
@@ -299,18 +296,9 @@ priv fn hear(mut s: Session, mut job: Job, move finding: albatross_light.lookup.
         .History { entries, nodes, unproven, lost, has_more, is_last, .. } => {
             let .History { address, count } = job.order else { return .None }
             // How to get more isn't the same here as on the command line.
-            let now = albatross_light.cli.Listed { entries, nodes, unproven, lost, has_more: false, count }
+            let now = albatross_light.cli.Listed { entries, nodes, unproven, lost, has_more, count, more: "ask for" }
             let before: Option<albatross_light.cli.Listed> = if job.seen is .History(l) { .Some(l.clone()) } else { .None }
-            let page = albatross_light.cli.history_text(address, now, before, is_last)
-            if has_more && page.contains("Nobody can prove") {
-                let most = albatross_light.lookup.MAX_ENTRIES
-                page.push(if count < most {
-                    "There can be more: ask for up to $most entries.\n"
-                } else {
-                    "There can be more, but this program shows no more than $most entries.\n"
-                })
-            }
-            show_page(mut s, job.id, page)
+            show_page(mut s, job.id, albatross_light.cli.history_text(address, now, before, is_last))
             job.gone = .None
             if is_last {
                 let doubts = albatross_light.cli.history_doubts(now, .None, false)
@@ -323,7 +311,7 @@ priv fn hear(mut s: Session, mut job: Job, move finding: albatross_light.lookup.
         }
         .Transaction(shown) => {
             let page = albatross_light.cli.transaction_text(shown, seen_transaction(job), was_replaced(job))
-            show_page(mut s, job.id, page)
+            show_transaction(mut s, job.id, page, shown.entry.hash())
             job.gone = .None
             let is_final = shown.is_final
             job.seen = .Transaction(shown)

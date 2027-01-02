@@ -13,7 +13,7 @@ priv fn hear_of_payment(
     // Only these wait for what the accounts have. More can come about them in the same step, after the answer that was
     // waited for, and a payment that was sent can't end as one that wasn't for something about an account.
     if !(job.phase is .Look | .Agreed { is_checked: false, .. }) { return .None }
-    let parties = parties_in(deal, finding) catch {
+    let parties = albatross_light.cli.parties_of(deal, finding) catch {
         albatross_light.cli.Unusable { reason } => return refused(mut s, job.id, reason)
     }
     // It doesn't matter when the answer is final.
@@ -38,18 +38,8 @@ priv fn holds_back(job: Job) -> bool { if job.phase is .Sent(sent) { !sent.is_ou
 /// The same as `refuse_payment`, for a job that the caller ends.
 priv fn refused(mut s: Session, job: u32, reason: str) -> Option<u8> {
     problem(mut s, job, reason.clone())
-    problem(mut s, job, "nothing was sent")
+    problem(mut s, job, albatross_light.cli.NOTHING_SENT.clone())
     .Some(1)
-}
-
-priv fn parties_in(deal: albatross_light.cli.Deal, finding: albatross_light.lookup.Finding) -> albatross_light.cli.Parties
-    fails { albatross_light.cli.Unusable }
-{
-    match finding {
-        .Accounts { as_of, holdings } => albatross_light.cli.check_parties(deal, as_of, holdings[0], holdings[1])?
-        .Unanswered(why) => fail albatross_light.cli.Unusable { reason: albatross_light.cli.silence_text(why) }
-        _ => fail albatross_light.cli.Unusable { reason: albatross_light.cli.silence_text(.NoGoodAnswer) }
-    }
 }
 
 /// Tells what the client has found out about a payment that was sent.
@@ -62,7 +52,7 @@ priv fn hear_state(
     let status: Option<u8> = match state {
         .Sent(nodes) => {
             next.is_out = true
-            note(mut s, job.id, "handed to nodes over ${if nodes == 1 { "1 connection" } else { "$nodes connections" }}")
+            note(mut s, job.id, albatross_light.cli.handed_text(nodes))
             .None
         }
         .Included { number, .. } => {
@@ -77,7 +67,7 @@ priv fn hear_state(
         .Expired(_) => .Some(1),
         .Unknown { .. } => {
             problem(mut s, job.id, "don't send it again before you know what became of it: look up its hash")
-            .Some(UNSURE)
+            .Some(albatross_light.cli.UNSURE)
         }
     }
     job.phase = .Sent(next)
@@ -122,7 +112,7 @@ priv fn sign(mut s: Session, mut job: Job, deal: albatross_light.cli.Deal, head:
     defer secret.wipe()
     let signed = albatross_light.cli.sign_deal(deal, secret, head, s.engine.chain().policy())?
     // This has to be known before anybody else has the payment.
-    show_page(mut s, job.id, albatross_light.cli.signed_text(signed, s.engine.chain()))
+    show_transaction(mut s, job.id, albatross_light.cli.signed_text(signed, s.engine.chain()), signed.hash)
     let last = albatross_light.transaction.last_block(signed.transfer.validity_start, s.engine.chain().policy())
     job.question = .Some(s.engine.pay(signed, head))
     job.phase = .Sent(Sent { last, due: std.sys.Clock.now() + albatross_light.cli.GRACE })

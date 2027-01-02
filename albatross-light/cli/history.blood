@@ -106,6 +106,8 @@ pub struct Listed {
     has_more: bool
     /// How many entries were wanted.
     count: u64
+    /// How to get more than that, as the words before "up to 500 entries". The page has no options.
+    more: str = "--count shows"
 }
 
 /// How long to wait for blocks that nodes have named something in, if the user doesn't want to wait for more than that.
@@ -246,7 +248,7 @@ priv fn completeness_text(now: Listed) -> str {
     let most = albatross_light.lookup.MAX_ENTRIES
     if now.has_more {
         text.push(if now.count < most {
-            "There can be more: --count shows up to $most entries.\n"
+            "There can be more: ${now.more} up to $most entries.\n"
         } else {
             "There can be more, but this program shows no more than $most entries.\n"
         })

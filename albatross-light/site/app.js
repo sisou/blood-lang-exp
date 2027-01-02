@@ -130,7 +130,7 @@ const tellers = {
       $('progress').setAttribute('aria-valuenow', Math.round(share * 100));
     }
   },
-  page({ job, lines }) { jobs.get(job)?.page(lines); },
+  page({ job, lines, hash }) { jobs.get(job)?.page(lines, hash); },
   note({ job, text }) { jobs.get(job)?.remark('note', text); },
   problem({ job, text }) { jobs.get(job)?.remark('problem', text); },
   question({ job, text }) { jobs.get(job)?.ask(text); },
@@ -270,7 +270,8 @@ class Job {
     this.card.append(head, this.body);
   }
 
-  page(lines) {
+  // `hash` is that of the transaction that the lines are about, if they are about one.
+  page(lines, hash) {
     const table = make('div', 'lines');
     for (const { label, text } of lines) {
       if (label === undefined && text === '') {
@@ -281,10 +282,10 @@ class Job {
       const value = make('span', label === undefined ? 'text whole' : 'text');
       value.append(...withLinks(text));
       table.append(value);
-      if (label === 'hash') this.hash = text;
-      if (this.name === 'send' && label === 'hash') this.sign();
     }
     this.body.append(table);
+    if (hash) this.hash = hash;
+    if (hash && this.name === 'send') this.sign();
     if (this.name === 'send' && this.isSigned) this.show('following', 'waiting for the network');
     else if (this.name !== 'status') this.show('working', 'not final yet');
   }

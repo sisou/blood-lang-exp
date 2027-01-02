@@ -43,28 +43,17 @@ pub fn Session.open(choice: Choice, random: u64) -> Session
     needs { std.sys.Clock }
     fails { albatross_light.cli.Unusable }
 {
-    let id = albatross_light.cli.network_id(choice.network)
-    let anchor = albatross_light.block.election_checkpoint(id)
-    let chain = if choice.genesis.is_empty() {
-        albatross_light.chain.Blockchain.new(id)
+    let genesis: Option<albatross_light.block.MacroBlock> = if choice.genesis.is_empty() {
+        .None
     } else {
-        anchor = .None
-        let .Macro(genesis) = albatross_light.cli.read_block(choice.genesis)? else {
-            fail albatross_light.cli.Unusable { reason: "the first block has to be an election block" }
-        }
-        albatross_light.chain.Blockchain.with_genesis(id, albatross_light.block.Policy.for_network(id), genesis)
+        .Some(albatross_light.cli.genesis_in(choice.genesis) catch {
+            albatross_light.cli.Unusable { reason } =>
+                fail albatross_light.cli.Unusable { reason: "the first block: $reason" }
+        })
     }
-    let .Some(chain) = move chain else {
-        fail albatross_light.cli.Unusable { reason: "no chain of ${id.name()} can start without its first block" }
-    }
-    let trusted = anchor ?? albatross_light.block.Checkpoint {
-        block_number: chain.head().block_number(), hash: chain.head().hash()
-    }
-    let nodes = [node_at(text)? for text in std.text.split_whitespace(choice.nodes)]
-    if nodes.is_empty() { nodes = albatross_light.client.seeds(id) }
-    if nodes.is_empty() {
-        fail albatross_light.cli.Unusable { reason: "no nodes of ${id.name()} are known: name some" }
-    }
+    // The same start as on the command line.
+    let (chain, trusted) = albatross_light.cli.first_chain(choice.network, genesis)?
+    let nodes = albatross_light.cli.first_nodes(choice.network, std.text.split_whitespace(choice.nodes), "name some")?
     let found = if choice.is_fresh {
         Option<albatross_light.block.Checkpoint>.None
     } else {
@@ -74,14 +63,6 @@ pub fn Session.open(choice: Choice, random: u64) -> Session
     Session {
         network: choice.network, engine: albatross_light.client.Engine.new(chain, .Some(start), nodes, random)
         start, trusted, kept: start.block_number, is_doubtful: choice.is_fresh
-    }
-}
-
-priv fn node_at(text: str) -> albatross_light.transport.Address fails { albatross_light.cli.Unusable } {
-    albatross_light.transport.Address.parse(text) catch {
-        _ => fail albatross_light.cli.Unusable {
-            reason: "$text: not an address like /dns4/seed.example.com/tcp/443/wss"
-        }
     }
 }
 
@@ -218,6 +199,13 @@ priv fn show_page(mut s: Session, job: u32, page: str) {
     if page != "" { tell(mut s, Page { job, lines: lines_of(page) }) }
 }
 
+/// The same for a page about the transaction with this hash.
+priv fn show_transaction(
+    mut s: Session, job: u32, page: str, hash: albatross_light.transaction.TransactionHash,
+) {
+    if page != "" { tell(mut s, Page { job, lines: lines_of(page), hash: .Some(hash.to_hex()) }) }
+}
+
 /// Hands findings to the commands that wait for them, and deals with the other news.
 priv fn take_news(mut s: Session) needs { std.sys.Clock } {
     let is_lost = false
@@ -229,31 +217,20 @@ priv fn take_news(mut s: Session) needs { std.sys.Clock } {
                     if job.question == .Some(question) { job.found.push(finding.clone()) }
                 }
             }
-            .Connected { address, nodes, .. } =>
-                tell(mut s, Entry { text: "connected to ${address.name()}, ${nodes_text(nodes)}" })
-            .Lost { address, why, nodes } =>
-                tell(mut s, Entry { text: "lost ${address.name()}, ${nodes_text(nodes)}: ${albatross_light.cli.end_text(why)}" })
-            .Unreachable { address, why } =>
-                tell(mut s, Entry { text: "no connection to ${address.name()}: ${reason_text(why)}" })
             .Chain(.CheckpointMismatch(hash)) => {
-                let why = "the chain has an election block that isn't the one this program knows: ${hash.to_hex()}"
-                s.give_up(why)
+                s.give_up(albatross_light.cli.wrong_chain_text(hash))
                 return
             }
             .Doubt(.Start) if s.start != s.trusted => is_lost = true
-            .Doubt(doubt) => tell(mut s, Entry { text: "warning: ${albatross_light.cli.doubt_text(doubt)}" })
+            // Browsers don't tell a page why a WebSocket didn't open.
+            .Unreachable { address, why: .Broken(.Unreachable { .. }) } =>
+                tell(mut s, Entry { text: "no connection to ${address.name()}: the browser can't tell why" })
             .Chain(_) | .Interrupted(_) => {}
+            // The words of `sync` for the rest.
+            other => if albatross_light.cli.connection_line(other) is .Some(text) { tell(mut s, Entry { text }) }
         }
     }
     if is_lost { start_again(mut s) }
-}
-
-priv fn nodes_text(nodes: u64) -> str { if nodes == 1 { "1 node" } else { "$nodes nodes" } }
-
-/// Browsers don't tell a page why a WebSocket didn't open.
-priv fn reason_text(why: albatross_light.client.End) -> str {
-    if why is .Broken(.Unreachable { .. }) { return "the browser can't tell why" }
-    albatross_light.cli.end_text(why)
 }
 
 priv fn Session.give_up(mut s: Session, why: str) needs { std.sys.Clock } {
@@ -264,8 +241,9 @@ priv fn Session.give_up(mut s: Session, why: str) needs { std.sys.Clock } {
 
 /// Lets the client start from the trusted block, because the nodes don't have the one that it has started from.
 priv fn start_again(mut s: Session) {
-    let numbers = "block ${s.start.block_number}, which the last run got to: starting again from ${s.trusted.block_number}"
-    tell(mut s, Entry { text: "the nodes don't have $numbers" })
+    for text in albatross_light.cli.new_start_lines(s.start.block_number, s.trusted.block_number) {
+        tell(mut s, Entry { text: text.clone() })
+    }
     s.start = s.trusted
     s.kept = s.trusted.block_number
     tell(mut s, Keep { network: albatross_light.cli.network_word(s.network), text: "" })

@@ -5,7 +5,7 @@
 namespace albatross_light.cli
 
 /// The exit status if it isn't known whether a payment has arrived or still will.
-priv const UNSURE: u8 = 3
+pub const UNSURE: u8 = 3
 
 /// How often to tell that the payment still isn't in the chain.
 pub const REMINDER: u64 = 60_000_000_000
@@ -136,7 +136,7 @@ priv fn tell_findings(mut s: Session, mut p: Followed) -> Option<u8> needs { std
         p.due = std.sys.Clock.now() + REMINDER
         if state is .Sent(nodes) {
             p.is_sent = true
-            std.sys.Stdio.eprintln("handed to nodes over ${counted(nodes, "connection")}")
+            std.sys.Stdio.eprintln(handed_text(nodes))
             continue
         }
         // Whoever has stopped to read this can still learn from the exit status how it ends.
@@ -182,6 +182,9 @@ pub fn state_text(state: albatross_light.lookup.PaymentState, fee: u64, place: O
     }
     page
 }
+
+/// What to say once the client has written the payment to so many nodes.
+pub fn handed_text(nodes: u64) -> str { "handed to nodes over ${counted(nodes, "connection")}" }
 
 /// What to say if nothing has happened for a while.
 pub fn reminder_text(is_sent: bool, head: u32, last: u32) -> str {

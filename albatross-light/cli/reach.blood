@@ -39,26 +39,17 @@ priv fn prepare(network: Network, reach: Reach) -> Start
     fails { Unusable }
 {
     let id = network_id(network)
-    let anchor = albatross_light.block.election_checkpoint(id)
-    let chain = match reach.genesis {
+    let genesis: Option<albatross_light.block.MacroBlock> = match reach.genesis {
         .Some(path) => {
             let file = cli.RawOperand { path: path.clone() }
-            let block = read_block(read_input(file)?) catch {
+            // Whether the file can't be read or has something else: it is named.
+            .Some(genesis_in(read_input(file)?) catch {
                 Unusable { reason } => fail Unusable { reason: "${title(file)}: $reason" }
-            }
-            let policy = albatross_light.block.Policy.for_network(id)
-            let .Macro(genesis) = move block else { fail Unusable { reason: "${title(file)}: not an election block" } }
-            anchor = .None
-            albatross_light.chain.Blockchain.with_genesis(id, policy, move genesis)
+            })
         }
-        .None => albatross_light.chain.Blockchain.new(id),
+        .None => .None,
     }
-    let .Some(chain) = move chain else {
-        fail Unusable { reason: "no chain of ${id.name()} can start from this block" }
-    }
-    let trusted = anchor ?? albatross_light.block.Checkpoint {
-        block_number: chain.head().block_number(), hash: chain.head().hash()
-    }
+    let (chain, trusted) = first_chain(network, genesis)?
     let saved: Vec<Saved> = match move place_for(id, chain.policy(), trusted) {
         .Some(place) => [place],
         .None => [],
@@ -77,16 +68,7 @@ priv fn prepare(network: Network, reach: Reach) -> Start
         if found is .Some(block) && block.block_number <= trusted.block_number { found = .None }
         if found is .Some(block) { place.number = block.block_number }
     }
-    let nodes = albatross_light.client.seeds(id)
-    if !reach.node.is_empty() { nodes = [] }
-    for text in reach.node {
-        nodes.push(albatross_light.transport.Address.parse(text) catch {
-            _ => fail Unusable { reason: "$text: not an address like /dns4/seed.example.com/tcp/443/wss" }
-        })
-    }
-    if nodes.is_empty() {
-        fail Unusable { reason: "no nodes of ${id.name()} are known: name some with --node" }
-    }
+    let nodes = first_nodes(network, reach.node, "name some with --node")?
     let roots = match reach.roots {
         .Some(path) => {
             let file = cli.RawOperand { path: path.clone() }
@@ -106,4 +88,56 @@ priv fn prepare(network: Network, reach: Reach) -> Start
         },
     }
     Start { chain, trusted, found, nodes, roots, saved }
+}
+
+/// The first block of a network of one's own, as a file or a page has it.
+pub fn genesis_in(bytes: [u8]) -> albatross_light.block.MacroBlock fails { Unusable } {
+    let .Macro(genesis) = read_block(bytes)? else { fail Unusable { reason: "not an election block" } }
+    genesis
+}
+
+/// The chain that a client starts with, and the election block that it trusts to start from: the one that this program
+/// knows, or the first block of the chain. `genesis` is that of a network of one's own.
+pub fn first_chain(network: Network, move genesis: Option<albatross_light.block.MacroBlock>)
+    -> (albatross_light.chain.Blockchain, albatross_light.block.Checkpoint)
+    fails { Unusable }
+{
+    let id = network_id(network)
+    let is_known = genesis is .None
+    let chain = match move genesis {
+        .Some(block) => {
+            let policy = albatross_light.block.Policy.for_network(id)
+            albatross_light.chain.Blockchain.with_genesis(id, policy, move block)
+        }
+        .None => albatross_light.chain.Blockchain.new(id),
+    }
+    let .Some(chain) = move chain else {
+        let what = if is_known { "without its first block" } else { "from this block" }
+        fail Unusable { reason: "no chain of ${id.name()} can start $what" }
+    }
+    // Nobody knows a later block of a chain of one's own.
+    let anchor: Option<albatross_light.block.Checkpoint> =
+        if is_known { albatross_light.block.election_checkpoint(id) } else { .None }
+    let trusted = anchor ?? albatross_light.block.Checkpoint {
+        block_number: chain.head().block_number(), hash: chain.head().hash()
+    }
+    (chain, trusted)
+}
+
+/// The nodes to call first: those that the user has named, or else the ones that this program knows. `advice` is
+/// what to do if there are none.
+pub fn first_nodes(network: Network, named: [str], advice: str) -> Vec<albatross_light.transport.Address>
+    fails { Unusable }
+{
+    let nodes: Vec<albatross_light.transport.Address> = []
+    for text in named {
+        nodes.push(albatross_light.transport.Address.parse(text) catch {
+            _ => fail Unusable { reason: "$text: not an address like /dns4/seed.example.com/tcp/443/wss" }
+        })
+    }
+    if nodes.is_empty() { nodes = albatross_light.client.seeds(network_id(network)) }
+    if nodes.is_empty() {
+        fail Unusable { reason: "no nodes of ${network_id(network).name()} are known: $advice" }
+    }
+    nodes
 }

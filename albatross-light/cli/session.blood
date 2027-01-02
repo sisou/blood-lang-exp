@@ -132,9 +132,13 @@ priv fn end_early(mut s: Session, why: Stop) needs { std.sys.Fs, std.sys.Stdio }
             complain("stopped")
         }
         // But not from a block of another chain.
-        .WrongChain(hash) =>
-            complain("the chain has an election block that isn't the one this program knows: ${hash.to_hex()}")
+        .WrongChain(hash) => complain(wrong_chain_text(hash))
     }
+}
+
+/// Why no client can go on with a chain whose election block has this hash.
+pub fn wrong_chain_text(hash: albatross_light.block.BlockHash) -> str {
+    "the chain has an election block that isn't the one this program knows: ${hash.to_hex()}"
 }
 
 pub fn network_word(network: Network) -> str {
@@ -303,14 +307,16 @@ priv fn take_news(mut s: Session, move news: Vec<albatross_light.client.News>) -
 /// Lets the client start from the trusted block again, because the nodes don't have the one that it has started from.
 /// Returns the lines for the user.
 priv fn start_again(mut s: Session) -> Vec<str> needs { std.sys.Fs } {
-    let lines: Vec<str> = [
-        "the nodes don't have block ${s.start.block_number}, which the last run got to"
-        "starting again from block ${s.trusted.block_number}"
-    ]
+    let lines = new_start_lines(s.start.block_number, s.trusted.block_number)
     s.start = s.trusted
     for place in mut s.saved { forget(mut place, s.start.block_number) }
     s.client.restart(.Some(s.start))
     lines
+}
+
+/// What to say if the client starts again from the block `trusted`, because the nodes don't have the block `start`.
+pub fn new_start_lines(start: u32, trusted: u32) -> Vec<str> {
+    ["the nodes don't have block $start, which the last run got to", "starting again from block $trusted"]
 }
 
 /// Has the client's progress told again if something keeps it, even if nothing changes.
