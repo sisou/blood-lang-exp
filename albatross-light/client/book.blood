@@ -202,20 +202,24 @@ priv fn Book.in_use(book: Book) -> (u64, u64) {
     (book.entries.count({ entry => entry.busy && entry.seed }), book.entries.count({ entry => entry.busy && !entry.seed }))
 }
 
+/// How many entries have led to a node that was ready to help.
+priv fn Book.proven(book: Book) -> u64 { book.entries.count { entry => entry.is_proven } }
+
 /// The longest rest of an entry while there are too few connections, without its share of chance. Then the fault may
 /// be on this side, such as a computer that was asleep, and the client shouldn't take long to notice that it's over.
-priv fn Book.longest_rest_short(book: Book, entry: Entry) -> u64 {
+/// `proven` is what `Book.proven` returns: whoever asks about many entries counts once.
+priv fn Book.longest_rest_short(book: Book, entry: Entry, proven: u64) -> u64 {
     if entry.seed { return LONGEST_REST_SHORT }
     // However many addresses nodes told, there is about one attempt a second, and one at those that were good before.
-    let count = book.entries.count { other => !entry.is_proven || other.is_proven }
+    let count = if entry.is_proven { proven } else { book.entries.len() }
     std.num.max(LONGEST_REST_SHORT, count * SECOND)
 }
 
-/// When an entry may be used again. `alone` is whether no address is in use.
-priv fn Book.ready_at(book: Book, entry: Entry, alone: bool) -> u64 {
+/// When an entry may be used again. `alone` is whether no address is in use, and `proven` what `Book.proven` returns.
+priv fn Book.ready_at(book: Book, entry: Entry, alone: bool, proven: u64) -> u64 {
     // Banned nodes don't help if there are too few others, and duplicates only if their other connection ends.
     let is_soon = alone || book.is_short && !(entry.ending is .Some(.Duplicate) | .Some(.Banned))
-    let longest = book.longest_rest_short(entry)
+    let longest = book.longest_rest_short(entry, proven)
     // What chance has added to a long rest stays different for each entry and each client.
     longest += entry.rest % (longest / 2)
     entry.ended_at.saturating_add(if is_soon { std.num.min(entry.rest, longest) } else { entry.rest })
@@ -269,13 +273,13 @@ pub fn Book.pick(mut book: Book, now: u64, wanted: u64) -> Option<(u64, albatros
 
 /// The position of an entry of this group that may be used now, by chance.
 priv fn Book.any_ready(mut book: Book, now: u64, wanted: u64, group: Group) -> Option<u64> {
-    let used = book.in_use()
+    let (used, proven) = (book.in_use(), book.proven())
     let chosen: Option<u64> = .None
     let count: u64 = 0
     for i in 0..book.entries.len() {
         let entry = book.entries[i]
         if entry.busy || !book.is_in(entry, group) || book.is_excess(entry, used, wanted) { continue }
-        if book.ready_at(entry, used == (0, 0)) > now { continue }
+        if book.ready_at(entry, used == (0, 0), proven) > now { continue }
         count += 1
         if book.rng.below(count) == 0 { chosen = .Some(i) }
     }
@@ -285,11 +289,11 @@ priv fn Book.any_ready(mut book: Book, now: u64, wanted: u64, group: Group) -> O
 /// When `pick` finds something at the earliest if `WANTED` addresses are wanted and nothing changes in between. `None`
 /// if it never does.
 pub fn Book.next(book: Book) -> Option<u64> {
-    let used = book.in_use()
+    let (used, proven) = (book.in_use(), book.proven())
     let next: Option<u64> = .None
     for entry in book.entries {
         if entry.busy || book.is_excess(entry, used, WANTED) { continue }
-        next = .Some(std.num.min(next.unwrap_or(std.u64.MAX), book.ready_at(entry, used == (0, 0))))
+        next = .Some(std.num.min(next.unwrap_or(std.u64.MAX), book.ready_at(entry, used == (0, 0), proven)))
     }
     next
 }
@@ -322,7 +326,7 @@ pub fn Book.ended(mut book: Book, place: u64, how: Ending, now: u64) -> bool {
     }
     let rest = match how {
         .Useful => SHORT_REST,
-        .Offline => std.num.clamp(2 * entry.rest, FIRST_REST, book.longest_rest_short(entry)),
+        .Offline => std.num.clamp(2 * entry.rest, FIRST_REST, book.longest_rest_short(entry, book.proven())),
         .Failed | .Unreached | .Refused | .Unfit => FIRST_REST << std.num.min(entry.failures.to_u64() - 1, 10),
         .Duplicate | .Banned => LONGEST_REST,
     }
@@ -335,6 +339,8 @@ pub fn Book.ended(mut book: Book, place: u64, how: Ending, now: u64) -> bool {
 
 /// Stops talking to a node for a while.
 pub fn Book.ban(mut book: Book, id: albatross_light.noise.PeerId, now: u64) {
+    // Those that are over make room first.
+    book.bans.retain { ban => now < ban.1 }
     if book.bans.len() >= MAX_BANS { let _ = book.bans.remove(0) ?? return }
     book.bans.push((id, now + BAN))
 }

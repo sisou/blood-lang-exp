@@ -394,6 +394,12 @@ test "a thousand bans are remembered" {
     // The oldest ones have made room.
     assert [n for n in 0u64..1002 if !book.is_banned(ids[n], 0)] == [0, 1]
     assert book.bans.len() == 1000
+    // Later it's those that are over, and a ban that still holds stays.
+    book.ban(ids[0], 300 * SECOND)
+    assert book.bans.len() == 1000 && !book.is_banned(ids[2], 300 * SECOND) && book.is_banned(ids[3], 300 * SECOND)
+    book.ban(ids[1], 600 * SECOND)
+    assert book.bans.len() == 2 && book.is_banned(ids[0], 600 * SECOND) && book.is_banned(ids[1], 600 * SECOND)
+    assert !book.is_banned(ids[1001], 600 * SECOND)
 }
 
 test "the time of the next attempt is known" {
