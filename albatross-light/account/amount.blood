@@ -26,7 +26,8 @@ pub fn parse_amount(text: str) -> u64 fails { BadAmount } {
     // How many decimal places there were, once the point has come.
     let places: Option<u64> = .None
     let count: u64 = 0
-    for byte in std.bytes.of_str(text) {
+    let written: [u8] = text
+    for byte in written {
         if byte == '.' && count > 0 && places is .None {
             places = .Some(0)
             continue

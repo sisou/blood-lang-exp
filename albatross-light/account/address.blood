@@ -55,7 +55,7 @@ pub fn Address.to_text(address: Address) -> str {
         let value = pair >> (11 - i * 5 % 8) & 31
         digits.push(BASE32[value..value + 1])
     }
-    let check = check_digits(std.bytes.of_str(digits))
+    let check = check_digits(digits)
     let text = "NQ${if check < 10 { "0" } else { "" }}$check"
     for i in 0u64..8 { text.push(" ${digits[4 * i..4 * i + 4]}") }
     text
@@ -67,17 +67,17 @@ pub fn Address.to_text(address: Address) -> str {
 /// only those are accepted that `to_text` writes.
 pub fn Address.parse(text: str) -> Address fails { BadAddress } {
     let kept: Vec<u8> = []
-    for byte in std.bytes.of_str(text) {
+    let written: [u8] = text
+    for byte in written {
         if byte != ' ' { kept.push(std.text.ascii_upper(byte)) }
     }
     if kept.len() != 36 { fail .WrongLength }
     if kept[0] != 'N' || kept[1] != 'Q' { fail .WrongStart }
     if !is_digit(kept[2]) || !is_digit(kept[3]) { fail .WrongCharacter }
     let address = Address { bytes: [0; 20] }
+    let alphabet: [u8] = BASE32
     for i in 0u64..32 {
-        let .Some(value) = std.bytes.of_str(BASE32).find_index({ digit => digit == kept[4 + i] }) else {
-            fail .WrongCharacter
-        }
+        let .Some(value) = alphabet.find_index({ digit => digit == kept[4 + i] }) else { fail .WrongCharacter }
         // Five bits, which can be in two bytes.
         let at = i * 5 / 8
         let bits = value << (11 - i * 5 % 8)
