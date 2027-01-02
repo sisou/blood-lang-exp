@@ -60,6 +60,16 @@ priv fn next_ready(s: Sync) -> Option<u64> {
     s.ready.find_index { r => r.epoch == next }
 }
 
+/// Which of the four kinds of requests a job takes. Nodes count each kind on its own.
+priv fn kind_of(job: Job) -> u64 {
+    match job {
+        .Head => 0,
+        .Epochs { .. } => 1,
+        .Start(_) | .Election { .. } => 2,
+        .Fill(_) => 3,
+    }
+}
+
 /// Ends a request and returns what it was for. `None` if nobody waits for its answer.
 priv fn close(mut s: Sync, peer: u64, request: u64) -> Option<Job> {
     let .Some(i) = place_of(s, peer) else { return .None }

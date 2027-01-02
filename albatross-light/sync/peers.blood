@@ -55,6 +55,9 @@ priv const STRIKES: u64 = 3
 priv const REST: u64 = 2 * SECOND
 /// After this time without another one, strikes are forgotten.
 priv const FORGIVEN: u64 = 300 * SECOND
+/// For so long a peer may say that it is asked too often for one kind of request, without an answer to one in between.
+/// Nodes count the requests of ten seconds, in one way or another, and an answer can be as long on its way.
+priv const LIMITED_TIME: u64 = 20 * SECOND
 
 /// A peer, its claims and its record.
 priv struct Peer {
@@ -81,6 +84,9 @@ priv struct Peer {
     /// When it got the last strike.
     struck: u64
     rest_until: u64
+    /// Since when it has said that it is asked too often, for each kind of request, see `kind_of`. `None` after an
+    /// answer to a request of that kind.
+    limited: [Option<u64>; 4]
     /// Whether the last blocks that it was asked for were good.
     proven: bool
     /// At most four fifths of what nodes allow, see `consensus/src/messages/mod.rs`.
@@ -95,7 +101,7 @@ priv struct Peer {
 priv fn new_peer(id: u64, now: u64) -> Peer {
     Peer {
         id, tip: .None, next: [], epochs: [], first_epoch: 0, open: [], head_asked: .None, agrees: .None
-        behind_since: .None, last_used: 0, strikes: 0, struck: now, rest_until: now, proven: false
+        behind_since: .None, last_used: 0, strikes: 0, struck: now, rest_until: now, limited: [.None; 4], proven: false
         heads: albatross_light.messages.Budget.new(40, now)
         epoch_lists: albatross_light.messages.Budget.new(15, now)
         elections: albatross_light.messages.Budget.new(150, now)

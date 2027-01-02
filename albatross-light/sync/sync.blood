@@ -160,7 +160,7 @@ pub fn Sync.failed(
     mut actions: Vec<Action>,
 ) {
     s.advance(now)
-    if close(mut s, peer, request) is .Some(_) { take_failure(mut s, peer, failure, mut actions) }
+    if close(mut s, peer, request) is .Some(job) { take_failure(mut s, peer, job, failure, mut actions) }
     plan(mut s, mut actions)
 }
 

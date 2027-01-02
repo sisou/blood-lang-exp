@@ -170,15 +170,81 @@ test "a late answer changes nothing" {
     }
 }
 
-test "a peer that is asked too often gets a rest, but no strike" {
+test "a peer that says it is asked too often gets a rest, and no strike for a while" {
     provide { std.sys.SystemFs, RecordedClock } {
         let net = network(456, 457)?
         start_ticks(mut net)
-        let _ = join(mut net, .Fails(.RateLimited))
-        pass(mut net, 60 * SECOND)
+        let peer = join(mut net, .Fails(.RateLimited))
+        pass(mut net, LIMITED_TIME - SECOND)
         assert net.nodes.len() == 1 && net.sync.peers[0].strikes == 0
         let asked = news(mut net).len()
-        assert asked >= 10 && asked <= 30
+        assert asked >= 3 && asked <= 10
+        // A node that counts in another way takes requests again by then. This one is like one that never answers.
+        pass(mut net, 40 * SECOND)
+        let told = news(mut net)
+        assert net.nodes.is_empty() && told[told.len() - 1] == "drop $peer: Failure.RateLimited"
+    }
+}
+
+test "an answer in between lets a peer say again that it is asked too often" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 457)?
+        let peer = join(mut net, .Silent)
+        // The head is asked for again and again, and each time the node refuses, but never for long.
+        for round in 0u64..15 {
+            let request = net.asked[net.asked.len() - 1].request
+            net.asked.truncate(net.asked.len() - 1)
+            if round % 5 == 4 {
+                net.sync.answered(peer, request, head_of(456, block_at(net, 456).hash()), net.now, mut net.actions)
+            } else {
+                net.sync.failed(peer, request, .RateLimited, net.now, mut net.actions)
+            }
+            settle(mut net)
+            while net.asked.is_empty() {
+                net.now += SECOND
+                net.sync.tick(net.now, mut net.actions)
+                settle(mut net)
+            }
+        }
+        assert net.now > 3 * LIMITED_TIME && net.sync.peers[0].strikes == 0
+    }
+}
+
+/// Answers what the liars were asked: a head that nobody has, and "asked too often" for everything else.
+priv fn lie(mut net: Net, liars: Vec<u64>) needs { std.sys.Clock, std.test.Asserts } {
+    while net.asked.find_index({ a => liars.contains(a.peer) }) is .Some(i) {
+        let Asked { peer, request, what, .. } = net.asked[i].clone()
+        net.asked.retain { a => a.request != request }
+        if what is .Head {
+            let next = net.sync.chain().head().block_number() + 1
+            net.sync.answered(peer, request, head_of(next, made_up_hash(peer)), net.now, mut net.actions)
+        } else {
+            net.sync.failed(peer, request, .RateLimited, net.now, mut net.actions)
+        }
+        settle(mut net)
+    }
+}
+
+test "peers that name a block and then say they are asked too often don't keep the client from being synced" {
+    provide { std.sys.SystemFs, RecordedClock } {
+        let net = network(456, 460)?
+        start_ticks(mut net)
+        for _ in 0..4 { let _ = join(mut net, .Honest) }
+        pass(mut net, SECOND)
+        let time = block_at(net, 460).timestamp()
+        assert net.sync.chain().head().block_number() == 460 && net.sync.status(time, 3) == .Synced
+        let liars = [join(mut net, .Silent) for _ in 0..3]
+        let syncing: u64 = 0
+        for _ in 0..240 {
+            pass(mut net, SECOND / 2)
+            lie(mut net, liars)
+            if net.sync.status(time, 3) == .Syncing { syncing += 1 }
+        }
+        // They do for as long as an honest node could say so, and for three strikes after that.
+        assert syncing >= 10 && syncing <= 2 * (LIMITED_TIME + 10 * SECOND) / SECOND
+        assert net.nodes.len() == 4 && net.sync.status(time, 3) == .Synced
+        let told = news(mut net)
+        for peer in liars { assert told.contains("drop $peer: Failure.RateLimited") }
     }
 }
 

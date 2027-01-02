@@ -85,6 +85,7 @@ priv fn take_answer(
     mut s: Sync, peer: u64, job: Job, move response: albatross_light.messages.Response, mut actions: Vec<Action>,
 ) {
     let .Some(i) = place_of(s, peer) else { return }
+    s.peers[i].limited[kind_of(job)] = .None
     match job {
         .Head => {
             let .Head(heads) = response else { return strike(mut s, peer, .EmptyPromise, mut actions) }
@@ -99,11 +100,18 @@ priv fn take_answer(
 
 /// Notes a request that ended without an answer.
 priv fn take_failure(
-    mut s: Sync, peer: u64, failure: albatross_light.messages.Failure, mut actions: Vec<Action>,
+    mut s: Sync, peer: u64, job: Job, failure: albatross_light.messages.Failure, mut actions: Vec<Action>,
 ) {
     if failure != .RateLimited { return strike(mut s, peer, .Failed(failure), mut actions) }
-    // No fault: the node may count in another way than this client.
-    if place_of(s, peer) is .Some(i) { s.peers[i].rest_until = s.now.saturating_add(REST) }
+    let .Some(i) = place_of(s, peer) else { return }
+    let kind = kind_of(job)
+    let since = s.peers[i].limited[kind] ?? s.now
+    s.peers[i].limited[kind] = .Some(since)
+    // No fault at first: the node may count in another way than this client. But however it counts, it takes requests
+    // again once its ten seconds are over. One that goes on saying this is like one that never answers, which upstream
+    // leaves at the first request that fails.
+    if s.now - since >= LIMITED_TIME { return strike(mut s, peer, .Failed(failure), mut actions) }
+    s.peers[i].rest_until = s.now.saturating_add(REST)
 }
 
 priv fn take_head(mut s: Sync, i: u64, heads: albatross_light.messages.Heads, mut actions: Vec<Action>) {
