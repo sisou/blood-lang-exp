@@ -140,7 +140,9 @@ priv fn news_lines(
                 ["the chain uses version $version of the protocol from now on"],
             .Extended(hash) => block_line(log, chain, hash, ""),
             .Rebranched { reverted, adopted } => {
-                let .Some(hash) = adopted.get_cloned(adopted.len() - 1) else { return [] }
+                // The new head. Without one, there is nothing to tell.
+                if adopted.is_empty() { return [] }
+                let hash = adopted[adopted.len() - 1]
                 block_line(log, chain, hash, ", replaces ${counted(reverted.len(), "block")}")
             }
             _ => [],

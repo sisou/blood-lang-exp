@@ -308,6 +308,8 @@ test "news are told in a line each" {
             (.Chain(.Rebranched { reverted: [election], adopted: [election, micro] }),
                 "block 457 $micro, replaces 1 block")
             (.Chain(.Rebranched { reverted: [micro, micro], adopted: [micro] }), "block 457 $micro, replaces 2 blocks")
+            // The chain never says that, but nothing is wrong with a line less.
+            (.Chain(.Rebranched { reverted: [micro], adopted: [] }), "")
             (.Chain(.Finalized(election)), "")
             (.Chain(.EpochFinalized(election)), "")
             (.Chain(.Stored(micro)), "")

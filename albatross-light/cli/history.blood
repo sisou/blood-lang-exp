@@ -135,8 +135,12 @@ priv fn tell_history(mut s: Session, address: albatross_light.account.Address, c
             other => fail other
         }
         let .Some(finding) = next else {
-            // The time only runs once something was told.
-            let .Some(last) = told else { continue }
+            // The time only runs once something was told. If it ever ran before that, it must not go on: it would be
+            // over at each turn of this loop.
+            let .Some(last) = told else {
+                until = .None
+                continue
+            }
             return history_status(last, gone, false)
         }
         match finding {
