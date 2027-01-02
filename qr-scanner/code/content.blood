@@ -1,0 +1,159 @@
+/// The data of a symbol: segments of digits, letters, bytes, kanji and hanzi.
+namespace qr_scanner.code
+
+priv struct Content { text: str, bytes: Vec<u8>, sequence: Option<Sequence>, gs1: bool }
+
+/// Reads numbers of any width from the codewords.
+priv struct Bits { data: Vec<u8>, at: u64 = 0 }
+
+priv fn left(b: Bits) -> u64 { b.data.len() * 8 - b.at }
+
+/// The next `count` bits, or `Content` if there aren't as many.
+priv fn take(mut b: Bits, count: u64) -> u64 fails { Error } {
+    if count > left(b) { fail .Content }
+    let out: u64 = 0
+    for i in b.at..b.at + count { out = (out << 1) | ((b.data[i / 8] >> (7 - i % 8).to_u8()) & 1).to_u64() }
+    b.at += count
+    out
+}
+
+const LETTERS: [u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+
+/// The width of a segment's length, which grows with the version.
+priv fn length_width(version: u64, widths: [u64; 3]) -> u64 {
+    if version < 10 { widths[0] } else if version < 27 { widths[1] } else { widths[2] }
+}
+
+priv fn decode_content(data: [u8], version: u64) -> Content fails { Error } {
+    let b = Bits { data: data.to_vec() }
+    let out: Vec<u8> = []
+    let pieces: Vec<Piece> = []
+    let charset: Charset = .Unsaid
+    let sequence: Option<Sequence> = .None
+    let gs1 = false
+    while left(b) >= 4 {
+        let from = out.len()
+        match take(mut b, 4)? {
+            0 => { break }
+            1 => {
+                digits(mut b, length_width(version, [10, 12, 14]), mut out)?
+                pieces.push(Piece { from, to: out.len(), charset: .Ascii })
+            }
+            2 => {
+                letters(mut b, length_width(version, [9, 11, 13]), gs1, mut out)?
+                pieces.push(Piece { from, to: out.len(), charset: .Ascii })
+            }
+            3 => {
+                let index = take(mut b, 4)?
+                let count = take(mut b, 4)? + 1
+                sequence = .Some(Sequence { index, count, parity: take(mut b, 8)?.to_u8() })
+            }
+            4 => {
+                let count = take(mut b, length_width(version, [8, 16, 16]))?
+                if count * 8 > left(b) { fail .Content }
+                for _ in 0..count { out.push(take(mut b, 8)?.to_u8()) }
+                pieces.push(Piece { from, to: out.len(), charset })
+            }
+            5 => { gs1 = true }
+            7 => { charset = charset_of(designator(mut b)?) }
+            8 => {
+                kanji(mut b, length_width(version, [8, 10, 12]), mut out)?
+                pieces.push(Piece { from, to: out.len(), charset: .ShiftJis })
+            }
+            9 => {
+                gs1 = true
+                // Which industry the content is for.
+                let _ = take(mut b, 8)?
+            }
+            // A Chinese addition to the standard, GB/T 18284.
+            13 => {
+                if take(mut b, 4)? != 1 { fail .Content }
+                hanzi(mut b, length_width(version, [8, 10, 12]), mut out)?
+                pieces.push(Piece { from, to: out.len(), charset: .Gb2312 })
+            }
+            _ => { fail .Content }
+        }
+    }
+    Content { text: text_of(out, pieces), bytes: move out, sequence, gs1 }
+}
+
+priv fn digits(mut b: Bits, width: u64, mut out: Vec<u8>) fails { Error } {
+    let count = take(mut b, width)?
+    while count > 0 {
+        let n = std.num.min(count, 3)
+        let value = take(mut b, n * 3 + 1)?
+        let unit: u64 = match n { 3 => 100, 2 => 10, _ => 1 }
+        if value >= unit * 10 { fail .Content }
+        while unit > 0 {
+            out.push('0' + (value / unit % 10).to_u8())
+            unit /= 10
+        }
+        count -= n
+    }
+}
+
+priv fn letters(mut b: Bits, width: u64, gs1: bool, mut out: Vec<u8>) fails { Error } {
+    let count = take(mut b, width)?
+    let from = out.len()
+    while count > 1 {
+        let pair = take(mut b, 11)?
+        if pair >= 45 * 45 { fail .Content }
+        out.push(LETTERS[pair / 45])
+        out.push(LETTERS[pair % 45])
+        count -= 2
+    }
+    if count == 1 {
+        let one = take(mut b, 6)?
+        if one >= 45 { fail .Content }
+        out.push(LETTERS[one])
+    }
+    if gs1 { unescape(mut out, from) }
+}
+
+/// In GS1 content `%` stands for the separator between elements, and `%%` for a percent sign.
+priv fn unescape(mut out: Vec<u8>, from: u64) {
+    let to = from
+    let at = from
+    while at < out.len() {
+        let c = out[at]
+        if c == '%' {
+            if at + 1 < out.len() && out[at + 1] == '%' { at += 1 } else { c = 0x1d }
+        }
+        out[to] = c
+        to += 1
+        at += 1
+    }
+    out.truncate(to)
+}
+
+/// Pairs of bytes in Shift JIS, packed into 13 bits each.
+priv fn kanji(mut b: Bits, width: u64, mut out: Vec<u8>) fails { Error } {
+    for _ in 0..take(mut b, width)? {
+        let packed = take(mut b, 13)?
+        let lead = packed / 0xc0
+        let pair = (lead << 8) + packed % 0xc0
+        pair += if lead < 0x1f { 0x8140 } else { 0xc140 }
+        out.push((pair >> 8).to_u8())
+        out.push((pair & 0xff).to_u8())
+    }
+}
+
+/// Pairs of bytes in GB 2312, packed into 13 bits each.
+priv fn hanzi(mut b: Bits, width: u64, mut out: Vec<u8>) fails { Error } {
+    for _ in 0..take(mut b, width)? {
+        let packed = take(mut b, 13)?
+        let lead = packed / 0x60
+        if lead > 0x55 { fail .Content }
+        out.push((lead + (if lead < 0x0a { 0xa1 } else { 0xa6 })).to_u8())
+        out.push((packed % 0x60 + 0xa1).to_u8())
+    }
+}
+
+/// The number of a character set, in one to three bytes.
+priv fn designator(mut b: Bits) -> u64 fails { Error } {
+    let first = take(mut b, 8)?
+    if first < 0x80 { return first }
+    if first < 0xc0 { return ((first & 0x3f) << 8) | take(mut b, 8)? }
+    if first < 0xe0 { return ((first & 0x1f) << 16) | take(mut b, 16)? }
+    fail .Content
+}

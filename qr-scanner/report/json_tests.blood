@@ -1,0 +1,30 @@
+namespace qr_scanner.report
+
+priv fn sample() -> qr_scanner.detect.Found {
+    qr_scanner.detect.Found {
+        code: qr_scanner.code.Code {
+            text: "a\"b\n\u{e9}", bytes: b"a\"b\n\xe9", version: 2, level: .M, mask: 3, corrected: 1
+            mirrored: false, sequence: .None, gs1: false
+        }
+        corners: [
+            qr_scanner.detect.Point { x: 1.04, y: 2.25 }, qr_scanner.detect.Point { x: 10.0, y: -0.26 }
+            qr_scanner.detect.Point { x: -3.0, y: 0.0 }, qr_scanner.detect.Point { x: 1.96, y: 1234.5 }
+        ]
+    }
+}
+
+test "fields of a symbol" {
+    let out = std.bytes.Bytes.new()
+    push_fields(mut out, sample())
+    assert out.to_str()? == "\"text\":\"a\\\"b\\n\u{e9}\",\"bytes\":\"YSJiCuk=\",\"version\":2,\"level\":\"M\",\"mask\":3,\"corrected\":1,\"corners\":[[1,2.3],[10,-0.3],[-3,0],[2,1234.5]]"
+}
+
+test "rare fields come only if they apply" {
+    let found = sample()
+    found.code.mirrored = true
+    found.code.gs1 = true
+    found.code.sequence = .Some(qr_scanner.code.Sequence { index: 1, count: 4, parity: 200 })
+    let out = std.bytes.Bytes.new()
+    push_fields(mut out, found)
+    assert out.to_str()?.ends_with(",\"mirrored\":true,\"gs1\":true,\"sequence\":{\"index\":1,\"count\":4,\"parity\":200}")
+}

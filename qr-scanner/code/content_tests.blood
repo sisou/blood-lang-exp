@@ -1,0 +1,54 @@
+namespace qr_scanner.code
+
+/// What these bits say in a small symbol.
+priv fn text_in(bits: str) -> str fails { Error } { decode_content(bits_of(bits), 1)?.text.clone() }
+
+test "GS1 content has separators instead of percent signs" {
+    // Mode 5, then `A%B%%C` in mode 2.
+    let data = "0101 0010 000000110"
+    let letters = std.bytes.of_str("A%B%%C")
+    for i in 0..3u64 {
+        let pair: u64 = 0
+        for c in letters[i * 2..i * 2 + 2] { pair = pair * 45 + std.bytes.find_byte(LETTERS, 0, 45, c) }
+        for bit in 0..11u64 { data.push(if (pair >> (10 - bit)) & 1 == 1 { "1" } else { "0" }) }
+    }
+    let content = decode_content(bits_of(data), 1)?
+    assert content.gs1 && content.bytes == b"A\x1dB%C"
+}
+
+test "content that makes no sense is refused" {
+    // A mode that doesn't exist, 1000 in three digits, 45 as a letter, more bytes than there are, half a length.
+    for bits in ["1111", "0001 0000000011 1111101000", "0010 000000001 101101", "0100 00001000 01000001", "0001 0000"] {
+        assert (try text_in(bits)) is .Err(.Content)
+    }
+}
+
+test "content may end without a terminator" {
+    assert text_in("0100 00000001 01000001")? == "A"
+    assert text_in("0100 00000001 01000001 000")? == "A"
+    assert text_in("0000")? == "" && text_in("")? == ""
+}
+
+test "a character may begin in one segment and end in the next" {
+    // ä in UTF-8.
+    assert text_in("0100 00000001 11000011  0100 00000001 10100100  0000")? == "ä"
+}
+
+test "guesses the character set if the symbol doesn't say it" {
+    assert guess_charset(b"plain") == .Utf8 && guess_charset("Grüße") == .Utf8
+    // Café, garçon and “quotes” in Windows-1252.
+    assert guess_charset(b"Caf\xe9") == .Single(WINDOWS_1252)
+    assert guess_charset(b"gar\xe7on") == .Single(WINDOWS_1252)
+    assert guess_charset(b"\x93quotes\x94") == .Single(WINDOWS_1252)
+    // 日本 in Shift JIS.
+    assert guess_charset(b"\x93\xfa\x96\x7b") == .ShiftJis
+}
+
+test "broken characters are replaced" {
+    let out = ""
+    push_text(mut out, b"\x93\xfaA\x93", .ShiftJis)
+    push_text(mut out, b"\xff\xfeA\x00\x3c\xd8", .Utf16)
+    push_text(mut out, b"\xd8\x3c\xdf\x08\xdf", .Utf16)
+    push_text(mut out, b"A\xc4\xe3\xc4B\xff\xffC", .Gb2312)
+    assert out == "日A\u{fffd}\u{feff}A\u{fffd}🌈\u{fffd}A你\u{fffd}B\u{fffd}C"
+}

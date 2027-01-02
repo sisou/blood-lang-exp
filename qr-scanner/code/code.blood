@@ -1,0 +1,130 @@
+/// Reading a whole symbol.
+namespace qr_scanner.code
+
+/// The place of a symbol in a message that is spread over several of them.
+@derive(Copy, Eq, Show)
+pub struct Sequence {
+    /// From 0 to `count - 1`.
+    pub index: u64
+    pub count: u64
+    /// The same in all symbols of a message: its bytes, added without carry.
+    pub parity: u8
+}
+
+/// What a symbol says.
+pub struct Code {
+    pub text: str
+    /// The content as it is stored, before its characters are decoded. Kanji are in Shift JIS.
+    pub bytes: Vec<u8>
+    pub version: u64
+    pub level: Level
+    pub mask: u64
+    /// The number of wrong codewords that were corrected.
+    pub corrected: u64
+    /// Whether the symbol was seen in a mirror.
+    pub mirrored: bool
+    pub sequence: Option<Sequence>
+    /// Whether the content is a list of GS1 elements, such as the number and the expiry date of a product.
+    pub gs1: bool
+}
+
+/// Why a grid can't be read.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No version has this size.
+    Size
+    /// Neither copy of the format information makes sense.
+    Format
+    /// There are more errors than can be corrected.
+    Damaged
+    /// The codewords are right, but don't say anything meaningful.
+    Content
+}
+
+/// Reads a symbol, also if it's mirrored.
+pub fn read(m: Modules) -> Code fails { Error } {
+    let .Some(version) = version_of(m.size()) else { fail .Size }
+    read_straight(m, version) catch {
+        why => {
+            let code = read_straight(m.transposed(), version) catch { _ => { fail why } }
+            code.mirrored = true
+            code
+        }
+    }
+}
+
+priv fn read_straight(m: Modules, version: u64) -> Code fails { Error } {
+    let .Some(format) = format_of(m) else { fail .Format }
+    let raw = raw_codewords(m, version, format.mask)
+    let (data, corrected) = repaired(raw, version, format.level)?
+    let content = decode_content(data, version)?
+    Code {
+        text: content.text.clone()
+        bytes: content.bytes.clone()
+        version
+        level: format.level
+        mask: format.mask
+        corrected
+        mirrored: false
+        sequence: content.sequence
+        gs1: content.gs1
+    }
+}
+
+/// Whether a mask turns this module over.
+priv fn is_masked(mask: u64, x: u64, y: u64) -> bool {
+    match mask {
+        0 => (x + y) % 2 == 0,
+        1 => y % 2 == 0,
+        2 => x % 3 == 0,
+        3 => (x + y) % 3 == 0,
+        4 => (x / 3 + y / 2) % 2 == 0,
+        5 => x * y % 2 + x * y % 3 == 0,
+        6 => (x * y % 2 + x * y % 3) % 2 == 0,
+        _ => ((x + y) % 2 + x * y % 3) % 2 == 0,
+    }
+}
+
+/// The codewords in the order in which they lie in the symbol: up and down in columns of two modules, from the right.
+priv fn raw_codewords(m: Modules, version: u64, mask: u64) -> Vec<u8> {
+    let size = m.size()
+    let fixed = reserved(version)
+    let out: Vec<u8> = Vec.filled(codewords(version), 0)
+    let at: u64 = 0
+    let right = size - 1
+    while right >= 1 {
+        if right == 6 { right = 5 }
+        let upwards = (right + 1) & 2 == 0
+        for step in 0..size {
+            let y = if upwards { size - 1 - step } else { step }
+            for x in [right, right - 1] {
+                if fixed[y * size + x] != 0 || at / 8 >= out.len() { continue }
+                if m.is_dark(x, y) != is_masked(mask, x, y) { out[at / 8] |= 0x80u8 >> (at % 8).to_u8() }
+                at += 1
+            }
+        }
+        if right < 2 { break }
+        right -= 2
+    }
+    out
+}
+
+/// Sorts the codewords into their blocks, corrects each and joins their data. Also returns the number of errors.
+priv fn repaired(raw: [u8], version: u64, level: Level) -> (Vec<u8>, u64) fails { Error } {
+    let b = blocks_of(version, level)
+    let limit = correctable(version, level)
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let corrected: u64 = 0
+    for i in 0..b.count {
+        let length = if i < b.short { b.data } else { b.data + 1 }
+        let block: Vec<u8> = Vec.with_capacity(length + b.check)
+        for j in 0..b.data { block.push(raw[j * b.count + i]) }
+        if i >= b.short { block.push(raw[b.data * b.count + i - b.short]) }
+        let checks = b.count * b.data + b.count - b.short
+        for j in 0..b.check { block.push(raw[checks + j * b.count + i]) }
+        let .Some(wrong) = repair(mut block, b.check, limit) else { fail .Damaged }
+        corrected += wrong
+        out.push_bytes(block[..length])
+    }
+    (move out, corrected)
+}

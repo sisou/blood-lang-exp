@@ -1,0 +1,188 @@
+/// Turning stored bytes into text.
+namespace qr_scanner.code
+
+/// How the characters of a segment are stored.
+@derive(Copy, Eq, Show)
+priv enum Charset {
+    /// The symbol doesn't say, which is common: the standard's default is rarely meant.
+    Unsaid
+    Ascii
+    Utf8
+    Utf16
+    ShiftJis
+    Gb2312
+    /// One byte for each character, with this row of `HIGH_HALVES`.
+    Single(u64)
+}
+
+/// Bytes of the content that are stored in the same way.
+@derive(Copy)
+priv struct Piece { from: u64, to: u64, charset: Charset }
+
+/// The character set that a symbol names with one of these numbers. Big5 and Korean aren't known here: then it's guessed,
+/// like without a number.
+priv fn charset_of(number: u64) -> Charset {
+    match number {
+        0 | 2 => .Single(CP437),
+        1 => .Single(LATIN_1),
+        20 => .ShiftJis,
+        21 => .Single(WINDOWS_1250),
+        22 => .Single(WINDOWS_1251),
+        23 => .Single(WINDOWS_1252),
+        24 => .Single(WINDOWS_1256),
+        25 => .Utf16,
+        26 => .Utf8,
+        27 | 170 => .Ascii,
+        // GB 18030, whose common characters are those of GB 2312.
+        29 => .Gb2312,
+        // ISO/IEC 8859, whose part 12 was never made.
+        n if n >= 3 && n <= 18 && n != 14 => .Single(LATIN_1 + n - 3),
+        _ => .Unsaid,
+    }
+}
+
+/// The text of all pieces together.
+priv fn text_of(bytes: [u8], pieces: [Piece]) -> str {
+    let unsaid: Vec<u8> = []
+    for p in pieces {
+        if p.charset == .Unsaid { unsaid.push_bytes(bytes[p.from..p.to]) }
+    }
+    let guess = guess_charset(unsaid)
+    let out = ""
+    let at: u64 = 0
+    while at < pieces.len() {
+        let p = pieces[at]
+        at += 1
+        // A character can begin in one segment and end in the next.
+        while at < pieces.len() && pieces[at].charset == p.charset && pieces[at].from == p.to {
+            p.to = pieces[at].to
+            at += 1
+        }
+        push_text(mut out, bytes[p.from..p.to], if p.charset == .Unsaid { guess } else { p.charset })
+    }
+    // A byte order mark says how the text is stored and isn't part of it.
+    if out.starts_with("\u{feff}") { return out[3..].clone() }
+    out
+}
+
+/// Bytes that are good UTF-8 nearly always are UTF-8. Otherwise old Japanese and Western encoders are left.
+priv fn guess_charset(bytes: [u8]) -> Charset {
+    if bytes.is_valid_utf8() { return .Utf8 }
+    if looks_japanese(bytes) { .ShiftJis } else { .Single(WINDOWS_1252) }
+}
+
+/// Whether bytes are Shift JIS and hardly anything else: three or more Japanese characters in a row, or one that would
+/// need unprintable characters in Latin-1.
+priv fn looks_japanese(bytes: [u8]) -> bool {
+    let at: u64 = 0
+    let run: u64 = 0
+    let longest: u64 = 0
+    let unprintable = false
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b < 0x80 {
+            run = 0
+            at += 1
+            continue
+        }
+        if b < 0xa0 { unprintable = true }
+        if b >= 0xa1 && b <= 0xdf {
+            at += 1
+        } else {
+            if at + 1 >= bytes.len() || kanji_at(b, bytes[at + 1]) == 0 { return false }
+            at += 2
+        }
+        run += 1
+        longest = std.num.max(longest, run)
+    }
+    unprintable || longest >= 3
+}
+
+/// The character for two bytes of Shift JIS, or 0.
+priv fn kanji_at(lead: u8, trail: u8) -> u32 {
+    if !(lead >= 0x81 && lead <= 0x9f) && !(lead >= 0xe0 && lead <= 0xeb) { return 0 }
+    if trail < 0x40 || trail > 0xfc { return 0 }
+    let row = lead.to_u64() - (if lead < 0xa0 { 0x81 } else { 0xc1 })
+    let index = row * 0xc0 + trail.to_u64() - 0x40
+    if index < KANJI.len() { KANJI[index].to_u32() } else { 0 }
+}
+
+/// The character for two bytes of GB 2312, or 0.
+priv fn hanzi_at(lead: u8, trail: u8) -> u32 {
+    if !(lead >= 0xa1 && lead <= 0xaa) && !(lead >= 0xb0 && lead <= 0xfb) { return 0 }
+    if trail < 0xa1 || trail == 0xff { return 0 }
+    let row = lead.to_u64() - (if lead < 0xb0 { 0xa1 } else { 0xa6 })
+    let index = row * 0x60 + trail.to_u64() - 0xa1
+    if index < HANZI.len() { HANZI[index].to_u32() } else { 0 }
+}
+
+const REPLACEMENT: u32 = 0xfffd
+
+priv fn push_text(mut out: str, bytes: [u8], charset: Charset) {
+    match charset {
+        .Unsaid | .Utf8 => out.push(std.text.from_utf8_lossy(bytes)),
+        .Ascii => {
+            for b in bytes { out.push_scalar(if b < 0x80 { b.to_u32() } else { REPLACEMENT }) }
+        }
+        .Single(row) => {
+            for b in bytes {
+                out.push_scalar(if b < 0x80 { b.to_u32() } else { HIGH_HALVES[row][b.to_u64() - 0x80].to_u32() })
+            }
+        }
+        .Utf16 => push_utf16(mut out, bytes),
+        .ShiftJis => push_pairs(mut out, bytes, true),
+        .Gb2312 => push_pairs(mut out, bytes, false),
+    }
+}
+
+/// Shift JIS or GB 2312, where most characters need two bytes.
+priv fn push_pairs(mut out: str, bytes: [u8], japanese: bool) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let b = bytes[at]
+        at += 1
+        if b < 0x80 {
+            out.push_scalar(b.to_u32())
+        } else if japanese && b >= 0xa1 && b <= 0xdf {
+            // Katakana of half the width.
+            out.push_scalar(0xff61 + b.to_u32() - 0xa1)
+        } else {
+            let c = if at == bytes.len() {
+                0
+            } else if japanese {
+                kanji_at(b, bytes[at])
+            } else {
+                hanzi_at(b, bytes[at])
+            }
+            out.push_scalar(if c == 0 { REPLACEMENT } else { c })
+            // Letters after a broken character are kept.
+            if c != 0 || (at < bytes.len() && bytes[at] >= 0x80) { at += 1 }
+        }
+    }
+}
+
+/// UTF-16 with the high byte first, unless a byte order mark says otherwise.
+priv fn push_utf16(mut out: str, bytes: [u8]) {
+    let swapped = bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe
+    let high: u32 = 0
+    for i in 0..bytes.len() / 2 {
+        let a = bytes[i * 2].to_u32()
+        let b = bytes[i * 2 + 1].to_u32()
+        let unit = if swapped { (b << 8) | a } else { (a << 8) | b }
+        if high != 0 {
+            let first = high
+            high = 0
+            if unit >= 0xdc00 && unit < 0xe000 {
+                out.push_scalar(0x10000 + ((first - 0xd800) << 10) + unit - 0xdc00)
+                continue
+            }
+            out.push_scalar(REPLACEMENT)
+        }
+        if unit >= 0xd800 && unit < 0xdc00 {
+            high = unit
+        } else {
+            out.push_scalar(if unit >= 0xdc00 && unit < 0xe000 { REPLACEMENT } else { unit })
+        }
+    }
+    if high != 0 || bytes.len() % 2 != 0 { out.push_scalar(REPLACEMENT) }
+}

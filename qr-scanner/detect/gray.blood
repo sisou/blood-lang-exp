@@ -1,0 +1,30 @@
+/// Finding symbols in a picture.
+namespace qr_scanner.detect
+
+/// A picture in shades of gray, row by row from the top left, with 0 for black.
+pub struct Gray {
+    pub w: u64
+    pub h: u64
+    pub pixels: Vec<u8>
+}
+
+/// What shines through transparent pixels.
+@derive(Copy, Eq, Show)
+pub enum Paper { White, Black }
+
+/// Turns RGBA pixels, four bytes each, into shades of gray. `into` keeps its memory from picture to picture.
+pub fn Gray.load_rgba(mut into: Gray, rgba: [u8], w: u64, h: u64, paper: Paper) requires rgba.len() == w * h * 4 {
+    into.w = w
+    into.h = h
+    into.pixels.resize_u8(w * h, 0)
+    let back: u32 = match paper { .White => 255, .Black => 0 }
+    for i in 0..w * h {
+        let p = rgba[i * 4..i * 4 + 4]
+        let luma = (p[0].to_u32() * 77 + p[1].to_u32() * 150 + p[2].to_u32() * 29 + 128) >> 8
+        let alpha = p[3].to_u32()
+        into.pixels[i] = (if alpha == 255 { luma } else { (luma * alpha + back * (255 - alpha) + 127) / 255 }).to_u8()
+    }
+}
+
+/// An empty picture, to be filled later.
+pub fn Gray.empty() -> Gray { Gray { w: 0, h: 0, pixels: [] } }

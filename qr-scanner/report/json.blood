@@ -1,0 +1,44 @@
+/// What was found, as JSON. The command line program and the browser get the same.
+namespace qr_scanner.report
+
+/// Appends a symbol's fields, without the braces around them:
+///
+/// - `text`, and `bytes` in Base64
+/// - `version`, `level`, `mask`, and the number of `corrected` codewords
+/// - `corners`: four pairs of x and y in pixels, from the top left one clockwise as seen in the symbol
+/// - `mirrored`, `gs1` and `sequence` only if they apply
+pub fn push_fields(mut out: std.bytes.Bytes, f: qr_scanner.detect.Found) {
+    let c = f.code
+    out.push_str("\"text\":")
+    std.json.push_str(mut out, c.text)
+    out.push_str(",\"bytes\":\"")
+    out.push_str(std.enc.base64_str(c.bytes, .Standard))
+    out.push_str("\",\"version\":${c.version},\"level\":\"${c.level.name()}\",\"mask\":${c.mask}")
+    out.push_str(",\"corrected\":${c.corrected},\"corners\":[")
+    for i in 0..4u64 {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        push_tenths(mut out, f.corners[i].x)
+        out.push_byte(',')
+        push_tenths(mut out, f.corners[i].y)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+    if c.mirrored { out.push_str(",\"mirrored\":true") }
+    if c.gs1 { out.push_str(",\"gs1\":true") }
+    if c.sequence is .Some(s) {
+        out.push_str(",\"sequence\":{\"index\":${s.index},\"count\":${s.count},\"parity\":${s.parity}}")
+    }
+}
+
+/// A number with at most one digit after the point.
+priv fn push_tenths(mut out: std.bytes.Bytes, x: f64) {
+    let tenths = (x * 10.0).round().to_i64()
+    if tenths < 0 { out.push_byte('-') }
+    let size = tenths.abs().to_u64()
+    out.push_u64(size / 10)
+    if size % 10 != 0 {
+        out.push_byte('.')
+        out.push_u64(size % 10)
+    }
+}

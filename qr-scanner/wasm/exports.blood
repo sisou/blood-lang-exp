@@ -1,0 +1,50 @@
+/// The functions that `site/scanner.js` calls.
+namespace qr_scanner.wasm
+
+/// A scanner and the memory that it uses again for each picture.
+priv struct Session {
+    scanner: qr_scanner.detect.Scanner
+    picture: qr_scanner.detect.Gray
+    answer: std.bytes.Bytes
+}
+
+@export("qr_new")
+pub fn qr_new() -> u64 {
+    std.hot.box_new<Session>(Session {
+        scanner: qr_scanner.detect.Scanner.new()
+        picture: qr_scanner.detect.Gray.empty()
+        answer: std.bytes.Bytes.new()
+    })
+}
+
+@export("qr_free")
+pub fn qr_free(session: u64) {
+    let _ = std.hot.try_box_drop<Session>(session)
+}
+
+/// Looks for symbols in RGBA pixels. Returns the length of the answer, which `qr_answer` hands over: a JSON list of
+/// objects, whose fields are in `report/json.blood`.
+@export("qr_scan")
+pub fn qr_scan(session: u64, rgba: [u8], width: u32, height: u32, thorough: bool) -> u32 {
+    let s = std.hot.box_take<Session>(session)
+    defer std.hot.box_put<Session>(session, move s)
+    s.picture.load_rgba(rgba, width.to_u64(), height.to_u64(), .White)
+    let all = s.scanner.scan(s.picture, if thorough { .Thorough } else { .Quick })
+    s.answer.clear()
+    s.answer.push_byte('[')
+    for i in 0..all.len() {
+        s.answer.push_str(if i == 0 { "{" } else { ",{" })
+        qr_scanner.report.push_fields(mut s.answer, all[i])
+        s.answer.push_byte('}')
+    }
+    s.answer.push_byte(']')
+    s.answer.len().to_u32()
+}
+
+/// Copies the latest answer into `out`, which has to be as long as it.
+@export("qr_answer")
+pub fn qr_answer(session: u64, mut out: [u8]) {
+    let s = std.hot.box_take<Session>(session)
+    defer std.hot.box_put<Session>(session, move s)
+    let _ = std.slice.copy_bytes(mut out, s.answer.view_of())
+}

@@ -1,0 +1,9 @@
+/// Finds and reads QR codes in images and video, on the command line and in the browser.
+Package {
+    name: "qr-scanner"
+    version: "0.1.0"
+    entry: "qr_scanner.cli.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    ffi: Ffi { symbols: ["qr_*"] }
+    deps: [Dep { name: "image", source: .Blood }]
+}

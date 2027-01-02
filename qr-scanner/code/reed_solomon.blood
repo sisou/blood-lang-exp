@@ -1,0 +1,121 @@
+/// Reed-Solomon error correction over the field with 256 elements that QR codes use.
+namespace qr_scanner.code
+
+/// Powers of two in the field, twice in a row so that sums of two logarithms need no reduction.
+const POWERS: [u8; 510] = powers()
+/// The logarithm of each element. That of zero means nothing.
+const LOGS: [u8; 256] = logs()
+
+priv fn powers() -> [u8; 510] {
+    let out: [u8; 510] = [0; 510]
+    let x: u32 = 1
+    for i in 0..255u64 {
+        out[i] = x.to_u8()
+        out[i + 255] = x.to_u8()
+        x = (x << 1) ^ ((x >> 7) * 0x11d)
+    }
+    out
+}
+
+priv fn logs() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    let x: u32 = 1
+    for i in 0..255u64 {
+        out[x.to_u64()] = i.to_u8()
+        x = (x << 1) ^ ((x >> 7) * 0x11d)
+    }
+    out
+}
+
+@inline
+priv fn mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 { return 0 }
+    POWERS[LOGS[a.to_u64()].to_u64() + LOGS[b.to_u64()].to_u64()]
+}
+
+@inline
+priv fn div(a: u8, b: u8) -> u8 {
+    if a == 0 { return 0 }
+    POWERS[LOGS[a.to_u64()].to_u64() + 255 - LOGS[b.to_u64()].to_u64()]
+}
+
+/// The polynomial at `x`. Its constant term comes first.
+priv fn value_at(poly: [u8], x: u8) -> u8 {
+    let out: u8 = 0
+    for i in 0..poly.len() { out = mul(out, x) ^ poly[poly.len() - 1 - i] }
+    out
+}
+
+/// Repairs a block whose last `check` codewords are for error correction. Returns how many codewords were wrong, or
+/// nothing if that were more than `limit`. Then the block is left as it was.
+priv fn repair(mut block: [u8], check: u64, limit: u64) -> Option<u64> {
+    let n = block.len()
+    let syndromes: Vec<u8> = Vec.filled(check, 0)
+    let clean = true
+    for i in 0..check {
+        let s: u8 = 0
+        for c in block { s = mul(s, POWERS[i]) ^ c }
+        syndromes[i] = s
+        if s != 0 { clean = false }
+    }
+    if clean { return .Some(0) }
+
+    let (locator, count) = find_locator(syndromes)
+    if count > limit { return .None }
+
+    // Where the locator is zero, and how much is wrong there (Forney's formula).
+    let evaluator: Vec<u8> = Vec.filled(check, 0)
+    for i in 0..check {
+        for j in 0..=std.num.min(i, count) { evaluator[i] ^= mul(syndromes[i - j], locator[j]) }
+    }
+    let fixes: Vec<(u64, u8)> = []
+    for power in 0..n {
+        let inverse = POWERS[255 - power]
+        if value_at(locator[..count + 1], inverse) != 0 { continue }
+        // The derivative: in this field only the odd powers are left.
+        let slope: u8 = 0
+        let i: u64 = 1
+        while i <= count {
+            slope ^= mul(locator[i], POWERS[(255 - power) * (i - 1) % 255])
+            i += 2
+        }
+        if slope == 0 { return .None }
+        let amount = mul(div(value_at(evaluator, inverse), slope), POWERS[power])
+        fixes.push((n - 1 - power, amount))
+    }
+    if fixes.len() != count { return .None }
+    for f in fixes { block[f.0] ^= f.1 }
+    .Some(count)
+}
+
+/// The shortest polynomial whose zeros tell where the errors are, and its degree (Berlekamp and Massey).
+priv fn find_locator(syndromes: [u8]) -> (Vec<u8>, u64) {
+    let n = syndromes.len()
+    let locator: Vec<u8> = Vec.filled(n + 1, 0)
+    let before: Vec<u8> = Vec.filled(n + 1, 0)
+    locator[0] = 1
+    before[0] = 1
+    let degree: u64 = 0
+    let gap: u64 = 1
+    let last: u8 = 1
+    for i in 0..n {
+        let miss = syndromes[i]
+        for j in 1..=degree { miss ^= mul(locator[j], syndromes[i - j]) }
+        if miss == 0 {
+            gap += 1
+            continue
+        }
+        let factor = div(miss, last)
+        let old = locator.clone()
+        for j in gap..=n { locator[j] ^= mul(factor, before[j - gap]) }
+        if degree * 2 <= i {
+            degree = i + 1 - degree
+            before = move old
+            last = miss
+            gap = 1
+        } else {
+            gap += 1
+        }
+    }
+    (move locator, degree)
+}

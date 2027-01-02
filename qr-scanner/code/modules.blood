@@ -1,0 +1,36 @@
+/// The symbol itself: from a grid of dark and light squares to the text.
+namespace qr_scanner.code
+
+/// The smallest and largest number of modules along an edge.
+pub const MIN_SIZE: u64 = 21
+pub const MAX_SIZE: u64 = 177
+
+/// A square grid of dark and light modules, without the quiet zone around it.
+pub struct Modules {
+    priv size: u64
+    /// Row by row, 1 for dark.
+    priv cells: Vec<u8>
+}
+
+/// A grid of light modules.
+pub fn Modules.new(size: u64) -> Modules {
+    Modules { size, cells: Vec.filled(size * size, 0) }
+}
+
+/// The number of modules along an edge.
+pub fn Modules.size(m: Modules) -> u64 { m.size }
+
+pub fn Modules.is_dark(m: Modules, x: u64, y: u64) -> bool { m.cells[y * m.size + x] != 0 }
+
+pub fn Modules.set(mut m: Modules, x: u64, y: u64, dark: bool) {
+    m.cells[y * m.size + x] = if dark { 1 } else { 0 }
+}
+
+/// The same symbol seen in a mirror: rows and columns change places.
+pub fn Modules.transposed(m: Modules) -> Modules {
+    let out = Modules.new(m.size)
+    for y in 0..m.size {
+        for x in 0..m.size { out.cells[x * m.size + y] = m.cells[y * m.size + x] }
+    }
+    out
+}
