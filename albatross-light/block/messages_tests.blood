@@ -15,7 +15,7 @@ test "precommit messages match upstream" {
             let .Macro(b) = sample_block(index)? else { fail std.NotFound {} }
             // Blocks 0 and 9 are genesis blocks, which nobody signed.
             let round = if b.justification is .Some(proof) { proof.round } else { 7 }
-            assert std.enc.hex_str(b.header().precommit_hash(round)) == hash
+            assert std.enc.hex_str(b.precommit_hash(round)) == hash
         }
     }
 }

@@ -11,15 +11,15 @@ priv const SKIP_STATE_PREFIX: u8 = 7
 
 /// The hash that validators sign to accept a macro block in a round of Tendermint. The round is the
 /// one in the block's `TendermintProof`. = `TendermintVote::hash`
-pub fn MacroHeader.precommit_hash(h: MacroHeader, round: u32) -> [u8; 32] {
+pub fn MacroBlock.precommit_hash(b: MacroBlock, round: u32) -> [u8; 32] {
     let out = Vec.with_capacity<u8>(43)
     out.push(PRECOMMIT_PREFIX)
-    out.push(h.network.to_u8())
+    out.push(b.header.network.to_u8())
     out.push_u32_be(round)
-    out.push_u32_be(h.block_number)
+    out.push_u32_be(b.header.block_number)
     // A vote for a proposal; votes for none have a 0 here.
     out.push(1)
-    out.push_bytes(h.hash_blake2s())
+    out.push_bytes(b.voted_hash)
     std.crypto.blake2s_256(out)
 }
 

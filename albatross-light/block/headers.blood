@@ -174,8 +174,9 @@ priv fn payload_root(h: MacroHeader) -> [u8; 32] {
 }
 
 /// Hashes the header. `digest` is the hash function to use, except for the validators, the punished
-/// set and the body, which always go through Blake2s. = `SerializeContent for MacroHeader`
-priv fn hash_macro_header(h: MacroHeader, digest: [u8] -> [u8; 32]) -> [u8; 32] {
+/// set and the body, which always go through Blake2s: `payload` is their `payload_root`.
+/// = `SerializeContent for MacroHeader`
+priv fn hash_macro_header(h: MacroHeader, payload: [u8; 32], digest: [u8] -> [u8; 32]) -> [u8; 32] {
     let interlink: Vec<u8> = []
     push_option(mut interlink, h.interlink, push_interlink)
     let extra_data: Vec<u8> = []
@@ -193,18 +194,24 @@ priv fn hash_macro_header(h: MacroHeader, digest: [u8] -> [u8; 32]) -> [u8; 32] 
     out.push_bytes(h.seed)
     out.push_bytes(digest(extra_data))
     out.push_bytes(h.state_root)
-    out.push_bytes(payload_root(h))
+    out.push_bytes(payload)
     out.push_bytes(h.history_root)
     if h.version >= VERSION_2 { out.push_bytes(h.diff_root) }
     digest(out)
 }
 
 /// The hash that names the block.
-pub fn MacroHeader.hash(h: MacroHeader) -> BlockHash {
-    BlockHash { bytes: hash_macro_header(h) { data => blake2b_256(data) } }
-}
+pub fn MacroHeader.hash(h: MacroHeader) -> BlockHash { h.hashes().0 }
 
 /// The Blake2s hash of the header, which is what validators sign.
-pub fn MacroHeader.hash_blake2s(h: MacroHeader) -> [u8; 32] {
-    hash_macro_header(h) { data => std.crypto.blake2s_256(data) }
+pub fn MacroHeader.hash_blake2s(h: MacroHeader) -> [u8; 32] { h.hashes().1 }
+
+/// Both hashes of the header: the one that names the block, and the one that validators sign. Nearly all of the work
+/// is the hash of an election block's validators, which is the same in both.
+pub fn MacroHeader.hashes(h: MacroHeader) -> (BlockHash, [u8; 32]) {
+    let payload = payload_root(h)
+    (
+        BlockHash { bytes: hash_macro_header(h, payload) { data => blake2b_256(data) } },
+        hash_macro_header(h, payload) { data => std.crypto.blake2s_256(data) },
+    )
 }

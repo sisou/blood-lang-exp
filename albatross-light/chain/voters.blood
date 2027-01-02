@@ -66,7 +66,7 @@ priv fn verify_votes(
     match block {
         .Macro(b) => {
             let .Some(proof) = b.justification else { fail .InvalidJustification }
-            if !have_signed(mut verifier, mut voters, proof.sig, { => b.header().precommit_hash(proof.round) }) {
+            if !have_signed(mut verifier, mut voters, proof.sig, { => b.precommit_hash(proof.round) }) {
                 fail .InvalidJustification
             }
         }

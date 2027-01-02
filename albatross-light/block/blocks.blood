@@ -24,11 +24,13 @@ pub fn MicroBlock.hash(b: MicroBlock) -> BlockHash { b.hash }
 /// Whether the validators agreed to skip the proposer.
 pub fn MicroBlock.is_skip(b: MicroBlock) -> bool { b.justification is .Some(.Skip(_)) }
 
-/// A checkpoint or election block. The header can't be changed, so the hash that is kept with it
+/// A checkpoint or election block. The header can't be changed, so the hashes that are kept with it
 /// can't go stale.
 pub struct MacroBlock {
     priv header: MacroHeader
     priv hash: BlockHash
+    /// The header's Blake2s hash, which the votes for the block are about.
+    priv voted_hash: [u8; 32]
     pub body: Option<MacroBody>
     pub justification: Option<TendermintProof>
 }
@@ -37,8 +39,8 @@ pub struct MacroBlock {
 pub fn MacroBlock.new(
     move header: MacroHeader, move body: Option<MacroBody>, move justification: Option<TendermintProof>,
 ) -> MacroBlock {
-    let hash = header.hash()
-    MacroBlock { header, hash, body, justification }
+    let (hash, voted_hash) = header.hashes()
+    MacroBlock { header, hash, voted_hash, body, justification }
 }
 
 /// The block's header.
