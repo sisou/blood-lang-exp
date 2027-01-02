@@ -408,6 +408,31 @@ test "asks for a place in the mesh again when the time is over" {
     }
 }
 
+test "a request for a place in the mesh that couldn't be sent is written again a second later" {
+    let graft = "121a101a0e0a0c626c6f636b2d686561646572"
+    let s = subscribed()
+    let _ = s.greeting(START)
+    assert s.read(prune(60), START) == Outcome { messages: [], reply: [], violation: .None }
+    let due = START + 62 * SECOND
+    for attempt in 0..3u64 {
+        let reply: Vec<u8> = []
+        let now = due + attempt * SECOND
+        s.tick(now - 1, mut reply)
+        assert reply.is_empty()
+        s.tick(now, mut reply)
+        assert std.enc.hex_str(reply) == graft && s.next_tick() == .None
+        s.ask_again(now)
+        assert s.next_tick() == .Some(now + SECOND)
+        // Not twice as late.
+        s.ask_again(now + 5)
+        assert s.next_tick() == .Some(now + SECOND)
+    }
+    // It isn't asked for if there is a later time already, or if the node has taken us in by itself.
+    assert s.read(prune(60), due + 2 * SECOND) == Outcome { messages: [], reply: [], violation: .None }
+    s.ask_again(due + 2 * SECOND)
+    assert s.next_tick() == .Some(due + 64 * SECOND)
+}
+
 test "the longest time to stay out of the mesh counts" {
     let s = subscribed()
     let _ = s.read(prune(60), START)

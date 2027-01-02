@@ -261,7 +261,7 @@ pub fn Peer.tick(mut p: Peer, now: u64) fails { Why } {
     if p.gossip_stream != 0 {
         let reply: Vec<u8> = []
         p.subscription.tick(now, mut reply)
-        send_gossip(mut p, reply)
+        if !reply.is_empty() && !send_gossip(mut p, reply) { p.subscription.ask_again(now) }
     }
 }
 

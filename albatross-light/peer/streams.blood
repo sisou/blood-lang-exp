@@ -111,9 +111,12 @@ priv fn subscribe(mut p: Peer) {
     p.gossip_stream = dial(mut p, .Gossip, protocol, greeting, 0)
 }
 
-/// Sends RPCs, which have to be complete, on our stream for gossip.
-priv fn send_gossip(mut p: Peer, rpcs: [u8]) {
-    if p.session.unsent(p.gossip_stream) <= MAX_GOSSIP_UNSENT { p.session.send(p.gossip_stream, rpcs) }
+/// Sends RPCs, which have to be complete, on our stream for gossip. Returns false if they are dropped instead, because
+/// the node doesn't take what was sent before.
+priv fn send_gossip(mut p: Peer, rpcs: [u8]) -> bool {
+    if p.session.unsent(p.gossip_stream) > MAX_GOSSIP_UNSENT { return false }
+    p.session.send(p.gossip_stream, rpcs)
+    true
 }
 
 /// Notes a stream that the node opened.
@@ -225,7 +228,8 @@ priv fn read_gossip(mut p: Peer, i: u64, bytes: [u8], mut events: Vec<Event>) {
             if move decoded is .Ok(block) { events.push(.Announced(block)) }
         }
     }
-    send_gossip(mut p, reply)
+    // If the node doesn't take this, it can announce the messages again.
+    let _ = send_gossip(mut p, reply)
     // The node opens a new stream if it has more to say.
     if read is .Err(_) { refuse(mut p, i) }
 }

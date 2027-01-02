@@ -44,6 +44,8 @@ priv const DEFAULT_BACKOFF: u64 = 60
 priv const MAX_BACKOFF: u64 = 3600
 /// What is added to it, in seconds. The node starts the time again if we are early.
 priv const BACKOFF_SLACK: u64 = 2
+/// When to try again to ask for a place in the mesh, if the node didn't take the request.
+priv const GRAFT_RETRY: u64 = SECOND
 
 /// The keys of the fields that are used, see `src/generated/rpc.proto` of the crate.
 priv const RPC_SUBSCRIPTION: u64 = 0x0a
@@ -131,6 +133,12 @@ pub fn Subscription.tick(mut s: Subscription, now: u64, mut reply: Vec<u8>) {
     let rpc: Vec<u8> = []
     s.push_graft(mut rpc)
     push_rpc(mut reply, rpc)
+}
+
+/// Has to be told if what `tick` wrote couldn't be sent, because the node doesn't take anything at the moment. Then
+/// `tick` writes it again a little later: nothing else would ask for a place in the mesh any more.
+pub fn Subscription.ask_again(mut s: Subscription, now: u64) {
+    if s.graft_at is .None { s.graft_at = .Some(now + GRAFT_RETRY) }
 }
 
 priv fn Subscription.is_graft_due(s: Subscription, now: u64) -> bool { s.graft_at is .Some(at) && at <= now }

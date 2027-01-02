@@ -182,6 +182,49 @@ test "a node that doesn't want to send us blocks is asked again later" {
     }
 }
 
+test "a node that doesn't take what we say is asked again for a place in its mesh" {
+    provide { std.sys.SystemFs } {
+        let l = joined(std.u64.MAX)?
+        // The node lets our stream fill up, as in the test below.
+        l.node.is_generous = false
+        for round in 0..150u64 {
+            let ihave = field(0x0a, "block-header")
+            for i in 0..100u64 {
+                let id = Vec.filled<u8>(24, 0)
+                id.push_u64_be(100 * round + i)
+                ihave.push_bytes(field(0x12, id))
+            }
+            l.node.send(NODE_GOSSIP, rpc(field(0x1a, field(0x0a, ihave))))
+            l.now += SECOND
+            l.run()?
+        }
+        let full = l.peer.session.unsent(OUR_GOSSIP)
+        assert full > 65536
+        let from = l.now
+        l.node.send(NODE_GOSSIP, recorded(["out of the mesh"])?)
+        l.run()?
+        l.wait(from + 30 * SECOND)?
+        l.node.send(PINGS, "a ping")
+        l.run()?
+        assert l.peer.deadline() == from + 62 * SECOND
+        // The request has no room, so it is due again each second, and doesn't pile up.
+        for late in 62..65u64 {
+            l.wait(from + late * SECOND)?
+            assert l.peer.session.unsent(OUR_GOSSIP) == full && l.peer.deadline() == from + (late + 1) * SECOND
+        }
+        // On a new stream the node has room, and gets it when it is due the next time.
+        l.node.reset(OUR_GOSSIP)
+        l.node.send(PINGS, "a ping")
+        l.run()?
+        assert l.node.agree(5, "/meshsub/1.3.0") == unhex(SUBSCRIBE)
+        l.run()?
+        assert l.node.take(5).is_empty() && l.peer.deadline() == from + 65 * SECOND
+        l.wait(from + 65 * SECOND)?
+        assert l.node.take(5) == unhex(GRAFT)
+        assert l.peer.deadline() > from + 70 * SECOND
+    }
+}
+
 test "gossip that the node doesn't take isn't kept" {
     let l = joined(std.u64.MAX)?
     l.node.is_generous = false
