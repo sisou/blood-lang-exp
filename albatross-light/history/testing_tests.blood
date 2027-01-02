@@ -10,14 +10,6 @@ priv fn hash_of(c: std.json.Cursor, key: str) -> [u8; 32] fails { std.json.Bad, 
     albatross_light.testkit.unhex_32(c.field(key)?.as_str()?)?
 }
 
-priv fn address_of(c: std.json.Cursor, key: str) -> albatross_light.account.Address
-    fails { std.json.Bad, std.Malformed }
-{
-    let address = albatross_light.account.Address { bytes: [0; 20] }
-    albatross_light.testkit.unhex_into(c.field(key)?.as_str()?, mut address.bytes)?
-    address
-}
-
 priv fn number_of(c: std.json.Cursor, key: str) -> u32 fails { std.json.Bad } { c.field(key)?.as_u64()?.to_u32() }
 
 priv fn network_of(c: std.json.Cursor) -> albatross_light.block.NetworkId fails { std.json.Bad } {
@@ -39,14 +31,15 @@ priv fn described(c: std.json.Cursor) -> Entry fails { std.json.Bad, std.Malform
 priv fn described_what(c: std.json.Cursor) -> What fails { std.json.Bad, std.Malformed } {
     let kind = c.field("kind")?.as_str()?
     if kind == "transaction" {
-        let transaction = described_transaction(c)?
+        let transaction = albatross_light.transaction.described(c, "recipient_data", "validity_start_height")?
         return .Transaction(albatross_light.transaction.Executed {
             succeeded: c.field("succeeded")?.as_bool()?, transaction,
         })
     }
-    let validator = address_of(c, "validator")?
+    let validator = albatross_light.testkit.address_of(c, "validator")?
     if kind == "reward" {
-        return .Reward { validator, recipient: address_of(c, "recipient")?, value: c.field("value")?.as_u64()? }
+        let recipient = albatross_light.testkit.address_of(c, "recipient")?
+        return .Reward { validator, recipient, value: c.field("value")?.as_u64()? }
     }
     let offense_block = number_of(c, "offense_block")?
     if kind == "penalize" { return .Penalty { validator, slot: number_of(c, "slot")?.to_u16(), offense_block } }
@@ -68,27 +61,6 @@ priv fn described_what(c: std.json.Cursor) -> What fails { std.json.Bad, std.Mal
 
 priv fn described_slots(c: std.json.Cursor) -> Slots fails { std.json.Bad } {
     Slots { first: c.index(0)?.as_u64()?.to_u16(), end: c.index(1)?.as_u64()?.to_u16() }
-}
-
-priv fn described_transaction(c: std.json.Cursor) -> albatross_light.transaction.Transaction
-    fails { std.json.Bad, std.Malformed }
-{
-    let sender_type = albatross_light.account.AccountType.of(number_of(c, "sender_type")?.to_u8())
-    let recipient_type = albatross_light.account.AccountType.of(number_of(c, "recipient_type")?.to_u8())
-    assert sender_type is .Some(_) && recipient_type is .Some(_)
-    albatross_light.transaction.Transaction {
-        sender: address_of(c, "sender")?
-        sender_type: sender_type ?? .Basic
-        sender_data: bytes_of(c, "sender_data")?
-        recipient: address_of(c, "recipient")?
-        recipient_type: recipient_type ?? .Basic
-        recipient_data: bytes_of(c, "recipient_data")?
-        value: c.field("value")?.as_u64()?
-        fee: c.field("fee")?.as_u64()?
-        validity_start: number_of(c, "validity_start_height")?
-        network: network_of(c)?
-        flags: number_of(c, "flags")?.to_u8()
-    }
 }
 
 /// Reads one entry, and tells how many bytes it took.

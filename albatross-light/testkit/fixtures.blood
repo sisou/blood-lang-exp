@@ -18,6 +18,15 @@ pub fn unhex_32(s: str) -> [u8; 32] fails { std.Malformed } {
     out
 }
 
+/// The address that a JSON field holds in hex.
+pub fn address_of(c: std.json.Cursor, key: str) -> albatross_light.account.Address
+    fails { std.json.Bad, std.Malformed }
+{
+    let address = albatross_light.account.Address { bytes: [0; 20] }
+    unhex_into(c.field(key)?.as_str()?, mut address.bytes)?
+    address
+}
+
 /// The JSON of a recording with only the first steps of `fixtures/chain_NAME.json`.
 pub fn load_steps(name: str, count: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     let raw = load("chain_$name.json")?

@@ -20,7 +20,7 @@ pub fn Blockchain.push_macro(mut chain: Blockchain, move block: albatross_light.
 
     let mismatch = chain.checkpoint is .Some(trusted)
         && trusted.block_number == new.block_number() && trusted.hash != hash
-    let events = chain.jump_to(new, elected)
+    let events = jump_to(mut chain, new, elected)
     if mismatch { events.push(.CheckpointMismatch(hash)) }
     Pushed { result: .Extended, events }
 }
@@ -41,7 +41,7 @@ pub fn Blockchain.push_pico_election(mut chain: Blockchain, move block: albatros
     new.verify(chain.network, chain.policy, latest_timestamp()) catch { e => fail .InvalidBlock(e) }
     let elected = elected_voters(new, chain.voters) catch { e => fail .InvalidBlock(e) }
     if albatross_light.curve25519.seed_entropy(new.seed()).is_none() { fail .InvalidBlock(.InvalidSeed) }
-    Pushed { result: .Extended, events: chain.jump_to(new, elected) }
+    Pushed { result: .Extended, events: jump_to(mut chain, new, elected) }
 }
 
 /// Whether a macro block brings nothing new, and what to say about it then.
@@ -52,7 +52,7 @@ priv fn Blockchain.already_has(chain: Blockchain, block: albatross_light.block.M
 }
 
 /// Makes a new macro block the head, whatever lies between it and the old one.
-priv fn Blockchain.jump_to(
+priv fn jump_to(
     mut chain: Blockchain, move block: albatross_light.block.Block, move elected: Option<Voters>,
 ) -> Vec<Event> {
     let hash = block.hash()

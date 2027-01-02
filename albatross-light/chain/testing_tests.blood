@@ -54,26 +54,15 @@ priv fn renumbered(block: albatross_light.block.Block, number: u32) -> albatross
 /// is as if it came through `push` or, if its parent isn't stored, through `push_macro`: which branch wins, what is
 /// forgotten. The validators stay the same.
 pub fn trust(mut chain: Blockchain, move block: albatross_light.block.Block) -> PushResult fails { PushError } {
-    let (hash, is_macro) = (block.hash(), block.is_macro())
     if block.block_number() <= macro_height(chain) { return .Ignored }
-    if chain.store.infos.contains(hash) { return .Known }
+    if chain.store.infos.contains(block.hash()) { return .Known }
     let elected: Option<Voters> = if block.is_election(chain.policy) { .Some(chain.voters.clone()) } else { .None }
-    let result: PushResult = .Extended
-    if chain.store.infos.get_view(block.parent_hash()) is .Some(parent) {
-        let order = order_chains(chain.store, chain.head(), block, parent)
-        put(mut chain.store, ChainInfo { block, on_main_chain: false, main_chain_successor: .None, entropy: .None })
-        if order is .Inferior { return .Ignored }
-        if order is .Unknown { return .Forked }
-        if order is .Superior { result = .Rebranched }
-        let _ = switch_main_chain(mut chain.store, chain.head, hash)
-    } else {
-        if !is_macro { fail .Orphan }
-        put(mut chain.store, ChainInfo { block, on_main_chain: true, main_chain_successor: .None, entropy: .None })
-    }
-    chain.head = hash
+    // The same code as for blocks that were checked, so that these tests see what the chain does with them.
     let events: Vec<Event> = []
-    if is_macro { finish_batch(mut chain, elected, false, mut events) }
-    result
+    if chain.store.infos.contains(block.parent_hash()) { return adopt(mut chain, block, .None, elected, mut events) }
+    if !block.is_macro() { fail .Orphan }
+    let _ = jump_to(mut chain, block, elected)
+    .Extended
 }
 
 priv fn macro_height(chain: Blockchain) -> u32 { chain.macro_head().header().block_number }

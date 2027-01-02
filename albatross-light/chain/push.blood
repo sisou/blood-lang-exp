@@ -22,20 +22,32 @@ pub fn Blockchain.push(mut chain: Blockchain, move block: albatross_light.block.
 
     let events: Vec<Event> = []
     if find_fork(chain.store, new, entropy, owner) is .Some(proof) { events.push(.Fork(proof)) }
-    let order = order_chains(chain.store, stored(chain.store, chain.head).block, new, parent)
+    let result = adopt(mut chain, new, entropy, elected, mut events)
+    Pushed { result, events }
+}
+
+/// Stores a block that is fine and whose parent is stored, and makes it the head if its chain is the better one.
+/// `entropy` is that of its seed, and `elected` are the voters that it elects if it is an election block.
+priv fn adopt(
+    mut chain: Blockchain, move new: albatross_light.block.Block, entropy: Option<[u8; 32]>,
+    move elected: Option<Voters>, mut events: Vec<Event>,
+) -> PushResult {
+    let hash = new.hash()
+    let order = order_chains(
+        chain.store, stored(chain.store, chain.head).block, new, stored(chain.store, new.parent_hash()))
     // Upstream compares the versions too late in a rebranch and so never reports an upgrade there.
     let upgrade = order is .Extend && new.version() > chain.head().version()
     put(mut chain.store, ChainInfo { block: new, on_main_chain: false, main_chain_successor: .None, entropy })
     if order is .Inferior || order is .Unknown {
         events.push(.Stored(hash))
-        return Pushed { result: if order is .Unknown { .Forked } else { .Ignored }, events }
+        return if order is .Unknown { .Forked } else { .Ignored }
     }
 
     let (reverted, adopted) = switch_main_chain(mut chain.store, chain.head, hash)
     chain.head = hash
     events.push(if order is .Extend { .Extended(hash) } else { .Rebranched { reverted, adopted } })
     if chain.head().is_macro() { finish_batch(mut chain, elected, upgrade, mut events) }
-    Pushed { result: if order is .Extend { .Extended } else { .Rebranched }, events }
+    if order is .Extend { .Extended } else { .Rebranched }
 }
 
 priv fn unchanged(result: PushResult) -> Pushed { Pushed { result, events: [] } }

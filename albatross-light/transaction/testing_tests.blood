@@ -10,14 +10,6 @@ priv fn hash_of(c: std.json.Cursor, key: str) -> TransactionHash fails { std.jso
     TransactionHash.parse(c.field(key)?.as_str()?)?
 }
 
-priv fn address_of(c: std.json.Cursor, key: str) -> albatross_light.account.Address
-    fails { std.json.Bad, std.Malformed }
-{
-    let address = albatross_light.account.Address { bytes: [0; 20] }
-    albatross_light.testkit.unhex_into(c.field(key)?.as_str()?, mut address.bytes)?
-    address
-}
-
 priv fn account_type_of(c: std.json.Cursor, key: str) -> albatross_light.account.AccountType fails { std.json.Bad } {
     let kind = albatross_light.account.AccountType.of(c.field(key)?.as_u64()?.to_u8())
     assert kind is .Some(_)
@@ -25,15 +17,15 @@ priv fn account_type_of(c: std.json.Cursor, key: str) -> albatross_light.account
 }
 
 /// The transaction that upstream described. `transactions.json` and `history.json` have other names for its data and
-/// its validity start.
-priv fn described(c: std.json.Cursor, data: str, start: str) -> Transaction fails { std.json.Bad, std.Malformed } {
+/// its validity start. The tests of `history` read theirs with this too.
+pub fn described(c: std.json.Cursor, data: str, start: str) -> Transaction fails { std.json.Bad, std.Malformed } {
     let network = albatross_light.block.NetworkId.from_u8(c.field("network")?.as_u64()?.to_u8())
     assert network is .Some(_)
     Transaction {
-        sender: address_of(c, "sender")?
+        sender: albatross_light.testkit.address_of(c, "sender")?
         sender_type: account_type_of(c, "sender_type")?
         sender_data: bytes_of(c, "sender_data")?
-        recipient: address_of(c, "recipient")?
+        recipient: albatross_light.testkit.address_of(c, "recipient")?
         recipient_type: account_type_of(c, "recipient_type")?
         recipient_data: bytes_of(c, data)?
         value: c.field("value")?.as_u64()?

@@ -25,7 +25,7 @@ test "keys have the addresses that upstream gives them" {
         while cases.next_elem()? is .Some(c) {
             let key = std.crypto.ed25519_public(albatross_light.testkit.unhex_32(c.field("private")?.as_str()?)?)
             assert std.enc.hex_str(key) == c.field("public")?.as_str()?
-            assert albatross_light.account.Address.of_key(key) == address_of(c, "address")?
+            assert albatross_light.account.Address.of_key(key) == albatross_light.testkit.address_of(c, "address")?
             count += 1
         }
         assert count == 8
