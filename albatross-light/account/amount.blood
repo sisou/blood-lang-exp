@@ -38,7 +38,12 @@ pub fn parse_amount(text: str) -> u64 fails { BadAmount } {
         if luna > MAX_AMOUNT { fail BadAmount {} }
     }
     if count == 0 || places == .Some(0) { fail BadAmount {} }
-    for _ in places ?? 0..5 { luna *= 10 }
+    for _ in places ?? 0..5 {
+        // No amount this large gets smaller again, and ten times as much still fits into a `u64`. Upstream multiplies
+        // without a check here, which wraps around in its release builds.
+        if luna > MAX_AMOUNT { fail BadAmount {} }
+        luna *= 10
+    }
     if luna > MAX_AMOUNT { fail BadAmount {} }
     luna
 }

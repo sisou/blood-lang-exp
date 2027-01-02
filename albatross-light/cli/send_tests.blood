@@ -107,6 +107,10 @@ test "send refuses what can't be right before it calls anybody" {
             ("--amount", "1 000", "\"1 000\" $bad_amount"), ("--amount", "", "\"\" $bad_amount")
             ("--amount", ".5", "\".5\" $bad_amount"), ("--amount", "5.", "\"5.\" $bad_amount")
             ("--amount", "99999999999999999999", "\"99999999999999999999\" $bad_amount")
+            // Few enough digits to be read, but more luna than 64 bits hold.
+            ("--amount", "200000000000000", "\"200000000000000\" $bad_amount")
+            ("--amount", "900719925474099.1", "\"900719925474099.1\" $bad_amount")
+            ("--fee", "200000000000000", "\"200000000000000\" $bad_amount")
             ("--amount", "21000000000.00001", "there aren't that many coins")
             ("--fee", "x", "\"x\" $bad_amount")
             ("--fee", "10.00001", "a fee of 10.00001 NIM must be a mistake, as 10 NIM is a lot"), ("--fee", "10", "")
