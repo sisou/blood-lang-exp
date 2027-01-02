@@ -381,12 +381,8 @@ priv fn Engine.perform(mut c: Engine, move actions: Vec<albatross_light.sync.Act
     let now = std.sys.Clock.now()
     for action in move actions {
         match move action {
-            .Ask { peer, request, what } => {
-                if c.find(peer) is .Some(i) { c.links[i].peer[0].ask(request, what, now) }
-            }
-            .Forget { peer, request } => {
-                if c.find(peer) is .Some(i) { c.links[i].peer[0].forget(request) }
-            }
+            .Ask { peer, request, what } => c.ask(peer, request, what, now)
+            .Forget { peer, request } => c.forget(peer, request)
             .Drop { peer, ban, why } => {
                 // Its key is remembered for the case that it has another address. Upstream bans both as well.
                 if ban && c.find(peer) is .Some(i) && c.links[i].peer[0].id() is .Some(id) { c.book.ban(id, now) }
@@ -398,6 +394,16 @@ priv fn Engine.perform(mut c: Engine, move actions: Vec<albatross_light.sync.Act
     }
 }
 
+/// Sends a request of `Sync` or of the desk to a node, if it is still there.
+priv fn Engine.ask(mut c: Engine, peer: u64, request: u64, move what: albatross_light.messages.Request, now: u64) {
+    if c.find(peer) is .Some(i) { c.links[i].peer[0].ask(request, what, now) }
+}
+
+/// Gives such a request up.
+priv fn Engine.forget(mut c: Engine, peer: u64, request: u64) {
+    if c.find(peer) is .Some(i) { c.links[i].peer[0].forget(request) }
+}
+
 /// Does what the desk wants.
 priv fn serve(mut c: Engine, move actions: Vec<albatross_light.lookup.Action>, mut news: Vec<News>)
     needs { std.sys.Clock }
@@ -405,12 +411,8 @@ priv fn serve(mut c: Engine, move actions: Vec<albatross_light.lookup.Action>, m
     let now = std.sys.Clock.now()
     for action in move actions {
         match move action {
-            .Ask { peer, request, what } => {
-                if c.find(peer) is .Some(i) { c.links[i].peer[0].ask(request, what, now) }
-            }
-            .Forget { peer, request } => {
-                if c.find(peer) is .Some(i) { c.links[i].peer[0].forget(request) }
-            }
+            .Ask { peer, request, what } => c.ask(peer, request, what, now)
+            .Forget { peer, request } => c.forget(peer, request)
             .Publish { peer, question, bytes } => {
                 let was_sent = c.find(peer) is .Some(i) && c.links[i].peer[0].publish(bytes)
                 c.desk.published(question, peer, was_sent)
