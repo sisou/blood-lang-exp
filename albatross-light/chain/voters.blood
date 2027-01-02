@@ -100,10 +100,10 @@ priv fn have_signed(
             voters.keys.insert(key, decoded)
         }
         if voters.keys.get_view(key) is .Some(decoded) {
-            sum = albatross_light.bls.add_key(sum, decoded, votes[band])
+            sum.add(decoded, votes[band])
         }
     }
-    verifier.verify_hash(sum, message(), signature)
+    verifier.verify_hash(sum.key(), message(), signature)
 }
 
 /// The voters that an election block elects, or `None` for any other block. Decodes all their voting

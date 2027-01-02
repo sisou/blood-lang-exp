@@ -11,10 +11,28 @@ pub fn decode_public_key(bytes: [u8; 285]) -> Option<PublicKey> {
     .Some(PublicKey { point })
 }
 
-/// The sum of no keys, which is the point at infinity.
-pub fn no_keys() -> PublicKey { PublicKey { point: mnt6.Point.infinity<mnt6.Fq3>() } }
+/// The keys of those who signed something together, on their way to the one key that their signatures are checked
+/// against.
+///
+/// A validator signs with each of its slots, so its key counts that often. Keys that count equally often are added up
+/// first and multiplied once. Most validators have few slots, so that is one product for many keys.
+pub struct KeySum { priv sums: Vec<(u64, mnt6.Point<mnt6.Fq3>)> }
 
-/// `sum + times * key`: adds the key of a validator that signed with `times` slots.
-pub fn add_key(sum: PublicKey, key: PublicKey, times: u64) -> PublicKey {
-    PublicKey { point: sum.point.add(key.point.mul([times])) }
+/// The sum of no keys.
+pub fn no_keys() -> KeySum { KeySum { sums: [] } }
+
+/// Adds the key of a validator that signed with `times` slots.
+pub fn KeySum.add(mut s: KeySum, key: PublicKey, times: u64) {
+    if times == 0 { return }
+    match s.sums.find_index({ sum => sum.0 == times }) {
+        .Some(i) => s.sums[i].1 = s.sums[i].1.add(key.point),
+        .None => s.sums.push((times, key.point)),
+    }
+}
+
+/// The sum of `times * key` over all that were added, which is the point at infinity if there were none.
+pub fn KeySum.key(s: KeySum) -> PublicKey {
+    let point = mnt6.Point.infinity<mnt6.Fq3>()
+    for (times, sum) in s.sums { point = point.add(if times == 1 { sum } else { sum.mul([times]) }) }
+    PublicKey { point }
 }

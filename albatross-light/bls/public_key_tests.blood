@@ -1,23 +1,57 @@
 namespace albatross_light.bls
 
+/// The generator of G2, this many times.
+priv fn key_of_secret(secret: u64) -> PublicKey { PublicKey { point: mnt6.G2_GENERATOR.to_point().mul([secret]) } }
+
+/// The sum of these keys, each as often as it says.
+priv fn sum_of(keys: [(PublicKey, u64)]) -> PublicKey {
+    let sum = no_keys()
+    for (key, times) in keys { sum.add(key, times) }
+    sum.key()
+}
+
 test "adding a key a number of times multiplies it" {
     let key = PublicKey { point: mnt6.G2_GENERATOR.to_point() }
     let twice = key.point.double()
-    assert add_key(no_keys(), key, 0).point.is_infinity()
-    assert add_key(no_keys(), key, 1).point.to_affine() == .Some(mnt6.G2_GENERATOR)
-    assert add_key(key, key, 1).point.to_affine() == twice.to_affine()
-    assert add_key(key, key, 3).point.to_affine() == twice.double().to_affine()
+    assert no_keys().key().point.is_infinity()
+    assert sum_of([(key, 0)]).point.is_infinity()
+    assert sum_of([(key, 1)]).point.to_affine() == .Some(mnt6.G2_GENERATOR)
+    assert sum_of([(key, 1), (key, 1)]).point.to_affine() == twice.to_affine()
+    assert sum_of([(key, 1), (key, 3)]).point.to_affine() == twice.double().to_affine()
     // `(2^64 - 1) key + key` is `2^64 key`.
-    let most = add_key(key, key, 0xffff_ffff_ffff_ffff)
+    let most = sum_of([(key, 1), (key, 0xffff_ffff_ffff_ffff)])
     assert most.point.to_affine() == key.point.mul([0, 1]).to_affine()
 }
 
 test "a key and its opposite cancel, and later keys still count" {
     let key = PublicKey { point: mnt6.G2_GENERATOR.to_point() }
     let opposite = PublicKey { point: key.point.neg() }
-    let none = add_key(add_key(no_keys(), key, 5), opposite, 5)
-    assert none.point.is_infinity()
-    assert add_key(none, key, 1).point.to_affine() == .Some(mnt6.G2_GENERATOR)
+    assert sum_of([(key, 5), (opposite, 5)]).point.is_infinity()
+    assert sum_of([(key, 5), (opposite, 5), (key, 1)]).point.to_affine() == .Some(mnt6.G2_GENERATOR)
+    assert sum_of([(key, 5), (opposite, 5), (key, 5)]).point.to_affine() == key_of_secret(5).point.to_affine()
     // Five keys less four are one.
-    assert add_key(add_key(no_keys(), key, 5), opposite, 4).point.to_affine() == .Some(mnt6.G2_GENERATOR)
+    assert sum_of([(key, 5), (opposite, 4)]).point.to_affine() == .Some(mnt6.G2_GENERATOR)
+}
+
+test "the sum of keys is the key of the sum of their secrets" {
+    // Keys as they come from `decode_public_key`, with their own coordinates, and as sums have them.
+    let secrets: [u64; 8] = [1, 2, 3, 5, 1_000_003, 0xffff_ffff, 7, 2]
+    let plain: Vec<PublicKey> = []
+    for secret in secrets {
+        if key_of_secret(secret).point.to_affine() is .Some(own) { plain.push(PublicKey { point: own.to_point() }) }
+    }
+    assert plain.len() == secrets.len()
+    let rng = std.rand.seeded(11)
+    for round in 0..40u64 {
+        let keys: Vec<(PublicKey, u64)> = []
+        let secret: u64 = 0
+        for _ in 0..rng.below(12) {
+            let k = rng.below(8)
+            // Few numbers of slots, so that keys share one, and at times none.
+            let times = if round % 2 == 0 { rng.below(4) } else { rng.below(600) }
+            keys.push((if rng.below(3) == 0 { key_of_secret(secrets[k]) } else { plain[k] }, times))
+            secret += secrets[k] * times
+        }
+        assert sum_of(keys).point.to_affine() == key_of_secret(secret).point.to_affine()
+    }
 }

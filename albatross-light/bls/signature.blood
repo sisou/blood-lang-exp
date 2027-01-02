@@ -1,7 +1,7 @@
 /// Nimiq's BLS signatures over the curve MNT6-753, as `nimiq/core-rs-albatross/bls` has them.
 ///
-/// To check an aggregate of signatures, add up the keys of those who signed, starting from `no_keys`,
-/// and ask a `Verifier`.
+/// To check an aggregate of signatures, add the keys of those who signed to `no_keys`, and ask a `Verifier`
+/// about the sum's `key`.
 namespace albatross_light.bls
 
 /// A signature, possibly an aggregate of several: a point of G1.

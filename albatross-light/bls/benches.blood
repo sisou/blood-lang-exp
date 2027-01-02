@@ -86,3 +86,29 @@ pub fn bench_hash_to_g1(mut b: std.perf.Bencher) -> u64 {
     }
     n
 }
+
+/// The keys of a hundred validators, and with how many slots each signs: about 512 in all, as in an epoch.
+priv fn signers() -> Vec<(PublicKey, u64)> {
+    let .Some(key) = decode_public_key(KEY) else { return [] }
+    let times: [u64; 10] = [1, 1, 1, 1, 2, 2, 3, 5, 9, 27]
+    let signers: Vec<(PublicKey, u64)> = []
+    let point = key.point
+    for i in 0..100u64 {
+        let .Some(own) = point.to_affine() else { return [] }
+        signers.push((PublicKey { point: own.to_point() }, times[i % 10]))
+        point = point.add(key.point)
+    }
+    signers
+}
+
+/// Times the sum of the keys of all who signed a block, which is made for each macro block and skip block.
+pub fn bench_sum_keys(mut b: std.perf.Bencher) -> u64 {
+    let signers = signers()
+    let n: u64 = 0
+    while b.step() {
+        let sum = no_keys()
+        for (key, times) in signers { sum.add(key, times) }
+        if !sum.key().point.is_infinity() { n += signers.len() }
+    }
+    n
+}

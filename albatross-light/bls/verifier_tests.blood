@@ -4,7 +4,7 @@ test "a verifier makes its table for the first check that needs one" {
     let verifier = Verifier.new()
     let hash: [u8; 32] = [7; 32]
     let signature = Signature { point: hash_to_g1(hash).to_point() }
-    assert !verifier.verify_hash(no_keys(), hash, signature) && verifier.lines.is_empty()
+    assert !verifier.verify_hash(no_keys().key(), hash, signature) && verifier.lines.is_empty()
     let generator = PublicKey { point: mnt6.G2_GENERATOR.to_point() }
     assert !verifier.verify_hash(generator, [8; 32], signature) && verifier.lines.len() == 499
     assert verifier.verify_hash(generator, hash, signature) && verifier.lines.len() == 499
@@ -18,7 +18,7 @@ test "no signature is valid for no keys" {
     let generator = PublicKey { point: mnt6.G2_GENERATOR.to_point() }
     assert verifier.verify_hash(generator, hash, signature)
     assert !verifier.verify_hash(generator, [8; 32], signature)
-    assert !verifier.verify_hash(no_keys(), hash, signature)
+    assert !verifier.verify_hash(no_keys().key(), hash, signature)
     let infinity: [u8; 285] = [0; 285]
     infinity[284] = 0x40
     assert decode_public_key(infinity) is .Some(key) && !verifier.verify_hash(key, hash, signature)

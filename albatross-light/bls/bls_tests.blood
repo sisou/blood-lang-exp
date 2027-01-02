@@ -148,9 +148,10 @@ test "aggregates match the fixtures" {
         while cases.next_elem()? is .Some(c) {
             let sum = no_keys()
             let keys = c.field("keys")?
-            while keys.next_elem()? is .Some(k) { sum = add_key(sum, key_of(k.index(0)?)?, k.index(1)?.as_u64()?) }
-            assert sum.point.to_affine() == key_of(c.field("agg_pk")?)?.point.to_affine()
-            let ok = verifier.verify_hash(sum, bytes32(c.field("hash")?)?, signature_of(c.field("sig")?)?)
+            while keys.next_elem()? is .Some(k) { sum.add(key_of(k.index(0)?)?, k.index(1)?.as_u64()?) }
+            let key = sum.key()
+            assert key.point.to_affine() == key_of(c.field("agg_pk")?)?.point.to_affine()
+            let ok = verifier.verify_hash(key, bytes32(c.field("hash")?)?, signature_of(c.field("sig")?)?)
             assert ok == c.field("ok")?.as_bool()?
             n += 1
         }

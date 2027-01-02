@@ -59,13 +59,15 @@ pub fn Point.double<F: Field + Copy>(p: Point<F>) -> Point<F> {
 }
 
 /// The sum of any two points, equal, opposite and infinite ones included.
-pub fn Point.add<F: Field + Copy>(p: Point<F>, q: Point<F>) -> Point<F> {
+pub fn Point.add<F: Field + Copy + Eq>(p: Point<F>, q: Point<F>) -> Point<F> {
     if p.is_infinity() { return q }
     if q.is_infinity() { return p }
+    // A point that was decoded has its own coordinates. Then `q.z` is one, and so are four products and a square.
+    let is_plain = q.z == Field.one<F>()
     let pzz = p.z.sqr()
-    let qzz = q.z.sqr()
-    let px = p.x.mul(qzz)
-    let py = p.y.mul(q.z.mul(qzz))
+    let qzz = if is_plain { q.z } else { q.z.sqr() }
+    let px = if is_plain { p.x } else { p.x.mul(qzz) }
+    let py = if is_plain { p.y } else { p.y.mul(q.z.mul(qzz)) }
     let h = q.x.mul(pzz).sub(px)
     let r = q.y.mul(p.z.mul(pzz)).sub(py)
     if h.is_zero() { return if r.is_zero() { p.double() } else { Point.infinity<F>() } }
@@ -76,12 +78,12 @@ pub fn Point.add<F: Field + Copy>(p: Point<F>, q: Point<F>) -> Point<F> {
     Point {
         x
         y: r.mul_sub_mul(v.sub(x), py, hhh)
-        z: p.z.mul(q.z).mul(h)
+        z: (if is_plain { p.z } else { p.z.mul(q.z) }).mul(h)
     }
 }
 
 /// `k p`, for a scalar of any length, least significant limb first.
-pub fn Point.mul<F: Field + Copy>(p: Point<F>, k: [u64]) -> Point<F> {
+pub fn Point.mul<F: Field + Copy + Eq>(p: Point<F>, k: [u64]) -> Point<F> {
     // Wider windows pay for their table only if there are many digits.
     let width: u64 = if k.len() > 1 { 5 } else { 2 }
     let digits = window_digits(k, width, true)
