@@ -11,7 +11,7 @@ priv struct Tally {
     /// Steps with questions about the chain, and how many questions they have.
     skipped: u64 = 0
     questions: u64 = 0
-    /// The time that the chain took.
+    /// The time that the chain took, without reading the blocks.
     ns: u64 = 0
 }
 
@@ -79,12 +79,14 @@ priv fn replay_recording(
                 "${pad_start("$number", 5)}  query            ${count_of(queries.len(), "question")} skipped\n"
             }
             .Change(change) => {
+                let block = change.read_block()
+                let height = if block is .Some(b) { "${b.block_number()}" } else { "-" }
                 let start = std.sys.Clock.now()
-                let outcome = change.run(mut chain, recording.clock)
+                let outcome = change.run_with(block, mut chain, recording.clock)
                 done.ns += std.sys.Clock.now() - start
                 done.steps += 1
                 if outcome != change.expected { done.different += 1 }
-                step_line(number, change, outcome, chain.head().block_number())
+                step_line(number, change, outcome, height, chain.head().block_number())
             }
         }
         std.sys.Stdio.write_out(line)?
@@ -95,14 +97,13 @@ priv fn replay_recording(
 
 priv const HEADING: str = " step  op       height  result                         head           upstream  note\n"
 
-/// The line about a step and, if it did not go as upstream, what was different. `head` is the number
-/// of the head after the step.
+/// The line about a step and, if it did not go as upstream, what was different. `height` is the number of the step's
+/// block, and `head` that of the head after the step.
 priv fn step_line(
-    number: u64, change: albatross_light.replay.Change, outcome: albatross_light.replay.Outcome, head: u32,
+    number: u64, change: albatross_light.replay.Change, outcome: albatross_light.replay.Outcome, height: str,
+    head: u32,
 ) -> str {
     let op = match change.op { .Push => "push", .PushMacro => "macro", .PushPicoElection => "pico", .Reset => "reset" }
-    let block = try albatross_light.block.Block.decode(change.block)
-    let height = if block is .Ok(b) { "${b.block_number()}" } else { "-" }
     // The names of errors say enough without the `InvalidBlock` around them.
     let result = outcome.result.replace("InvalidBlock(", "").replace(")", "")
     let same = outcome == change.expected

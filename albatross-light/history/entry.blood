@@ -85,6 +85,7 @@ priv fn step_byte(step: Step) -> u8 {
 /// The hash by which everybody knows this. That of a transaction is the transaction's own, whether it succeeded or not.
 /// = `HistoricTransaction::tx_hash`
 pub fn Entry.hash(e: Entry) -> albatross_light.transaction.TransactionHash {
+    if e.what is .Transaction(executed) { return executed.transaction.hash() }
     // Up to the type of the sender, these are the bytes of a transaction. No sender has this type, so no transaction
     // has the same hash.
     let out: Vec<u8> = Vec.filled(22, 0)
@@ -94,7 +95,7 @@ pub fn Entry.hash(e: Entry) -> albatross_light.transaction.TransactionHash {
     let number = if e.what is .Equivocation { .. } { 0 } else { e.block_number }
     albatross_light.block.push_varint(mut out, number.to_u64())
     match e.what {
-        .Transaction(executed) => return executed.transaction.hash(),
+        .Transaction(_) => {}
         .Reward { validator, recipient, value } => {
             out.push(1)
             out.push_bytes(validator.bytes)

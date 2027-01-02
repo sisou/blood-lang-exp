@@ -8,11 +8,28 @@ pub fn Recording.start(recording: Recording) -> albatross_light.chain.Blockchain
     chain ?? fail BadRecording { reason: "no chain can start from the genesis block" }
 }
 
+/// The block that the change is about, if it has one that can be read.
+pub fn Change.read_block(change: Change) -> Option<albatross_light.block.Block> {
+    if change.op == .Reset { return .None }
+    match move (try albatross_light.block.Block.decode(change.block)) {
+        .Ok(block) => .Some(block),
+        .Err(_) => .None,
+    }
+}
+
 /// Changes the chain in the same way, with the clock at the time of the recording.
 pub fn Change.run(
     change: Change, mut chain: albatross_light.chain.Blockchain, clock: std.time.Timestamp,
 ) -> Outcome {
-    let (result, events) = provide { StoppedClock(clock) } { apply(change, mut chain) }
+    change.run_with(change.read_block(), mut chain, clock)
+}
+
+/// The same for whoever has read the block already: `block` is what `read_block` returns.
+pub fn Change.run_with(
+    change: Change, move block: Option<albatross_light.block.Block>, mut chain: albatross_light.chain.Blockchain,
+    clock: std.time.Timestamp,
+) -> Outcome {
+    let (result, events) = provide { StoppedClock(clock) } { apply(change.op, block, mut chain) }
     Outcome {
         result, events, head: chain.head().hash()
         macro_head: chain.macro_head().hash(), election_head: chain.election_head().hash()
@@ -28,15 +45,17 @@ priv layer StoppedClock(time: std.time.Timestamp): std.sys.Clock {
 }
 
 /// Returns the result and the events.
-priv fn apply(change: Change, mut chain: albatross_light.chain.Blockchain) -> (str, Vec<str>)
+priv fn apply(
+    op: Op, move block: Option<albatross_light.block.Block>, mut chain: albatross_light.chain.Blockchain,
+) -> (str, Vec<str>)
     needs { std.sys.Clock }
 {
-    if change.op == .Reset {
+    if op == .Reset {
         chain.reset()
         return ("Reset", [])
     }
-    let .Ok(block) = try albatross_light.block.Block.decode(change.block) else { return ("Undecodable", []) }
-    match try push_as(change.op, mut chain, block) {
+    let .Some(read) = move block else { return ("Undecodable", []) }
+    match try push_as(op, mut chain, read) {
         .Ok(pushed) => (pushed.result.name(), [describe(event) for event in pushed.events]),
         .Err(e) => (e.name(), []),
     }
