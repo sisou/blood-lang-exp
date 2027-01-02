@@ -102,7 +102,8 @@ priv fn read(mut t: Table, job: u32) -> str fails { std.json.Bad } {
                 out.push("$text\n")
             }
         } else if kind == "done" {
-            out.push("= ${c.field("status")?.as_u64()?}\n")
+            let end = if c.field("is_final")?.as_bool()? { ", final" } else { "" }
+            out.push("= ${c.field("status")?.as_u64()?}$end\n")
         } else {
             out.push("$kind: ${c.field("text")?.as_str()?}\n")
         }
@@ -123,7 +124,7 @@ priv fn run(mut t: Table, time: f64) {
         let is_busy = do_wishes(mut t)
         for (wire, message) in t.world.turn((t.now * 1.0e6).to_u64(), stamp(t.wall + t.now)) {
             is_busy = true
-            provide { PageClock(t.now, t.wall + t.now) } { t.session.received(wire.to_u64(), message) }
+            provide { PageClock(t.now, t.wall + t.now) } { let _ = t.session.received(wire.to_u64(), message) }
         }
         count += 1
         // A client that doesn't wait keeps a processor busy.
@@ -133,6 +134,17 @@ priv fn run(mut t: Table, time: f64) {
         if wake != std.u64.MAX { next = std.num.min(next, (wake.to_f64() - DAY.to_f64()) / 1.0e6) }
         if t.now >= end { return }
         t.now = std.num.min(end, std.num.max(std.f64.floor(next) + 1.0, t.now))
+    }
+}
+
+/// A step, what the page does after it, and what the nodes say then, a millisecond later. The session is told what
+/// they say, but doesn't look at it before the next step.
+priv fn round(mut t: Table) {
+    provide { PageClock(t.now, t.wall + t.now) } { t.session.step() }
+    let _ = do_wishes(mut t)
+    t.now += 1.0
+    for (wire, message) in t.world.turn((t.now * 1.0e6).to_u64(), stamp(t.wall + t.now)) {
+        provide { PageClock(t.now, t.wall + t.now) } { let _ = t.session.received(wire.to_u64(), message) }
     }
 }
 

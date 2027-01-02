@@ -65,9 +65,13 @@ pub fn alb_opened(app: u64, now: f64, wall: f64, id: u32, secrets: [u8]) {
     provide { PageClock(now, wall) } { with_session(app) { mut s => s.opened(id.to_u64(), secrets) } }
 }
 
+/// A message can come in pieces, so that it needs no more room in here than a piece. Returns 1 as long as more from
+/// this WebSocket is of use, and 0 once the client is done with it: the rest of the message doesn't count then.
 @export("alb_received")
-pub fn alb_received(app: u64, now: f64, wall: f64, id: u32, bytes: [u8]) {
-    provide { PageClock(now, wall) } { with_session(app) { mut s => s.received(id.to_u64(), bytes) } }
+pub fn alb_received(app: u64, now: f64, wall: f64, id: u32, bytes: [u8]) -> u32 {
+    let is_heard = false
+    provide { PageClock(now, wall) } { with_session(app) { mut s => is_heard = s.received(id.to_u64(), bytes) } }
+    if is_heard { 1 } else { 0 }
 }
 
 /// `why` is 0 if the WebSocket never opened, 1 if that took too long, and otherwise the code of its close event.

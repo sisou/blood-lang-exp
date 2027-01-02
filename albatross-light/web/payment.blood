@@ -10,6 +10,9 @@ priv fn hear_of_payment(
     mut s: Session, mut job: Job, deal: albatross_light.cli.Deal, move finding: albatross_light.lookup.Finding,
 ) -> Option<u8> needs { std.sys.Clock } {
     if finding is .Payment(state) { return hear_state(mut s, mut job, deal, state) }
+    // Only these wait for what the accounts have. More can come about them in the same step, after the answer that was
+    // waited for, and a payment that was sent can't end as one that wasn't for something about an account.
+    if !(job.phase is .Look | .Agreed { is_checked: false, .. }) { return .None }
     let parties = parties_in(deal, finding) catch {
         albatross_light.cli.Unusable { reason } => return refused(mut s, job.id, reason)
     }
@@ -28,6 +31,9 @@ priv fn hear_of_payment(
     }
     .None
 }
+
+/// Whether the client has a payment of this job that no node has got so far.
+priv fn holds_back(job: Job) -> bool { if job.phase is .Sent(sent) { !sent.is_out } else { false } }
 
 /// The same as `refuse_payment`, for a job that the caller ends.
 priv fn refused(mut s: Session, job: u32, reason: str) -> Option<u8> {

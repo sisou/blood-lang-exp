@@ -9,6 +9,8 @@ const DIAL = 1, SEND = 2, HANG_UP = 3, TELL = 4;
 // Reasons for `alb_closed` besides the codes of close events.
 const NEVER_OPENED = 0, TOO_SLOW = 1;
 const OPEN_LIMIT = 15000;
+// How many bytes of a message the program gets at a time: as many as the command line program reads at once.
+const PIECE = 65536;
 
 const NETWORKS = { mainnet: 0, testnet: 1, unit: 2 };
 
@@ -152,8 +154,16 @@ function dial(id, url) {
   };
   socket.onmessage = ({ data }) => {
     if (sockets.get(id) !== socket || typeof data === 'string') return;
-    guarded(() => lend([new Uint8Array(data)], (at, length) =>
-      wasm.alb_received(app, performance.now(), Date.now(), id, at, length)));
+    // A node decides how long its message is, so the program gets it in pieces and needs no room for all of it. It can
+    // be done with the node after any of them, and doesn't look at the rest then.
+    const bytes = new Uint8Array(data);
+    guarded(() => {
+      for (let from = 0; from < bytes.length; from += PIECE) {
+        const isHeard = lend([bytes.subarray(from, from + PIECE)], (at, length) =>
+          wasm.alb_received(app, performance.now(), Date.now(), id, at, length));
+        if (!isHeard) break;
+      }
+    });
     stepSoon();
   };
   socket.onclose = ({ code }) => {

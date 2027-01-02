@@ -65,9 +65,10 @@ priv struct Page { tell: str = "page", job: u32, lines: Vec<Line> }
 @derive(std.Json)
 priv struct Remark { tell: str, job: u32, text: str }
 
-/// A command has ended with this exit status, see `albatross-light --help`.
+/// A command has ended with this exit status, see `albatross-light --help`. `is_final` is whether it has shown a
+/// transaction that can't be replaced any more, on whichever of its pages: then nobody has to look after it any longer.
 @derive(std.Json)
-priv struct Done { tell: str = "done", job: u32, status: u8 }
+priv struct Done { tell: str = "done", job: u32, status: u8, is_final: bool = false }
 
 /// Something about the connections or the chain, for those who want to know everything.
 @derive(std.Json)

@@ -275,6 +275,12 @@ pub fn Engine.received(mut c: Engine, id: u64, bytes: [u8], mut news: Vec<News>)
     if received is .Err(why) { c.end(id, .Unfit(why), mut news) }
 }
 
+/// Whether bytes from this connection still count. They don't once the client has ended it, even before the caller has
+/// taken that from `next_hangup`: then it can save itself the work of handing over the rest of what has come.
+pub fn Engine.hears(c: Engine, id: u64) -> bool {
+    if c.find(id) is .Some(i) { !c.links[i].peer.is_empty() } else { false }
+}
+
 /// Has to be told when there is room again for what `hold` has got. Returns that.
 pub fn Engine.drained(mut c: Engine, id: u64) -> Vec<u8> {
     let .Some(i) = c.find(id) else { return [] }

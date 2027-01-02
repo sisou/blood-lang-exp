@@ -134,12 +134,12 @@ const tellers = {
   note({ job, text }) { jobs.get(job)?.remark('note', text); },
   problem({ job, text }) { jobs.get(job)?.remark('problem', text); },
   question({ job, text }) { jobs.get(job)?.ask(text); },
-  done({ job: id, status }) {
+  done({ job: id, status, is_final: isFinal }) {
     const job = jobs.get(id);
     if (!job) return;
     job.end(status);
-    // Then it is certain what has become of a payment.
-    if (job.isSigned ? status !== 3 : job.name === 'transaction' && job.isFinal) {
+    // Then it is certain what has become of a payment. A lookup says so itself: its first page can be the final one.
+    if (job.isSigned ? status !== 3 : job.name === 'transaction' && isFinal) {
       unfinished.remove(job.hash);
       if (document.querySelector('.unfinished')) showUnfinished();
     }
@@ -254,7 +254,6 @@ class Job {
     this.name = name;
     this.hash = '';
     this.isSigned = false;
-    this.isFinal = false;
     this.card = make('article', 'card');
     const head = make('header');
     this.chip = make('span', 'chip working', 'working');
@@ -283,7 +282,6 @@ class Job {
       value.append(...withLinks(text));
       table.append(value);
       if (label === 'hash') this.hash = text;
-      if (label === 'final') this.isFinal = true;
       if (this.name === 'send' && label === 'hash') this.sign();
     }
     this.body.append(table);

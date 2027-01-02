@@ -152,8 +152,25 @@ pub fn Session.answer(mut s: Session, job: u32, is_yes: bool) needs { std.sys.Cl
 
 /// Ends a command early.
 pub fn Session.stop(mut s: Session, job: u32) needs { std.sys.Clock } {
+    if !s.jobs.any({ j => j.id == job }) { return }
+    gather(mut s)
+    end_job(mut s, job)
+}
+
+/// Ends a command, after it has heard what was found out for it so far.
+priv fn end_job(mut s: Session, job: u32) needs { std.sys.Clock } {
     let .Some(i) = s.jobs.find_index({ j => j.id == job }) else { return }
     let ended = s.jobs.remove(i) ?? return
+    let heard = std.mem.take(mut ended.found)
+    for finding in move heard {
+        // Of a payment, only what has become of it is still of interest.
+        if ended.order is .Payment(_) && !(finding is .Payment(_)) { continue }
+        if hear(mut s, mut ended, move finding) is .Some(status) {
+            if ended.question is .Some(question) { let _ = s.engine.forget_question(question) }
+            tell(mut s, done_of(ended, status))
+            return
+        }
+    }
     // A node gets what is on its way to it, also if that wasn't told yet.
     let was_out = if ended.question is .Some(question) { s.engine.forget_question(question) } else { false }
     if ended.order is .Payment(_) {
@@ -217,6 +234,14 @@ priv fn due_at(job: Job) -> u64 {
     }
 }
 
+/// What the page is told at the end of a job that wasn't stopped.
+priv fn done_of(job: Job, status: u8) -> Done {
+    // The page can't read this from what was shown: only a transaction that was shown before is said to be final in a
+    // line of its own.
+    let is_final = job.order is .Transaction(_) && job.seen is .Transaction(shown) && shown.is_final
+    Done { job: job.id, status, is_final }
+}
+
 /// Goes on with all jobs.
 priv fn work(mut s: Session) needs { std.sys.Clock } {
     let jobs = std.mem.take(mut s.jobs)
@@ -226,7 +251,7 @@ priv fn work(mut s: Session) needs { std.sys.Clock } {
             .None => s.jobs.push(open)
             .Some(status) => {
                 if open.question is .Some(question) { let _ = s.engine.forget_question(question) }
-                tell(mut s, Done { job: open.id, status })
+                tell(mut s, done_of(open, status))
             }
         }
     }

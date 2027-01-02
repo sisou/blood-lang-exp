@@ -109,8 +109,10 @@ pub fn Session.opened(mut s: Session, id: u64, secrets: [u8])
     s.engine.opened(id, secrets)
 }
 
-pub fn Session.received(mut s: Session, id: u64, bytes: [u8]) needs { std.sys.Clock } {
+/// Takes bytes that came over a WebSocket, in pieces of any size. Returns whether more from it is of use.
+pub fn Session.received(mut s: Session, id: u64, bytes: [u8]) -> bool needs { std.sys.Clock } {
     s.engine.received(id, bytes, mut s.news)
+    s.engine.hears(id)
 }
 
 /// Has to be told when a WebSocket is closed, or if it never opened.
@@ -151,9 +153,25 @@ pub fn Session.take_wishes(mut s: Session) -> Vec<Wish> { std.mem.take(mut s.wis
 
 /// Ends all commands. The page still has to do what `take_wishes` returns, and closes all WebSockets then.
 pub fn Session.stop_all(mut s: Session) needs { std.sys.Clock } {
-    for id in [job.id for job in s.jobs] { s.stop(id) }
+    gather(mut s)
+    s.end_all()
+}
+
+priv fn Session.end_all(mut s: Session) needs { std.sys.Clock } {
+    for id in [job.id for job in s.jobs] { end_job(mut s, id) }
     s.hand_out()
     s.forget_key()
+}
+
+/// Takes out of the client what the nodes have said until now, as the next step would: an order to stop comes before
+/// that step, and the answer that a command has waited for may be there already. Nothing else of a step is done.
+priv fn gather(mut s: Session) needs { std.sys.Clock } {
+    if s.is_over { return }
+    // The client would also hand out a payment that no node has got so far, and the order may be to stop just that.
+    if s.jobs.any({ job => holds_back(job) }) { return }
+    s.engine.finish(mut s.news)
+    s.hang_up()
+    take_news(mut s)
 }
 
 priv fn Session.hang_up(mut s: Session) {
@@ -239,7 +257,7 @@ priv fn reason_text(why: albatross_light.client.End) -> str {
 }
 
 priv fn Session.give_up(mut s: Session, why: str) needs { std.sys.Clock } {
-    s.stop_all()
+    s.end_all()
     s.is_over = true
     tell(mut s, Over { text: why.clone() })
 }

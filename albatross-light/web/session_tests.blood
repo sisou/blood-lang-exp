@@ -64,9 +64,43 @@ test "commands wait until the client is up to date, and then until their answer 
 
             """
         run(mut t, 25.0 * SECOND)
-        assert read(mut t, 1)? == "final             block 463 can't be replaced any more\n= 0\n"
+        assert read(mut t, 1)? == "final             block 463 can't be replaced any more\n= 0, final\n"
         assert read(mut t, 2)? == "final             nothing in this list can be replaced any more\n= 0\n"
         assert t.session.jobs.is_empty()
+    }
+}
+
+test "a transaction that is final when it is first shown ends its command, and the page is told so" {
+    provide { Desk } {
+        let t = table(468, 3)?
+        press(mut t, 1, .Transaction(SENT))
+        run(mut t, 500.0)
+        let first = read(mut t, 1)?
+        assert first.contains("block             463, not final yet\n")
+        // The nodes of this chain prove it with a block that can still be replaced. One of an earlier epoch is proven
+        // with the last block of its epoch, which is what a job hears then.
+        let .Some(shown) = seen_transaction(t.session.jobs[0]) else { fail std.Malformed { at: 0 } }
+        assert done_of(t.session.jobs[0], 0).is_final == false
+        let job = Job { id: 9, order: .Transaction(albatross_light.cli.read_hash(SENT)?) }
+        let settled = albatross_light.lookup.Shown { is_final: true, ..shown }
+        let status = provide { PageClock(t.now, t.wall + t.now) } {
+            hear(mut t.session, mut job, .Transaction(settled.clone()))
+        }
+        assert status == .Some(0)
+        let _ = do_wishes(mut t)
+        let page = read(mut t, 9)?
+        // No line has the label that a later page has for it.
+        let note = "note: waiting until the client is up to date ...\n"
+        assert page == first.replace("not final yet", "final").replace(note, "")
+        assert !page.contains("\nfinal ")
+        let done = done_of(job, 0)
+        assert done.is_final && done.status == 0 && done.job == 9
+        assert std.json.encode(done) == "{\"tell\":\"done\",\"job\":9,\"status\":0,\"is_final\":true}"
+        // Only a look-up says so. A list of final entries doesn't.
+        assert !done_of(Job { id: 10, order: .Accounts([]), seen: .Transaction(settled) }, 0).is_final
+        // A command that is stopped has shown a transaction, but not a final one.
+        press(mut t, 1, .Stop)
+        assert read(mut t, 1)? == "= 0\n"
     }
 }
 
@@ -157,6 +191,112 @@ test "whoever stops a payment learns whether it can still arrive" {
             let refused = "problem: there is no key to pay with: open its file\nproblem: nothing was sent\n= 1\n"
             assert read(mut t, 8)? == refused
         }
+    }
+}
+
+test "an order to stop tells what the nodes have said already" {
+    provide { Desk } {
+        // However many steps there were: the last thing that the nodes said isn't lost if the order comes before the
+        // step that would have looked at it.
+        let pages = 0u64
+        for rounds in 10..30u64 {
+            let told: Vec<str> = []
+            for is_late in [false, true] {
+                let t = table(468, 3)?
+                press(mut t, 1, .Transaction(SENT))
+                for _ in 0..rounds { round(mut t) }
+                if is_late {
+                    provide { PageClock(t.now, t.wall + t.now) } { t.session.step() }
+                    let _ = do_wishes(mut t)
+                }
+                press(mut t, 1, .Stop)
+                let _ = do_wishes(mut t)
+                told.push(read(mut t, 1)?)
+                assert t.session.jobs.is_empty()
+            }
+            assert told[0] == told[1]
+            if told[0].contains("\nhash ") { pages += 1 }
+        }
+        // Both happened: orders that came before the nodes' answer, and after it.
+        assert pages > 0 && pages < 20
+    }
+}
+
+test "an order to stop doesn't hand out a payment that no node has got" {
+    provide { Desk } {
+        for button in [Button.Stop, .Leave] {
+            let t = asked("12.5")?
+            // Another command waits for its answer, so that there is something to take out of the client.
+            press(mut t, 1, .Transaction(SENT))
+            press(mut t, 7, .Answer(true))
+            let rounds = 0u64
+            while !t.session.jobs.any({ job => holds_back(job) }) {
+                round(mut t)
+                rounds += 1
+                assert rounds < 100
+            }
+            // It is signed, and the next step would hand it out.
+            assert read(mut t, 7)?.contains("\nhash              $SENT\n") && handed_out(t) == 0
+            press(mut t, 7, button)
+            assert read(mut t, 7)? == "problem: stopped\nproblem: no node has got the payment\nproblem: nothing was sent\n= 1\n"
+            run(mut t, 5.0 * SECOND)
+            assert handed_out(t) == 0
+        }
+    }
+}
+
+test "a payment only ends for what it waits for" {
+    provide { Desk } {
+        let t = asked("12.5")?
+        let silence = albatross_light.lookup.Finding.Unanswered(.NoGoodAnswer)
+        let gone = albatross_light.lookup.Finding.Revoked { number: 462, is_replaced: true }
+        // The user was asked, and more comes about the accounts: that is no end, and nothing to tell.
+        assert t.session.jobs[0].phase is .Ask && read(mut t, 7)?.contains("question: ")
+        for phase in [Phase.Ask, .Agreed { at: 0, head: 462, is_checked: true }, .Sent(Sent { last: 502, due: 0 }),
+            .Sent(Sent { last: 502, due: 0, is_out: true, place: .Some(463) })]
+        {
+            for finding in [silence.clone(), gone.clone(), albatross_light.lookup.Finding.NotFound(3)] {
+                let job = t.session.jobs[0].clone()
+                job.phase = phase
+                let end = provide { PageClock(t.now, t.wall + t.now) } { hear(mut t.session, mut job, finding.clone()) }
+                assert end is .None && t.session.take_wishes().is_empty()
+            }
+        }
+        // As long as the accounts are looked up, it ends the payment if nothing is found out about them.
+        for phase in [Phase.Look, .Agreed { at: 0, head: 462, is_checked: false }] {
+            let job = t.session.jobs[0].clone()
+            job.phase = phase
+            let end = provide { PageClock(t.now, t.wall + t.now) } { hear(mut t.session, mut job, silence.clone()) }
+            assert end == .Some(1)
+            let _ = do_wishes(mut t)
+            assert read(mut t, 7)?.ends_with("problem: nothing was sent\n")
+        }
+    }
+}
+
+test "the page is told when more from a node is of no use" {
+    provide { Desk } {
+        let t = table(468, 3)?
+        run(mut t, 500.0)
+        assert t.open.len() == 3
+        let wire = t.open[0].to_u64()
+        provide { PageClock(t.now, t.wall + t.now) } {
+            // Nothing is wrong with no bytes, or with the start of a frame. But this frame can't be decrypted, which ends
+            // the connection at once, and not only with the next step. The rest of a message, however long, isn't
+            // looked at.
+            assert t.session.received(wire, []) && t.session.received(wire, [0])
+            let frame: Vec<u8> = [16]
+            frame.push_bytes([0xff; 16])
+            assert !t.session.received(wire, frame)
+            let news = t.session.news.len()
+            assert !t.session.received(wire, [0xff; 100]) && t.session.news.len() == news
+            // No WebSocket has this number.
+            assert !t.session.received(99, [])
+            assert t.session.received(t.open[1].to_u64(), [])
+        }
+        run(mut t, 500.0)
+        assert t.open.len() >= 2 && !t.open.contains(wire.to_u32())
+        assert t.told.any { line => line.contains("it sent something that can't be decrypted") }
     }
 }
 
